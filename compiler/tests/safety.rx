@@ -40,6 +40,13 @@ share fn testOwnershipAndSecurityRules() -> i64 {
             "fn f() -> i64 with io $ let s: str = ask(\"n: \")\n let x: i64 = ask(\"x: \")\n say(s)\n return x `"
         ))
 
+    checkTrue("ask() supports optional i64?, assert(), sizeof(), alignof(), and rand()",
+        checkSnippet(
+            str_join(
+                "struct P $ a: i64, b: bool `\nfn f() -> i64 with io $ let o: i64? = ask(\"n: \")\n",
+                "assert(sizeof(P) >= 9 and alignof(P) == 8)\n return (o ?? rand(1, 10)) `"
+            )))
+
     checkTrue("E-EOP-002 rejects value escaping with extent",
         not checkSnippet(
             str_join(

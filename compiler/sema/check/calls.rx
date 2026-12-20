@@ -30,11 +30,68 @@ share fn checkBuiltinCall(tree: Ptr, callNode: CstNode, name: InternId, expected
             checkFlowSec(TyStr, argTy, cstSpan(tree, argNode))
         }
         let expBase: TypeId = stripSecType(expected)
-        if expected > 0 and not isErrorType(expected) and typeKind(expBase) == KindInt {
-            setCstFlags(tree, callNode, cstFlags(tree, callNode) | CstFlagAskInt)
-            return expected
+        if expected > 0 and not isErrorType(expected) {
+            if typeKind(expBase) == KindInt {
+                setCstFlags(tree, callNode, cstFlags(tree, callNode) | CstFlagAskInt)
+                return expected
+            }
+            if typeKind(expBase) == KindOpt and typeKind(stripSecType(typeP1(expBase))) == KindInt {
+                setCstFlags(tree, callNode, cstFlags(tree, callNode) | CstFlagAskOptInt)
+                return expected
+            }
         }
         return TyStr
+    }
+    if internEq(name, "assert") {
+        if argCount < 1 or argCount > 2 {
+            emitDiag("E-TYP-002", DiagExitSema, span, "assert expects 1 or 2 arguments", 0, 0, 0)
+            return TyError
+        }
+        let condNode: CstNode = cstNthChild(tree, callNode, 1)
+        let condTy: TypeId = checkExpr(tree, condNode, TyBool, false)
+        if not isErrorType(condTy) and typeKind(stripSecType(condTy)) != KindBool {
+            emitDiag("E-TYP-001", DiagExitSema, cstSpan(tree, condNode), "assert condition must be bool", 0, 0, 0)
+        }
+        checkBranchSec(condTy, cstSpan(tree, condNode))
+        if argCount == 2 {
+            let msgNode: CstNode = cstNthChild(tree, callNode, 2)
+            let msgTy: TypeId = checkExpr(tree, msgNode, TyStr, false)
+            checkFlowSec(TyStr, msgTy, cstSpan(tree, msgNode))
+        }
+        return TyVoid
+    }
+    if internEq(name, "sizeof") or internEq(name, "alignof") {
+        if argCount != 1 {
+            emitDiag("E-TYP-002", DiagExitSema, span, "sizeof/alignof expects 1 argument", 0, 0, 0)
+            return TyError
+        }
+        let argNode: CstNode = cstNthChild(tree, callNode, 1)
+        if cstKind(tree, argNode) == NodeIdent {
+            let ident: InternId = streamVal(cstTokens(tree), cstTok(tree, argNode))
+            if lookupPrimType(ident) >= 0 or findStruct(ident) >= 0 or
+               findEnum(ident) >= 0 or findAlias(ident) >= 0 {
+                return TyI64
+            }
+        }
+        checkExpr(tree, argNode, TyError, false)
+        return TyI64
+    }
+    if internEq(name, "rand") {
+        if argCount != 2 {
+            emitDiag("E-TYP-002", DiagExitSema, span, "rand(min, max) expects 2 integer arguments", 0, 0, 0)
+            return TyError
+        }
+        let loNode: CstNode = cstNthChild(tree, callNode, 1)
+        let hiNode: CstNode = cstNthChild(tree, callNode, 2)
+        let loTy: TypeId = checkExpr(tree, loNode, TyI64, false)
+        let hiTy: TypeId = checkExpr(tree, hiNode, TyI64, false)
+        if not isErrorType(loTy) and not isIntType(stripSecType(loTy)) {
+            emitDiag("E-TYP-001", DiagExitSema, cstSpan(tree, loNode), "rand min must be an integer", 0, 0, 0)
+        }
+        if not isErrorType(hiTy) and not isIntType(stripSecType(hiTy)) {
+            emitDiag("E-TYP-001", DiagExitSema, cstSpan(tree, hiNode), "rand max must be an integer", 0, 0, 0)
+        }
+        return TyI64
     }
     if internEq(name, "release_secret") or internEq(name, "bless_clean") {
         if argCount != 1 {

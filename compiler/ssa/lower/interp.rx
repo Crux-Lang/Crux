@@ -185,3 +185,60 @@ share fn lowerInterpStr(tree: Ptr, node: CstNode) -> SsaRef {
     lowerLastType = withSecType(TyStr, sec)
     return dataPtr
 }
+
+// Compare two length-prefixed Crux `str` values by length and byte contents.
+share fn lowerStrEq(lhs: SsaRef, rhs: SsaRef, isNe: bool) -> SsaRef {
+    let resSlot: SsaRef = emitAlloca(8)
+    let idxSlot: SsaRef = emitAlloca(8)
+    let zero: SsaRef = emitConstI64(0)
+    emitStore64(resSlot, zero)
+    emitStore64(idxSlot, zero)
+
+    let sameBlk: BlockId = newIrBlock()
+    let nonSameBlk: BlockId = newIrBlock()
+    let nonNullRhsBlk: BlockId = newIrBlock()
+    let lenChkBlk: BlockId = newIrBlock()
+    let hdrBlk: BlockId = newIrBlock()
+    let bodyBlk: BlockId = newIrBlock()
+    let stepBlk: BlockId = newIrBlock()
+    let doneBlk: BlockId = newIrBlock()
+
+    emitBranch(emitCmp(OpEq, lhs, rhs), sameBlk, nonSameBlk)
+
+    setIrBlock(sameBlk)
+    emitStore64(resSlot, emitConstI64(1))
+    emitJump(doneBlk)
+
+    setIrBlock(nonSameBlk)
+    emitBranch(emitCmp(OpEq, lhs, zero), doneBlk, nonNullRhsBlk)
+
+    setIrBlock(nonNullRhsBlk)
+    emitBranch(emitCmp(OpEq, rhs, zero), doneBlk, lenChkBlk)
+
+    setIrBlock(lenChkBlk)
+    let lenA: SsaRef = emitLoad64(emitSubOffset(lhs, 8))
+    let lenB: SsaRef = emitLoad64(emitSubOffset(rhs, 8))
+    emitBranch(emitCmp(OpEq, lenA, lenB), hdrBlk, doneBlk)
+
+    setIrBlock(hdrBlk)
+    let idx: SsaRef = emitLoad64(idxSlot)
+    emitBranch(emitCmp(OpSLt, idx, lenA), bodyBlk, sameBlk)
+
+    setIrBlock(bodyBlk)
+    let rawA: SsaRef = emitUnop(OpLoad8, SecFlagNone, TyI64, emitAdd(lhs, idx))
+    let rawB: SsaRef = emitUnop(OpLoad8, SecFlagNone, TyI64, emitAdd(rhs, idx))
+    let byteA: SsaRef = emitBinop(OpAnd, SecFlagNone, TyI64, rawA, emitConstI64(255))
+    let byteB: SsaRef = emitBinop(OpAnd, SecFlagNone, TyI64, rawB, emitConstI64(255))
+    emitBranch(emitCmp(OpEq, byteA, byteB), stepBlk, doneBlk)
+
+    setIrBlock(stepBlk)
+    emitStore64(idxSlot, emitAddOffset(idx, 1))
+    emitJump(hdrBlk)
+
+    setIrBlock(doneBlk)
+    let eqVal: SsaRef = emitLoad64(resSlot)
+    if isNe {
+        return emitCmp(OpEq, eqVal, zero)
+    }
+    return emitCmp(OpNe, eqVal, zero)
+}

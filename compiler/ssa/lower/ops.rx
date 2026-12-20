@@ -3,6 +3,7 @@ summon {
     ./lval
     ./closure
     ./wide
+    ./interp
 }
 
 share fn lowerIdentExpr(tree: Ptr, tok: TokenId) -> SsaRef {
@@ -229,6 +230,11 @@ share fn lowerBinaryExpr(tree: Ptr, node: CstNode, tok: TokenId) -> SsaRef {
         lowerLastType = TyBool
         let cmpOp: i64 = if op == TokEqEq { OpEq } else { OpNe }
         return emitBinop(cmpOp, sec, TyBool, tag, emitConstI64(0))
+    }
+    if (typeKind(stripSecType(lhsTy)) == KindStr or typeKind(stripSecType(rhsTy)) == KindStr) and
+       (op == TokEqEq or op == TokBangEq) {
+        lowerLastType = withSecType(TyBool, sec)
+        return lowerStrEq(lhs, rhs, op == TokBangEq)
     }
     return lowerIntBinary(op, sec, lhs, lhsTy, rhs, rhsTy)
 }

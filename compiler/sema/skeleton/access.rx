@@ -45,6 +45,48 @@ share fn setAliasType(id: i64, ty: TypeId) {
     set64(alTypes + id * 8, ty)
 }
 
+// Return the resolved byte size of `tid`, including packed `struct` layouts.
+share fn resolvedTypeByteSize(tid: TypeId) -> i64 {
+    let base: TypeId = stripSecType(tid)
+    let kind: i64 = typeKind(base)
+    if kind == KindStruct {
+        let sz: i64 = structSize(typeP1(base))
+        return if sz > 0 { sz } else { 0 }
+    }
+    if kind == KindArray {
+        return resolvedTypeByteSize(typeP1(base)) * typeP2(base)
+    }
+    return typeByteSize(base)
+}
+
+// Return the ABI alignment in bytes for `tid` (1, 2, 4, or 8).
+share fn resolvedTypeByteAlign(tid: TypeId) -> i64 {
+    let base: TypeId = stripSecType(tid)
+    let kind: i64 = typeKind(base)
+    if kind == KindStruct {
+        let sid: StructId = typeP1(base)
+        let fstart: i64 = structFieldStart(sid)
+        let fcnt: i64 = structFieldCount(sid)
+        mut maxAlign: i64 = 1
+        for fi of 0..fcnt {
+            let fa: i64 = resolvedTypeByteAlign(structFieldType(fstart + fi))
+            if fa > maxAlign { maxAlign = fa }
+        }
+        return maxAlign
+    }
+    if kind == KindArray { return resolvedTypeByteAlign(typeP1(base)) }
+    if kind == KindBool { return 1 }
+    if kind == KindF32 { return 4 }
+    if kind == KindInt {
+        let bits: i64 = typeP1(base)
+        if bits <= 8 { return 1 }
+        if bits <= 16 { return 2 }
+        if bits <= 32 { return 4 }
+        return 8
+    }
+    return 8
+}
+
 // Function and parameter readers
 share fn skelFnName(id: FnId) -> InternId   { return get64(fnNames + id * 8) }
 share fn skelFnRecv(id: FnId) -> StructId   { return get64(fnRecvs + id * 8) }

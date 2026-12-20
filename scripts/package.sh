@@ -51,6 +51,28 @@ if [ -x "${DIST}/crux-tools-linux-x86_64" ]; then
   "${DIST}/crux-tools-linux-x86_64" sbom "@crux/toolchain" "${VERSION}" > "${DIST}/sbom.cdx.json"
 fi
 
+# Bundle zero-libc stdlib + runtime sources so `summon std/...` works from any folder
+STD_STAGE="$(mktemp -d)"
+mkdir -p "${STD_STAGE}/lib" "${STD_STAGE}/bootstrap/abi" "${STD_STAGE}/compiler/core"
+cp -R "${ROOT}/lib/std" "${STD_STAGE}/lib/std"
+cp -R "${ROOT}/lib/rt" "${STD_STAGE}/lib/rt"
+cp -R "${ROOT}/bootstrap/core" "${STD_STAGE}/bootstrap/core"
+cp "${ROOT}/bootstrap/abi/defs.rx" "${STD_STAGE}/bootstrap/abi/defs.rx"
+cp "${ROOT}/compiler/core/softfloat.rx" "${STD_STAGE}/compiler/core/softfloat.rx"
+cp "${ROOT}/compiler/core/types.rx" "${STD_STAGE}/compiler/core/types.rx"
+tar -C "${STD_STAGE}" -czf "${DIST}/crux-std.tar.gz" lib bootstrap compiler
+python3 -B - "${STD_STAGE}" "${DIST}/crux-std.zip" << 'PYEOF'
+import os, sys, zipfile
+src, out = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+    for root, dirs, files in os.walk(src):
+        dirs.sort()
+        for name in sorted(files):
+            full = os.path.join(root, name)
+            zf.write(full, os.path.relpath(full, src).replace("\\", "/"))
+PYEOF
+rm -rf "${STD_STAGE}"
+
 (
   cd "${DIST}"
   LC_ALL=C sha256sum $(LC_ALL=C ls -1 | grep -v -E '^(SHA256SUMS|BLAKE3SUMS)\.txt$') > SHA256SUMS.txt

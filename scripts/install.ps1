@@ -106,6 +106,26 @@ try {
         Write-Host "[PASS] Verified SHA-256 and installed crux-tools.exe to $InstallDir"
     }
 
+    $StdAsset = "crux-std.zip"
+    $StdExpected = Get-ExpectedHash -SumsFile $SumsPath -AssetName $StdAsset
+    if ($StdExpected) {
+        $StdZip = Join-Path $TmpDir $StdAsset
+        Fetch-ReleaseFile -Name $StdAsset -Dest $StdZip
+        $StdActual = (Get-FileHash -Path $StdZip -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($StdActual -ne $StdExpected) {
+            throw "SHA-256 mismatch for $StdAsset (expected $StdExpected, actual $StdActual)"
+        }
+        $Leaf = Split-Path $InstallDir -Leaf
+        $ShareDir = if ($Leaf -ieq "bin") {
+            Join-Path (Split-Path $InstallDir -Parent) "share\crux"
+        } else {
+            Join-Path $InstallDir "share\crux"
+        }
+        New-Item -ItemType Directory -Path $ShareDir -Force | Out-Null
+        Expand-Archive -Path $StdZip -DestinationPath $ShareDir -Force
+        Write-Host "[PASS] Verified SHA-256 and installed Crux stdlib to $ShareDir"
+    }
+
     if ($env:CRUX_NO_MODIFY_PATH -ne "1") {
         if (-not (Test-PathHasDir -PathStr $env:Path -Dir $InstallDir)) {
             $env:Path = "$InstallDir;$env:Path"

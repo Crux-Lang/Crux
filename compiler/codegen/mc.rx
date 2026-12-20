@@ -301,6 +301,7 @@ share fn linuxX64ToAsmGeneric(nr: i64) -> i64 {
         258 => { return 34 }    // mkdirat
         262 => { return 79 }    // newfstatat
         263 => { return 35 }    // unlinkat
+        267 => { return 78 }    // readlinkat
         288 => { return 242 }   // accept4
         291 => { return 20 }    // epoll_create1
         293 => { return 59 }    // pipe2
@@ -322,6 +323,7 @@ share fn linuxX64ToDarwin(nr: i64) -> i64 {
         3   => { return 6 }     // close
         39  => { return 20 }    // getpid
         231 => { return 1 }     // exit
+        318 => { return 500 }   // getentropy
         _   => { return nr }
     }
 }

@@ -133,6 +133,18 @@ if [ -x "${INSTALL_DIR}/crux-tools" ]; then
   echo "[PASS] Verified SHA-256 and installed crux-tools to ${INSTALL_DIR}/crux-tools"
 fi
 
+if has_asset "crux-std.tar.gz"; then
+  fetch_file "crux-std.tar.gz" "${TMP_DIR}/crux-std.tar.gz"
+  verify_sha256 "${TMP_DIR}/crux-std.tar.gz" "${TMP_DIR}/SHA256SUMS.txt" "crux-std.tar.gz"
+  case "${INSTALL_DIR}" in
+    */bin) SHARE_DIR="$(dirname "${INSTALL_DIR}")/share/crux" ;;
+    *)     SHARE_DIR="${INSTALL_DIR}/share/crux" ;;
+  esac
+  mkdir -p "${SHARE_DIR}"
+  tar -xzf "${TMP_DIR}/crux-std.tar.gz" -C "${SHARE_DIR}"
+  echo "[PASS] Verified SHA-256 and installed Crux stdlib to ${SHARE_DIR}"
+fi
+
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ;;
   *)

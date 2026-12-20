@@ -1,5 +1,6 @@
 summon ./state
 summon ./wide
+summon ./interp
 
 const OptPayloadOff: i64 = 8
 
@@ -32,6 +33,11 @@ share fn lowerPatCond(tree: Ptr, pat: CstNode, scrutVal: SsaRef, scrutTy: TypeId
         if tk == TokNone {
             let tag: SsaRef = emitLoad64(scrutVal)
             return emitCmp(OpEq, tag, emitConstI64(0))
+        }
+        if tk == TokStr {
+            let sid: InternId = streamVal(tokens, tok)
+            let off: i64 = addRodataStr(internPtr(sid), internLen(sid))
+            return lowerStrEq(scrutVal, emitConstStr(off), false)
         }
         mut val: i64 = streamVal(tokens, tok)
         if tk == TokTrue { val = 1 }

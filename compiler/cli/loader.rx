@@ -9,6 +9,9 @@ summon {
 
 const InitSourceFilesCap: i64 = 256
 const InitPathSegsCap: i64    = 64
+const SysHostExePath: i64     = 21083
+const SysReadlinkat: i64      = 267
+const AtFdcwdLoader: i64      = -100
 
 mut sourcePaths: Ptr = 0
 mut sourceBufs: Ptr  = 0
@@ -20,6 +23,7 @@ mut sourceRoot: Ptr  = 0
 mut projectRoot: Ptr = 0
 mut projectHasManifest: bool = false
 mut projectLibRoot: Ptr = 0
+mut installedHome: Ptr  = 0
 
 share mut loaderLastAttempted: Ptr = 0
 share mut loaderLastEscaped: bool  = false
@@ -143,10 +147,35 @@ share fn dirOf(path: Ptr) -> Ptr {
     return out
 }
 
+fn findInstalledHome() -> Ptr {
+    let exeBuf: Ptr = mem_alloc(1024)
+    mem_zero(exeBuf, 1024)
+    mut n: i64 = 0
+    unchecked { n = syscall(SysHostExePath, exeBuf, 1023) }
+    if n <= 0 {
+        unchecked { n = syscall(SysReadlinkat, AtFdcwdLoader, "/proc/self/exe", exeBuf, 1023) }
+    }
+    if n <= 0 { return 0 }
+    set8(exeBuf + n, 0)
+    let exeDir: Ptr = dirOf(canonicalizePath(exeBuf))
+    let cands: [Ptr; 3] = [
+        canonicalizePath(join_path(exeDir, "../share/crux")),
+        canonicalizePath(join_path(exeDir, "share/crux")),
+        canonicalizePath(dirOf(exeDir))
+    ]
+    for base of cands {
+        if fileExists(join_path(base, "lib/std")) {
+            return base
+        }
+    }
+    return 0
+}
+
 fn discoverProjectRoots(startDir: Ptr) {
     projectRoot = startDir
     projectHasManifest = false
     projectLibRoot = 0
+    installedHome = findInstalledHome()
 
     mut dir: Ptr = startDir
     for step of 0..12 {
@@ -165,6 +194,9 @@ fn discoverProjectRoots(startDir: Ptr) {
     }
     if projectLibRoot == 0 and fileExists("lib/std") {
         projectLibRoot = toAbsCanonical("lib")
+    }
+    if projectLibRoot == 0 and installedHome != 0 {
+        projectLibRoot = join_path(installedHome, "lib")
     }
 }
 
@@ -280,8 +312,10 @@ share fn resolveSummonPath(owner: i64, rawPath: Ptr, pathFlags: i64) -> i64 {
         let cand: Ptr = joinSlashRx(ownerDir, rawPath)
         loaderLastAttempted = cand
         if (pathFlags & PathFlagRelParent) != 0 and projectHasManifest and not pathWithinRoot(cand, projectRoot) {
-            loaderLastEscaped = true
-            return -1
+            if installedHome == 0 or not pathWithinRoot(cand, installedHome) {
+                loaderLastEscaped = true
+                return -1
+            }
         }
         return loadSource(cand)
     }
@@ -330,6 +364,10 @@ share fn resolveSummonPath(owner: i64, rawPath: Ptr, pathFlags: i64) -> i64 {
             let inSourceRoot: i64 = tryLoadCandidate(joinSlashRx(sourceRoot, rawPath))
             if inSourceRoot >= 0 { return inSourceRoot }
         }
+        if installedHome != 0 {
+            let inHome: i64 = tryLoadCandidate(joinSlashRx(installedHome, rawPath))
+            if inHome >= 0 { return inHome }
+        }
         mut dir: Ptr = ownerDir
         for step of 0..6 {
             let found: i64 = tryLoadCandidate(joinSlashRx(dir, rawPath))
@@ -363,6 +401,10 @@ share fn resolveSummon(owner: i64, mod: Ptr) -> i64 {
     if projectLibRoot != 0 {
         let inLibRoot: i64 = tryLoadCandidate(joinModPath(projectLibRoot, mod))
         if inLibRoot >= 0 { return inLibRoot }
+    }
+    if installedHome != 0 {
+        let inHome: i64 = tryLoadCandidate(joinModPath(installedHome, mod))
+        if inHome >= 0 { return inHome }
     }
     if sourceRoot != 0 {
         let inSourceRoot: i64 = tryLoadCandidate(joinModPath(sourceRoot, mod))

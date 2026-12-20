@@ -81,13 +81,15 @@ jobs:
             ${{ runner.temp }}/dist/crux-tools-linux-riscv64
             ${{ runner.temp }}/dist/sbom.cdx.json
 
-      - name: Upload portable C99 sources
+      - name: Upload portable C99 sources & stdlib bundles
         uses: actions/upload-artifact@v4
         with:
           name: portable-c
           path: |
             ${{ runner.temp }}/dist/crux-portable.c
             ${{ runner.temp }}/dist/crux-tools-portable.c
+            ${{ runner.temp }}/dist/crux-std.tar.gz
+            ${{ runner.temp }}/dist/crux-std.zip
 
   macos:
     name: macOS (Apple Silicon arm64 + Intel x86_64)
@@ -123,18 +125,25 @@ jobs:
           "$OUT/crux-darwin-aarch64" check compiler/main.rx
 
           cat > /tmp/mac_smoke.rx << 'RXEOF'
+          struct Pair { a: i64, b: bool }
           fn main() -> i64 with io {
+              let word: str = ask("w: ")
+              assert(word == "ok", "str eq failed")
+              let bad: i64? = ask("b: ")
+              assert(bad == none, "expected none for non-int")
               let x: i64 = ask("n: ")
+              assert(sizeof(i64) == 8 and alignof(Pair) == 8, "layout check")
+              let r: i64 = rand(1, 100)
+              assert(r >= 1 and r <= 100, "rand range")
               mut sum: i64 = 0
               for i of 1..=x { sum += i }
               say("macOS crux run ok:", sum)
-              if sum != 15 { return 1 }
               return 0
           }
           RXEOF
-          mac_out=$(printf "5\n" | "$OUT/crux-darwin-aarch64" run /tmp/mac_smoke.rx)
+          mac_out=$(printf "ok\nabc\n5\n" | "$OUT/crux-darwin-aarch64" run /tmp/mac_smoke.rx)
           echo "$mac_out"
-          test "$mac_out" = "n: macOS crux run ok: 15"
+          test "$mac_out" = "w: b: n: macOS crux run ok: 15"
 
           "$OUT/crux-darwin-aarch64" build --release --target=c99 -o /tmp/http_router.c examples/http_router.rx
           clang -std=c99 -O1 -w /tmp/http_router.c -o /tmp/http_router -lm
@@ -144,12 +153,24 @@ jobs:
           out=$("$OUT/crux-tools-darwin-aarch64" lint examples/http_router.rx)
           test -z "$out"
 
-          # Verify scripts/install.sh offline on macOS
-          (cd "$OUT" && shasum -a 256 crux-darwin-aarch64 crux-tools-darwin-aarch64 > SHA256SUMS.txt)
-          CRUX_LOCAL_DIR="$OUT" CRUX_INSTALL_DIR="$RUNNER_TEMP/inst" sh scripts/install.sh
-          "$RUNNER_TEMP/inst/crux" selfcheck
-          "$RUNNER_TEMP/inst/crux-tools" version
-          rm -f "$OUT/SHA256SUMS.txt"
+          # Verify scripts/install.sh offline on macOS (including bundled stdlib from /tmp)
+          cp "$RUNNER_TEMP/portable/crux-std.tar.gz" "$OUT/crux-std.tar.gz"
+          (cd "$OUT" && shasum -a 256 crux-darwin-aarch64 crux-tools-darwin-aarch64 crux-std.tar.gz > SHA256SUMS.txt)
+          CRUX_LOCAL_DIR="$OUT" CRUX_INSTALL_DIR="$RUNNER_TEMP/inst/bin" sh scripts/install.sh
+          "$RUNNER_TEMP/inst/bin/crux" selfcheck
+          "$RUNNER_TEMP/inst/bin/crux-tools" version
+          cat > /tmp/mac_std.rx << 'RXEOF'
+          summon std/math
+          summon std/fmt/json
+          fn main() -> i64 with io {
+              let p: i64 = mathAbs(MathTwoBits)
+              assert(p == MathTwoBits, "std/math failed")
+              say("macOS bundled std ok:", p)
+              return 0
+          }
+          RXEOF
+          (cd /tmp && "$RUNNER_TEMP/inst/bin/crux" run /tmp/mac_std.rx)
+          rm -f "$OUT/SHA256SUMS.txt" "$OUT/crux-std.tar.gz"
 
       - name: Upload macOS binaries
         uses: actions/upload-artifact@v4
@@ -206,26 +227,33 @@ jobs:
 
           $SmokeRx = Join-Path $env:RUNNER_TEMP "win_smoke.rx"
           @(
+            'struct Pair { a: i64, b: bool }'
             'fn main() -> i64 with io {'
+            '    let word: str = ask("w: ")'
+            '    assert(word == "ok", "str eq failed")'
+            '    let bad: i64? = ask("b: ")'
+            '    assert(bad == none, "expected none")'
             '    let x: i64 = ask("n: ")'
+            '    assert(sizeof(i64) == 8 and alignof(Pair) == 8, "layout")'
+            '    let r: i64 = rand(1, 100)'
+            '    assert(r >= 1 and r <= 100, "rand range")'
             '    mut sum: i64 = 0'
             '    for i of 1..=x { sum += i }'
             '    say("Windows crux run ok:", sum)'
-            '    if sum != 15 { return 1 }'
             '    return 0'
             '}'
           ) | Set-Content -Path $SmokeRx -Encoding Ascii
-          $WinOut = "5" | & $Crux run $SmokeRx
+          $WinOut = "ok`nabc`n5" | & $Crux run $SmokeRx
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Host $WinOut
-          if ($WinOut.Trim() -ne "n: Windows crux run ok: 15") { throw "Unexpected crux run stdout: $WinOut" }
+          if ($WinOut.Trim() -ne "w: b: n: Windows crux run ok: 15") { throw "Unexpected crux run stdout: $WinOut" }
 
           # Also verify default host target on `crux build` (no --target flag needed on Windows!)
           $SmokeExe = Join-Path $env:RUNNER_TEMP "win_smoke.exe"
           & $Crux build --release -o $SmokeExe $SmokeRx
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $ExeOut = "5" | & $SmokeExe
-          if ($LASTEXITCODE -ne 0 -or $ExeOut.Trim() -ne "n: Windows crux run ok: 15") { throw "Unexpected native exe output: $ExeOut" }
+          $ExeOut = "ok`nabc`n5" | & $SmokeExe
+          if ($LASTEXITCODE -ne 0 -or $ExeOut.Trim() -ne "w: b: n: Windows crux run ok: 15") { throw "Unexpected native exe output: $ExeOut" }
 
           $RouterC = Join-Path $env:RUNNER_TEMP "http_router.c"
           $RouterExe = Join-Path $env:RUNNER_TEMP "http_router.exe"
@@ -241,21 +269,44 @@ jobs:
           $LintOut = & $Tools lint examples\http_router.rx
           if ($LASTEXITCODE -ne 0 -or $LintOut) { throw "Unexpected lint output: $LintOut" }
 
-          # Verify scripts/install.ps1 offline on Windows
+          # Verify scripts/install.ps1 offline on Windows (including bundled stdlib outside repo)
+          $StdZip = Join-Path $Out "crux-std.zip"
+          Copy-Item (Join-Path $env:RUNNER_TEMP "portable\crux-std.zip") $StdZip
           $H1 = (Get-FileHash $Crux -Algorithm SHA256).Hash.ToLowerInvariant()
           $H2 = (Get-FileHash $Tools -Algorithm SHA256).Hash.ToLowerInvariant()
+          $H3 = (Get-FileHash $StdZip -Algorithm SHA256).Hash.ToLowerInvariant()
           @(
             "$H1  crux-windows-x86_64.exe"
             "$H2  crux-tools-windows-x86_64.exe"
+            "$H3  crux-std.zip"
           ) | Set-Content -Path (Join-Path $Out "SHA256SUMS.txt") -Encoding Ascii
           $env:CRUX_LOCAL_DIR = $Out
-          $env:CRUX_INSTALL_DIR = Join-Path $env:RUNNER_TEMP "inst"
+          $env:CRUX_INSTALL_DIR = Join-Path $env:RUNNER_TEMP "inst\bin"
           & .\scripts\install.ps1
-          & (Join-Path $env:CRUX_INSTALL_DIR "crux.exe") selfcheck
+          $InstCrux = Join-Path $env:CRUX_INSTALL_DIR "crux.exe"
+          & $InstCrux selfcheck
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & (Join-Path $env:CRUX_INSTALL_DIR "crux-tools.exe") version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Remove-Item (Join-Path $Out "SHA256SUMS.txt")
+          $WinStdRx = Join-Path $env:RUNNER_TEMP "win_std.rx"
+          @(
+            'summon std/math'
+            'summon std/fmt/json'
+            'fn main() -> i64 with io {'
+            '    let p: i64 = mathAbs(MathTwoBits)'
+            '    assert(p == MathTwoBits, "std/math failed")'
+            '    say("Windows bundled std ok:", p)'
+            '    return 0'
+            '}'
+          ) | Set-Content -Path $WinStdRx -Encoding Ascii
+          Push-Location $env:RUNNER_TEMP
+          try {
+            & $InstCrux run $WinStdRx
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+          Remove-Item (Join-Path $Out "SHA256SUMS.txt"), $StdZip
 
       - name: Upload Windows binaries
         uses: actions/upload-artifact@v4
@@ -297,11 +348,22 @@ jobs:
 
           cat "$REL/SHA256SUMS.txt"
 
-          # Verify fail-closed POSIX installer against assembled release directory
-          CRUX_LOCAL_DIR="$REL" CRUX_INSTALL_DIR="$RUNNER_TEMP/inst" sh scripts/install.sh
-          "$RUNNER_TEMP/inst/crux" version
-          "$RUNNER_TEMP/inst/crux" selfcheck
-          "$RUNNER_TEMP/inst/crux-tools" version
+          # Verify fail-closed POSIX installer against assembled release directory (including bundled stdlib)
+          CRUX_LOCAL_DIR="$REL" CRUX_INSTALL_DIR="$RUNNER_TEMP/inst/bin" sh scripts/install.sh
+          "$RUNNER_TEMP/inst/bin/crux" version
+          "$RUNNER_TEMP/inst/bin/crux" selfcheck
+          "$RUNNER_TEMP/inst/bin/crux-tools" version
+          cat > /tmp/lin_std.rx << 'RXEOF'
+          summon std/math
+          summon std/fmt/json
+          fn main() -> i64 with io {
+              let p: i64 = mathAbs(MathTwoBits)
+              assert(p == MathTwoBits, "std/math failed")
+              say("Linux bundled std ok:", p)
+              return 0
+          }
+          RXEOF
+          (cd /tmp && "$RUNNER_TEMP/inst/bin/crux" run /tmp/lin_std.rx)
 
       - name: Publish GitHub Release
         env:

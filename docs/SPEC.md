@@ -91,7 +91,8 @@ share summon ./internal/parser [parseModule]   // controlled public re-export
   - Conditional imports use `summon when target(os: linux, arch: x86_64) { ... }` or `feature(...)`.
 - **Capability Ceilings (`with`):**
   - Atomic permissions: `fs.read`, `fs.write`, `fs.delete`, `net.connect`, `net.listen`, `io.stdout`, `io.stdin`, `env.read`, `process.spawn`, `clock.read`, `raw` (plus bundles `fs`, `net`, `io`).
-  - Built-in I/O helpers: `say(...)` writes space-separated values followed by a newline (`with io.stdout`); `ask(...)` optionally prints prompt values without a trailing newline (`with io.stdout`) and reads a line from stdin (`with io.stdin`) returning `str` by default or a parsed integer when the expected target type is an integer (`let n: i64 = ask("n: ")`).
+  - Built-in I/O helpers: `say(...)` writes space-separated values followed by a newline (`with io.stdout`); `ask(...)` optionally prints prompt values without a trailing newline (`with io.stdout`) and reads a line from stdin (`with io.stdin`) returning `str` by default, a parsed integer when the expected type is an integer (`let n: i64 = ask("n: ")`), or `none` / `some(n)` when the expected type is an optional integer (`let n: i64? = ask("n: ")`).
+  - Core built-ins: `assert(cond)` / `assert(cond, msg)` aborts on false, `sizeof(T)` / `alignof(T)` evaluate ABI layout at compile time, `rand(min, max)` generates an integer in `[min, max]` using OS entropy, and `==` / `!=` / `when` compare `str` values by content.
   - Effects propagate transitively across direct calls and function pointers. Calling a function or dependency whose required capabilities exceed the enclosing `with` ceiling fails with a call-chain diagnostic (`E-MOD-003`).
 
 ---
