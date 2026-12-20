@@ -2,9 +2,12 @@ summon ./state
 summon ./wide
 summon ./interp
 
+const LinuxSysRead: i64  = 0
 const LinuxSysWrite: i64 = 1
+const FdStdin: i64       = 0
 const FdStdout: i64      = 1
 const StrLenOff: i64     = 8
+const AskLineMax: i64    = 255
 
 fn emitStdoutWrite(ptr: SsaRef, len: SsaRef) {
     let args: Ptr = mem_alloc(4 * 8)
@@ -13,6 +16,15 @@ fn emitStdoutWrite(ptr: SsaRef, len: SsaRef) {
     set64(args + 16, ptr)
     set64(args + 24, len)
     emitSyscall(pushIrArgs(args, 4), 4)
+}
+
+fn emitStdinRead(ptr: SsaRef, len: SsaRef) -> SsaRef {
+    let args: Ptr = mem_alloc(4 * 8)
+    set64(args + 0, emitConstI64(LinuxSysRead))
+    set64(args + 8, emitConstI64(FdStdin))
+    set64(args + 16, ptr)
+    set64(args + 24, len)
+    return emitSyscall(pushIrArgs(args, 4), 4)
 }
 
 fn lowerSayArg(tree: Ptr, argNode: CstNode) {
@@ -48,6 +60,136 @@ fn lowerSayCall(tree: Ptr, callNode: CstNode, rawArgs: i64) -> SsaRef {
     lowerLastType = TyVoid
     lowerLastWideLit = false
     return emitConstI64(0)
+}
+
+fn lowerAskStr() -> SsaRef {
+    let raw: SsaRef = emitAlloca(AskLineMax + 17)
+    let dataPtr: SsaRef = emitAddOffset(raw, StrLenOff)
+    let posSlot: SsaRef = emitAlloca(8)
+    let chSlot: SsaRef = emitAlloca(8)
+    emitStore64(posSlot, emitConstI64(0))
+    emitStore64(chSlot, emitConstI64(0))
+
+    let hdrBlk: BlockId = newIrBlock()
+    let gotBlk: BlockId = newIrBlock()
+    let crBlk: BlockId = newIrBlock()
+    let capBlk: BlockId = newIrBlock()
+    let storeBlk: BlockId = newIrBlock()
+    let doneBlk: BlockId = newIrBlock()
+
+    emitJump(hdrBlk)
+    setIrBlock(hdrBlk)
+    let n: SsaRef = emitStdinRead(chSlot, emitConstI64(1))
+    emitBranch(emitCmp(OpSGt, n, emitConstI64(0)), gotBlk, doneBlk)
+
+    setIrBlock(gotBlk)
+    let rawCh: SsaRef = emitUnop(OpLoad8, SecFlagNone, TyI64, chSlot)
+    let ch: SsaRef = emitBinop(OpAnd, SecFlagNone, TyI64, rawCh, emitConstI64(255))
+    emitBranch(emitCmp(OpEq, ch, emitConstI64(10)), doneBlk, crBlk)
+
+    setIrBlock(crBlk)
+    emitBranch(emitCmp(OpEq, ch, emitConstI64(13)), hdrBlk, capBlk)
+
+    setIrBlock(capBlk)
+    let pos: SsaRef = emitLoad64(posSlot)
+    emitBranch(emitCmp(OpSLt, pos, emitConstI64(AskLineMax)), storeBlk, hdrBlk)
+
+    setIrBlock(storeBlk)
+    emitBinop(OpStore8, SecFlagNone, TyVoid, emitAdd(dataPtr, pos), ch)
+    emitStore64(posSlot, emitAddOffset(pos, 1))
+    emitJump(hdrBlk)
+
+    setIrBlock(doneBlk)
+    let finalLen: SsaRef = emitLoad64(posSlot)
+    emitStore64(raw, finalLen)
+    emitBinop(OpStore8, SecFlagNone, TyVoid, emitAdd(dataPtr, finalLen), emitConstI64(0))
+    lowerLastType = TyStr
+    lowerLastWideLit = false
+    return dataPtr
+}
+
+fn lowerAskInt() -> SsaRef {
+    let valSlot: SsaRef = emitAlloca(8)
+    let negSlot: SsaRef = emitAlloca(8)
+    let gotSlot: SsaRef = emitAlloca(8)
+    let chSlot: SsaRef = emitAlloca(8)
+    emitStore64(valSlot, emitConstI64(0))
+    emitStore64(negSlot, emitConstI64(0))
+    emitStore64(gotSlot, emitConstI64(0))
+    emitStore64(chSlot, emitConstI64(0))
+
+    let hdrBlk: BlockId = newIrBlock()
+    let gotBlk: BlockId = newIrBlock()
+    let minusBlk: BlockId = newIrBlock()
+    let setNegBlk: BlockId = newIrBlock()
+    let loBlk: BlockId = newIrBlock()
+    let hiBlk: BlockId = newIrBlock()
+    let accumBlk: BlockId = newIrBlock()
+    let doneBlk: BlockId = newIrBlock()
+    let applyNegBlk: BlockId = newIrBlock()
+    let retBlk: BlockId = newIrBlock()
+
+    emitJump(hdrBlk)
+    setIrBlock(hdrBlk)
+    let n: SsaRef = emitStdinRead(chSlot, emitConstI64(1))
+    emitBranch(emitCmp(OpSGt, n, emitConstI64(0)), gotBlk, doneBlk)
+
+    setIrBlock(gotBlk)
+    let rawCh: SsaRef = emitUnop(OpLoad8, SecFlagNone, TyI64, chSlot)
+    let ch: SsaRef = emitBinop(OpAnd, SecFlagNone, TyI64, rawCh, emitConstI64(255))
+    emitBranch(emitCmp(OpEq, ch, emitConstI64(10)), doneBlk, minusBlk)
+
+    setIrBlock(minusBlk)
+    let isMinus: SsaRef = emitBinop(
+        OpAnd, SecFlagNone, TyBool,
+        emitCmp(OpEq, ch, emitConstI64(45)),
+        emitCmp(OpEq, emitLoad64(gotSlot), emitConstI64(0))
+    )
+    emitBranch(isMinus, setNegBlk, loBlk)
+
+    setIrBlock(setNegBlk)
+    emitStore64(negSlot, emitConstI64(1))
+    emitJump(hdrBlk)
+
+    setIrBlock(loBlk)
+    emitBranch(emitCmp(OpSGe, ch, emitConstI64(48)), hiBlk, hdrBlk)
+
+    setIrBlock(hiBlk)
+    emitBranch(emitCmp(OpSLe, ch, emitConstI64(57)), accumBlk, hdrBlk)
+
+    setIrBlock(accumBlk)
+    let cur: SsaRef = emitLoad64(valSlot)
+    let digit: SsaRef = emitBinop(OpSub, SecFlagNone, TyI64, ch, emitConstI64(48))
+    let next: SsaRef = emitAdd(emitBinop(OpMul, SecFlagNone, TyI64, cur, emitConstI64(10)), digit)
+    emitStore64(valSlot, next)
+    emitStore64(gotSlot, emitConstI64(1))
+    emitJump(hdrBlk)
+
+    setIrBlock(doneBlk)
+    let res: SsaRef = emitLoad64(valSlot)
+    emitBranch(emitCmp(OpNe, emitLoad64(negSlot), emitConstI64(0)), applyNegBlk, retBlk)
+
+    setIrBlock(applyNegBlk)
+    emitStore64(valSlot, emitBinop(OpSub, SecFlagNone, TyI64, emitConstI64(0), res))
+    emitJump(retBlk)
+
+    setIrBlock(retBlk)
+    lowerLastType = TyI64
+    lowerLastWideLit = false
+    return emitLoad64(valSlot)
+}
+
+fn lowerAskCall(tree: Ptr, callNode: CstNode, rawArgs: i64) -> SsaRef {
+    for i of 0..rawArgs {
+        if i > 0 {
+            emitStdoutWrite(emitConstStr(addRodataStr(" ", 1)), emitConstI64(1))
+        }
+        lowerSayArg(tree, cstNthChild(tree, callNode, i + 1))
+    }
+    if (cstFlags(tree, callNode) & CstFlagAskInt) != 0 {
+        return lowerAskInt()
+    }
+    return lowerAskStr()
 }
 
 fn lowerRawWidthBuiltin(tree: Ptr, callNode: CstNode, name: InternId, rawArgs: i64) -> SsaRef {
@@ -201,5 +343,6 @@ share fn lowerBuiltinCall(tree: Ptr, callNode: CstNode, name: InternId, rawArgs:
         return slot
     }
     if internEq(name, "say") and rawArgs >= 1 { return lowerSayCall(tree, callNode, rawArgs) }
+    if internEq(name, "ask") { return lowerAskCall(tree, callNode, rawArgs) }
     return lowerRawWidthBuiltin(tree, callNode, name, rawArgs)
 }

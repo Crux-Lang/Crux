@@ -32,6 +32,14 @@ share fn testOwnershipAndSecurityRules() -> i64 {
     checkTrue("E-EOP-001 rejects say without with io",
         not checkSnippet("fn f() $ say(\"hi\") `") and hasDiagCode("E-EOP-001"))
 
+    checkTrue("E-EOP-001 rejects ask without with io.stdin",
+        not checkSnippet("fn f() -> str $ return ask() `") and hasDiagCode("E-EOP-001"))
+
+    checkTrue("ask() accepts string and integer bindings under with io",
+        checkSnippet(
+            "fn f() -> i64 with io $ let s: str = ask(\"n: \")\n let x: i64 = ask(\"x: \")\n say(s)\n return x `"
+        ))
+
     checkTrue("E-EOP-002 rejects value escaping with extent",
         not checkSnippet(
             str_join(

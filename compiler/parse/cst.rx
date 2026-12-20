@@ -120,6 +120,7 @@ share const CstFlagTaint: i64       = 16
 share const CstFlagInclusive: i64   = 32
 share const CstFlagAfterFail: i64   = 64
 share const CstFlagHasRecv: i64     = 128
+share const CstFlagAskInt: i64      = 1
 
 // Path root flags stored in `NodeModPath` node flags byte
 share const PathFlagSlash: i64      = 2

@@ -190,7 +190,7 @@ share fn checkExpr(tree: Ptr, node: CstNode, expected: TypeId, isEscaping: bool)
     if kind == NodeCatch       { return checkCatchExpr(tree, node, span) }
     if kind == NodePipe        { return checkPipeExpr(tree, node, expected) }
     if kind == NodeField       { return checkFieldExpr(tree, node, tok, span) }
-    if kind == NodeCall        { return checkCallExpr(tree, node) }
+    if kind == NodeCall        { return checkCallExpr(tree, node, expected) }
     if kind == NodeIndex       { return checkIndexExpr(tree, node, span) }
     if kind == NodeStructLit   { return checkStructLit(tree, node) }
     if kind == NodeArrayLit or kind == NodeArrayRepeat { return checkArrayLit(tree, node, kind, expected) }

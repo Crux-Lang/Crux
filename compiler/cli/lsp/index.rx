@@ -840,7 +840,7 @@ share fn lspAnalyzeDoc(uri: Ptr, src: Ptr, len: ByteLen) -> i64 {
             capMask |= CapBitFs
             capOsCalls += 1
         } else if str_eq(name, "os_write") or str_eq(name, "os_read") or
-                  str_eq(name, "put_str") or str_eq(name, "say") {
+                  str_eq(name, "put_str") or str_eq(name, "say") or str_eq(name, "ask") {
             capMask |= CapBitStdio
             capOsCalls += 1
         } else if str_eq(name, "os_mmap") or str_eq(name, "os_munmap") {

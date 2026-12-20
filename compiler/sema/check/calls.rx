@@ -1,7 +1,7 @@
 summon ./state
 
-// Type-check built-in compiler functions (`say`, `ct_select`, `some`, raw ops, sanitizers)
-share fn checkBuiltinCall(tree: Ptr, callNode: CstNode, name: InternId) -> TypeId {
+// Type-check built-in compiler functions (`say`, `ask`, `ct_select`, `some`, raw ops, sanitizers)
+share fn checkBuiltinCall(tree: Ptr, callNode: CstNode, name: InternId, expected: TypeId) -> TypeId {
     let argCount: i64 = cstChildCount(tree, callNode) - 1
     let span: Span64 = cstSpan(tree, callNode)
 
@@ -16,6 +16,25 @@ share fn checkBuiltinCall(tree: Ptr, callNode: CstNode, name: InternId) -> TypeI
             checkFlowSec(TyStr, argTy, cstSpan(tree, argNode))
         }
         return TyVoid
+    }
+    if internEq(name, "ask") {
+        mut reqMask: i64 = AuthIoStdin
+        if argCount > 0 { reqMask |= AuthIoStdout }
+        recordDirectCapEffect(checkCurFn, reqMask, safeLocalGrant)
+        if requireAuth(reqMask, span, "ask", 3) {
+            markFnDirectCapDiag(checkCurFn)
+        }
+        for i of 0..argCount {
+            let argNode: CstNode = cstNthChild(tree, callNode, i + 1)
+            let argTy: TypeId = checkExpr(tree, argNode, TyError, false)
+            checkFlowSec(TyStr, argTy, cstSpan(tree, argNode))
+        }
+        let expBase: TypeId = stripSecType(expected)
+        if expected > 0 and not isErrorType(expected) and typeKind(expBase) == KindInt {
+            setCstFlags(tree, callNode, cstFlags(tree, callNode) | CstFlagAskInt)
+            return expected
+        }
+        return TyStr
     }
     if internEq(name, "release_secret") or internEq(name, "bless_clean") {
         if argCount != 1 {
@@ -191,7 +210,7 @@ share fn checkFnCall(
 }
 
 // Type-check a call expression (`f(x)`, `obj.m(x)`, `mod.f(x)`, or closure call)
-share fn checkCallExpr(tree: Ptr, node: CstNode) -> TypeId {
+share fn checkCallExpr(tree: Ptr, node: CstNode, expected: TypeId) -> TypeId {
     let tokens: Ptr = cstTokens(tree)
     let callee: CstNode = cstNthChild(tree, node, 0)
 
@@ -262,7 +281,7 @@ share fn checkCallExpr(tree: Ptr, node: CstNode) -> TypeId {
 
     if cstKind(tree, callee) == NodeIdent {
         let name: InternId = streamVal(tokens, cstTok(tree, callee))
-        let builtinTy: TypeId = checkBuiltinCall(tree, node, name)
+        let builtinTy: TypeId = checkBuiltinCall(tree, node, name, expected)
         if builtinTy >= 0 { return setNodeType(node, builtinTy) }
         let fnId: FnId = findVisibleFn(name, -1, curCheckFile)
         if fnId >= 0 { return setNodeType(node, checkFnCall(tree, node, fnId, false, TyError, false)) }
