@@ -469,7 +469,12 @@ share fn a64EmitInst(id: InstId) {
         }
         OpSyscall => {
             let isDarwin: bool = str_eq(activeTargetOs, "macos") or str_eq(activeTargetOs, "darwin")
-            let nrReg: RegId = if isDarwin { 16 } else { A64X8 }
+            for sysIdx of 1..b {
+                if sysIdx <= 6 {
+                    a64LoadRef(sysIdx - 1, irArgAt(a, sysIdx))
+                }
+            }
+            let nrReg: RegId = if isDarwin { A64X16 } else { A64X8 }
             if b > 0 {
                 mut nrRef: SsaRef = irArgAt(a, 0)
                 while refTag(nrRef) == RefTagInst and instOp(refIdx(nrRef)) == OpCopy {
@@ -481,11 +486,6 @@ share fn a64EmitInst(id: InstId) {
                     a64Movz(nrReg, mapped, 0)
                 } else {
                     a64LoadRef(nrReg, nrRef)
-                }
-            }
-            for sysIdx of 1..b {
-                if sysIdx <= 6 {
-                    a64LoadRef(sysIdx - 1, irArgAt(a, sysIdx))
                 }
             }
             a64W(if isDarwin { A64InsnSvc80 } else { A64InsnSvc0 })
