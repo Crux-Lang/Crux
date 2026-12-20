@@ -82,6 +82,16 @@ pick_cc() {
   return 1
 }
 
+add_to_profile() {
+  profile_file="$1"
+  path_line="export PATH=\"${INSTALL_DIR}:\$PATH\""
+  if [ -f "${profile_file}" ] && grep -F "${INSTALL_DIR}" "${profile_file}" >/dev/null 2>&1; then
+    return 0
+  fi
+  printf '\n# Crux toolchain\n%s\n' "${path_line}" >> "${profile_file}"
+  echo "[PASS] Added ${INSTALL_DIR} to ${profile_file}"
+}
+
 fetch_file "SHA256SUMS.txt" "${TMP_DIR}/SHA256SUMS.txt"
 mkdir -p "${INSTALL_DIR}"
 
@@ -125,5 +135,16 @@ fi
 
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ;;
-  *) echo "Note: add ${INSTALL_DIR} to your PATH (e.g., export PATH=\"${INSTALL_DIR}:\$PATH\")" ;;
+  *)
+    if [ -z "${CRUX_LOCAL_DIR:-}" ] && [ -z "${CRUX_INSTALL_DIR:-}" ] && [ "${CRUX_NO_MODIFY_PATH:-0}" != "1" ]; then
+      case "${SHELL:-}" in
+        */zsh)  add_to_profile "${HOME}/.zshrc" ;;
+        */bash) add_to_profile "${HOME}/.bashrc" ;;
+        *)      add_to_profile "${HOME}/.profile" ;;
+      esac
+    fi
+    echo "Run: export PATH=\"${INSTALL_DIR}:\$PATH\" (or open a new terminal) to use 'crux' now."
+    ;;
 esac
+
+"${INSTALL_DIR}/crux" version

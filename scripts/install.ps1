@@ -3,6 +3,8 @@
 # Supports local offline verification mode via `$env:CRUX_LOCAL_DIR = "C:\path\to\dist"`.
 
 $ErrorActionPreference = "Stop"
+$OldProgress = $ProgressPreference
+$ProgressPreference = "SilentlyContinue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
 
 $Version    = if ($env:CRUX_VERSION)     { $env:CRUX_VERSION }     else { "0.1.0" }
@@ -36,6 +38,16 @@ function Fetch-ReleaseFile {
     }
 }
 
+function Test-PathHasDir {
+    param([string]$PathStr, [string]$Dir)
+    if (-not $PathStr) { return $false }
+    $Target = $Dir.TrimEnd('\')
+    foreach ($Entry in ($PathStr -split ';')) {
+        if ($Entry.Trim().TrimEnd('\') -ieq $Target) { return $true }
+    }
+    return $false
+}
+
 try {
     $SumsPath = Join-Path $TmpDir "SHA256SUMS.txt"
     Fetch-ReleaseFile -Name "SHA256SUMS.txt" -Dest $SumsPath
@@ -52,7 +64,8 @@ try {
     }
 
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-    Copy-Item -Path $BinPath -Destination (Join-Path $InstallDir "crux.exe") -Force
+    $CruxExe = Join-Path $InstallDir "crux.exe"
+    Copy-Item -Path $BinPath -Destination $CruxExe -Force
     Write-Host "[PASS] Verified SHA-256 and installed crux.exe to $InstallDir"
 
     $ToolsExpected = Get-ExpectedHash -SumsFile $SumsPath -AssetName $ToolsAsset
@@ -67,10 +80,22 @@ try {
         Write-Host "[PASS] Verified SHA-256 and installed crux-tools.exe to $InstallDir"
     }
 
-    if (-not (($env:Path -split ';') -contains $InstallDir)) {
-        Write-Host "Note: add $InstallDir to your PATH:"
-        Write-Host "  setx PATH `"`$env:PATH;$InstallDir`""
+    if ($env:CRUX_NO_MODIFY_PATH -ne "1") {
+        if (-not (Test-PathHasDir -PathStr $env:Path -Dir $InstallDir)) {
+            $env:Path = "$InstallDir;$env:Path"
+        }
+        if (-not $env:CRUX_LOCAL_DIR) {
+            $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
+            if (-not (Test-PathHasDir -PathStr $UserPath -Dir $InstallDir)) {
+                $NewUserPath = if ([string]::IsNullOrWhiteSpace($UserPath)) { $InstallDir } else { "$UserPath;$InstallDir" }
+                [Environment]::SetEnvironmentVariable("Path", $NewUserPath, "User")
+                Write-Host "[PASS] Added $InstallDir to your User PATH (active now and in new terminals)"
+            }
+        }
     }
+
+    & $CruxExe version
 } finally {
+    $ProgressPreference = $OldProgress
     Remove-Item -Path $TmpDir -Recurse -Force -ErrorAction SilentlyContinue
 }
