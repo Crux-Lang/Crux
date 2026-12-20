@@ -263,7 +263,11 @@ share fn linkMacho64(arm64: bool) -> Ptr {
     pos = writeSegment(
         img, pos, "__LINKEDIT", 10, MachoVmBase + leOff, leVmSz, leOff, leFileSz, ProtRead, 0
     )
-    writeMachoTailCmds(img, pos, leOff, fixLen, textOff, csOff, csSz)
+    mut entryOff: i64 = textOff
+    if irEntryFn >= 0 and mcFnOffs != 0 {
+        entryOff = textOff + get64(mcFnOffs + irEntryFn * 8)
+    }
+    writeMachoTailCmds(img, pos, leOff, fixLen, entryOff, csOff, csSz)
 
     if mcLen > 0 {
         mem_copy(img + textOff, mcText, mcLen)
