@@ -1,3 +1,4 @@
+summon core/target
 summon ./alu
 
 fn relEmitTailCall(argsOff: i64, argCount: i64, targetFn: FnId) {
@@ -186,7 +187,20 @@ share fn relEmitInst(id: InstId, nextLiveBlk: BlockId) -> bool {
                 sysArgs = 7
             }
             relLoadRegArgs(a, sysArgs, true)
-            x64Syscall()
+            if str_eq(activeTargetOs, "windows") {
+                mcAddRel(McRelWinSys, x64CallRel32(), 0)
+            } else {
+                if b > 0 and (str_eq(activeTargetOs, "darwin") or str_eq(activeTargetOs, "macos")) {
+                    mut nrRef: SsaRef = irArgAt(a, 0)
+                    while refTag(nrRef) == RefTagInst and instOp(refIdx(nrRef)) == OpCopy {
+                        nrRef = instA(refIdx(nrRef))
+                    }
+                    if refTag(nrRef) == RefTagInst and instOp(refIdx(nrRef)) == OpIConst {
+                        x64MovRi64(X64Rax, 0x2000000 | linuxX64ToDarwin(instImm(refIdx(nrRef))))
+                    }
+                }
+                x64Syscall()
+            }
             relStoreInst(id, X64Rax)
             return false
         }

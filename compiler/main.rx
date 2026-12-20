@@ -41,6 +41,7 @@ enum CliCmd {
     Dev,
     Release,
     Build,
+    Run,
     Compile,
     Boot,
     Selfhost,
@@ -69,7 +70,7 @@ struct CmdAlias {
 }
 
 fn lookupCliCmd(name: Ptr) -> CliCmd {
-    let table: [CmdAlias; 32] = [
+    let table: [CmdAlias; 33] = [
         CmdAlias { name: "version",     cmd: CliCmd.Version },
         CmdAlias { name: "--version",   cmd: CliCmd.Version },
         CmdAlias { name: "selfcheck",   cmd: CliCmd.Selfcheck },
@@ -78,6 +79,7 @@ fn lookupCliCmd(name: Ptr) -> CliCmd {
         CmdAlias { name: "dev",         cmd: CliCmd.Dev },
         CmdAlias { name: "release",     cmd: CliCmd.Release },
         CmdAlias { name: "build",       cmd: CliCmd.Build },
+        CmdAlias { name: "run",         cmd: CliCmd.Run },
         CmdAlias { name: "compile",     cmd: CliCmd.Compile },
         CmdAlias { name: "boot",        cmd: CliCmd.Boot },
         CmdAlias { name: "selfhost",    cmd: CliCmd.Selfhost },
@@ -112,7 +114,7 @@ fn lookupCliCmd(name: Ptr) -> CliCmd {
 }
 
 fn runBuild(args: CliArgs, positionalOut: bool, defaultRelease: bool) -> ExitCode {
-    mut target: Ptr   = "x86_64-linux-none"
+    mut target: Ptr   = defaultHostTarget()
     mut out: Ptr      = 0
     mut src: Ptr      = 0
     mut json: bool    = false
@@ -157,6 +159,59 @@ fn runBuild(args: CliArgs, positionalOut: bool, defaultRelease: bool) -> ExitCod
         return ExitUsage
     }
     return cmdBuild(target, out, src, json, release)
+}
+
+fn runScript(args: CliArgs) -> ExitCode {
+    mut target: Ptr   = defaultHostTarget()
+    mut src: Ptr      = 0
+    mut release: bool = true
+    mut scriptStart: i64 = args.argc
+
+    resetCompileFeatures()
+    mut idx: i64 = 2
+    while idx < args.argc {
+        let arg: Ptr = args.at(idx)
+        let targetFlag: Ptr = stripPrefix(arg, "--target=")
+        let featFlag: Ptr   = stripPrefix(arg, "--feature=")
+        let cpuFlag: Ptr    = stripPrefix(arg, "--cpu-feature=")
+
+        if str_eq(arg, "--release") or str_eq(arg, "-O2") {
+            release = true
+        } else if str_eq(arg, "--dev") or str_eq(arg, "-O0") {
+            release = false
+        } else if str_eq(arg, "--target") and idx + 1 < args.argc {
+            idx += 1
+            target = args.at(idx)
+        } else if targetFlag != 0 {
+            target = targetFlag
+        } else if featFlag != 0 {
+            addCompileFeature(featFlag)
+        } else if cpuFlag != 0 {
+            addCpuFeature(cpuFlag)
+        } else {
+            src = arg
+            scriptStart = idx + 1
+            if scriptStart < args.argc and str_eq(args.at(scriptStart), "--") {
+                scriptStart += 1
+            }
+            break
+        }
+        idx += 1
+    }
+
+    if src == 0 {
+        put_err("usage: crux run [--dev|--release] [--target=<target>] <src.rx> [-- args...]\n")
+        return ExitUsage
+    }
+
+    let extraCount: i64 = args.argc - scriptStart
+    let childArgv: Ptr = mem_alloc((extraCount + 2) * 8)
+    set64(childArgv, 0)
+    for k of 0..extraCount {
+        set64(childArgv + (k + 1) * 8, args.at(scriptStart + k))
+    }
+    set64(childArgv + (extraCount + 1) * 8, 0)
+    return cmdRun(target, src, release, childArgv)
 }
 
 fn runSealCache(dir: Ptr, path: Ptr) -> ExitCode {
@@ -230,6 +285,7 @@ fn dispatchCmd(args: CliArgs) -> ExitCode {
         CliCmd.Dev     => { return runBuild(args, false, false) }
         CliCmd.Release => { return runBuild(args, false, true) }
         CliCmd.Build   => { return runBuild(args, false, false) }
+        CliCmd.Run     => { return runScript(args) }
         CliCmd.Compile => { return runBuild(args, true, false) }
         CliCmd.Boot    => { return cmdBoot(exe, args.argc, args.argv) }
         CliCmd.Selfhost => {

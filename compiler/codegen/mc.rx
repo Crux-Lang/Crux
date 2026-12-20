@@ -13,6 +13,7 @@ share const McRelCall: i64   = 1
 share const McRelRodata: i64 = 2
 share const McRelData: i64   = 3
 share const McRelFaddr: i64  = 4
+share const McRelWinSys: i64 = 5
 share const W64NoSucc: i64   = 0xFFFFFFFF
 
 share const McRlKind: i64 = 0
@@ -286,6 +287,7 @@ share fn linuxX64ToAsmGeneric(nr: i64) -> i64 {
         59  => { return 221 }   // execve
         61  => { return 260 }   // wait4
         62  => { return 129 }   // kill
+        63  => { return 160 }   // uname
         72  => { return 25 }    // fcntl
         74  => { return 82 }    // fsync
         77  => { return 46 }    // ftruncate
@@ -308,6 +310,18 @@ share fn linuxX64ToAsmGeneric(nr: i64) -> i64 {
         324 => { return 283 }   // membarrier
         425 => { return 425 }   // io_uring_setup
         435 => { return 435 }   // clone3
+        _   => { return nr }
+    }
+}
+
+// Translate canonical Linux x86-64 syscall numbers into macOS BSD syscall numbers.
+share fn linuxX64ToDarwin(nr: i64) -> i64 {
+    when nr {
+        0   => { return 3 }     // read
+        1   => { return 4 }     // write
+        3   => { return 6 }     // close
+        39  => { return 20 }    // getpid
+        231 => { return 1 }     // exit
         _   => { return nr }
     }
 }

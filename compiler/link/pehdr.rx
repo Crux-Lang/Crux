@@ -122,8 +122,115 @@ share fn emitPeArm64Stub(buf: Ptr, off: i64, textRva: i64, mainOff: i64, iatExit
     return 24
 }
 
+share const PeX64SysStubCap: i64 = 160
+
+struct PeStubBuf {
+    buf: Ptr,
+    pos: i64
+}
+
+mut fn PeStubBuf.b1(v: i64) {
+    set8(.buf + .pos, v)
+    .pos += 1
+}
+
+mut fn PeStubBuf.b2(v: i64) {
+    set16(.buf + .pos, v)
+    .pos += 2
+}
+
+mut fn PeStubBuf.b4(v: i64) {
+    set32(.buf + .pos, v)
+    .pos += 4
+}
+
+mut fn PeStubBuf.b3(a: i64, b: i64, c: i64) {
+    .b1(a)
+    .b1(b)
+    .b1(c)
+}
+
+// Emit Win64 ABI syscall bridge (`write` -> GetStdHandle + WriteFile, `exit_group` -> ExitProcess).
+share fn emitPeX64SysStub(buf: Ptr, off: i64, textRva: i64, iatBase: i64) -> i64 {
+    mut s: PeStubBuf = PeStubBuf { buf: buf, pos: off }
+    s.b4(0x01F88348)
+    s.b1(0x74)
+    let jeWriteOff: i64 = s.pos
+    s.b1(0)
+    s.b2(0x3D48)
+    s.b4(231)
+    s.b1(0x74)
+    let jeExitOff: i64 = s.pos
+    s.b1(0)
+    s.b3(0x48, 0xC7, 0xC0)
+    s.b4(-38)
+    s.b1(0xC3)
+
+    set8(buf + jeExitOff, s.pos - (jeExitOff + 1))
+    s.b2(0xF989)
+    s.b4(0xF0E48348)
+    s.b4(0x20EC8348)
+    s.b2(0x15FF)
+    s.b4(iatBase - (textRva + s.pos + 4))
+    s.b2(0x0B0F)
+
+    set8(buf + jeWriteOff, s.pos - (jeWriteOff + 1))
+    s.b1(0x55)
+    s.b3(0x48, 0x89, 0xE5)
+    s.b1(0x57)
+    s.b1(0x56)
+    s.b1(0x52)
+    s.b2(0x5041)
+    s.b2(0x5141)
+    s.b2(0x5241)
+    s.b4(0xF0E48348)
+    s.b4(0x30EC8348)
+
+    s.b1(0xB9)
+    s.b4(-11)
+    s.b4(0xF87D8348)
+    s.b1(2)
+    s.b2(0x0575)
+    s.b1(0xB9)
+    s.b4(-12)
+    s.b2(0x15FF)
+    s.b4((iatBase + 8) - (textRva + s.pos + 4))
+
+    s.b3(0x48, 0x89, 0xC1)
+    s.b4(0xF0558B48)
+    s.b4(0xE8458B4C)
+    s.b4(0x244C8D4C)
+    s.b1(0x28)
+    s.b4(0x2444C748)
+    s.b1(0x28)
+    s.b4(0)
+    s.b4(0x2444C748)
+    s.b1(0x20)
+    s.b4(0)
+    s.b2(0x15FF)
+    s.b4((iatBase + 16) - (textRva + s.pos + 4))
+
+    s.b2(0xC085)
+    s.b2(0x0674)
+    s.b4(0x2824448B)
+    s.b2(0x07EB)
+    s.b3(0x48, 0xC7, 0xC0)
+    s.b4(-1)
+
+    s.b4(0xD0658D48)
+    s.b2(0x5A41)
+    s.b2(0x5941)
+    s.b2(0x5841)
+    s.b1(0x5A)
+    s.b1(0x5E)
+    s.b1(0x5F)
+    s.b1(0x5D)
+    s.b1(0xC3)
+    return s.pos - off
+}
+
 // Patch text relocations for x86-64 or ARM64 PE32+.
-share fn patchPe64Relocs(isArm64: bool, roRva: i64, textRva: i64, dataRva: i64) {
+share fn patchPe64Relocs(isArm64: bool, roRva: i64, textRva: i64, dataRva: i64, sysStubOff: i64) {
     if isArm64 {
         patchRelocs(ElfArchArm64, PeImageBase + roRva, PeImageBase + textRva, PeImageBase + dataRva)
         return
@@ -136,6 +243,8 @@ share fn patchPe64Relocs(isArm64: bool, roRva: i64, textRva: i64, dataRva: i64) 
         let rip: i64  = textRva + off + 4
         if kind == McRelCall or kind == McRelFaddr {
             mcPatch4(off, (textRva + get64(mcFnOffs + tgt * 8)) - rip)
+        } else if kind == McRelWinSys {
+            mcPatch4(off, (textRva + sysStubOff) - rip)
         } else if kind == McRelRodata {
             mcPatch4(off, (roRva + tgt) - rip)
         } else if kind == McRelData {

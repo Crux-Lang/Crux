@@ -116,6 +116,7 @@ CRUX_BIN=./bin/crux node scripts/test_lsp.mjs
 ## Common Commands
 
 ```bash
+./bin/crux run <src.rx> [-- args...]
 ./bin/crux build [--dev|--release] [--target=<triple>] -o <out> <src.rx>
 ./bin/crux check <src.rx>
 ./bin/crux summon <tree|why|audit|unused|conflicts|graph> <entry.rx>

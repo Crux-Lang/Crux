@@ -90,7 +90,8 @@ rm -rf "$TMP"
 ### Compiler (`./bin/crux`)
 - `crux version | selfcheck | --explain <CODE|LABEL>` — Print version, run built-in self-check, or explain a diagnostic code or plain-English label.
 - `crux check [--parallel | --json | --save-cache <out.rxdb> <src.rx> | --verify-cache <in.rxdb>] <file.rx>` — Lex, parse, typecheck, verify extent/security/capability rules, and export/verify RXD query cache plates.
-- `crux build [--dev|--release|-O0|-O2] [--target=<target>] [--feature=<f>] [--json] -o <out> <src.rx>` — Build a native binary (`crux dev` and `crux release` are aliases).
+- `crux run [--dev|--release|-O0|-O2] [--target=<target>] [--feature=<f>] <src.rx> [-- args...]` — Compile to a temporary native binary for the host OS/architecture, run it directly (including `say(...)` output), and clean up automatically.
+- `crux build [--dev|--release|-O0|-O2] [--target=<target>] [--feature=<f>] [--json] -o <out> <src.rx>` — Build a native binary (`crux dev` and `crux release` are aliases; defaults to the current host OS/architecture).
 - `crux summon <tree|why|audit|unused|conflicts|graph> [--target=<t>] [--feature=<f>] [--format svg|dot] <entry.rx> [module]` — Inspect module dependency trees, inclusion chains, capability ceilings, unused imports, conflicts/cycles, and SVG/DOT graphs.
 - `crux compile --target=<target> <out> <src.rx>` — Cross-compile to any of the 20 core targets (`x86_64/aarch64/riscv64/i386/armv7/riscv32` Linux, `aarch64-android-none`, `aarch64-macos-none`, `x86_64-darwin-none`, `x86_64/aarch64/i386` Windows, `x86_64-freebsd-none`, `x86_64-openbsd-none`, `x86_64-uefi-none`, `i386-multiboot-none`, `aarch64-image-none`, `riscv64-opensbi-none`, `thumbv7m-none-eabi`, `wasm32-wasi`, and `c99`). Experimental 8/16-bit MCU emitters (`avr`, `msp430`) live in `contrib/mcu/`.
 - `crux boot --mode=full <compiler_dir>` — Run the self-hosting verification gate.

@@ -4,6 +4,7 @@
 // x9-x15 as scratch temporaries. Unresolved branch offsets are queued in `codegen/mc`
 // and patched in place once every basic block's byte offset is known.
 
+summon core/target
 summon ssa/builders
 summon codegen/mc
 
@@ -15,6 +16,7 @@ share const A64InsnBl: i64          = 0x94000000
 share const A64InsnB: i64           = 0x14000000
 share const A64InsnCbnzX9: i64      = 0xB5000009
 share const A64InsnSvc0: i64        = 0xD4000001
+const A64InsnSvc80: i64             = 0xD4001001
 share const A64InsnBrk0: i64        = 0xD4200000
 share const A64InsnBrk1: i64        = 0xD4200020
 share const A64InsnStpFpLr: i64     = 0xA9BF7BFD
@@ -466,16 +468,19 @@ share fn a64EmitInst(id: InstId) {
             return
         }
         OpSyscall => {
+            let isDarwin: bool = str_eq(activeTargetOs, "macos") or str_eq(activeTargetOs, "darwin")
+            let nrReg: RegId = if isDarwin { 16 } else { A64X8 }
             if b > 0 {
                 mut nrRef: SsaRef = irArgAt(a, 0)
                 while refTag(nrRef) == RefTagInst and instOp(refIdx(nrRef)) == OpCopy {
                     nrRef = instA(refIdx(nrRef))
                 }
                 if refTag(nrRef) == RefTagInst and instOp(refIdx(nrRef)) == OpIConst {
-                    let mapped: i64 = linuxX64ToAsmGeneric(instImm(refIdx(nrRef)))
-                    a64Movz(A64X8, mapped, 0)
+                    let rawNr: i64 = instImm(refIdx(nrRef))
+                    let mapped: i64 = if isDarwin { linuxX64ToDarwin(rawNr) } else { linuxX64ToAsmGeneric(rawNr) }
+                    a64Movz(nrReg, mapped, 0)
                 } else {
-                    a64LoadRef(A64X8, nrRef)
+                    a64LoadRef(nrReg, nrRef)
                 }
             }
             for sysIdx of 1..b {
@@ -483,7 +488,7 @@ share fn a64EmitInst(id: InstId) {
                     a64LoadRef(sysIdx - 1, irArgAt(a, sysIdx))
                 }
             }
-            a64W(A64InsnSvc0)
+            a64W(if isDarwin { A64InsnSvc80 } else { A64InsnSvc0 })
             a64StoreInst(id, A64X0)
             return
         }

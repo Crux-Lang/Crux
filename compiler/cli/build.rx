@@ -1,10 +1,89 @@
-// Build driver (`dev`, `release`, `build`, `compile`) from source to any of the 22 targets
+// Build & run driver (`dev`, `release`, `build`, `compile`, `run`) across all targets
 
 summon {
     ./check
     ssa/lower/module
     ssa/verify
     ./targets
+}
+
+const SysHostKind: i64   = 21080
+const SysHostSpawn: i64  = 21081
+const SysHostTmpDir: i64 = 21082
+const SysUname: i64      = 63
+
+share fn hostOsKind() -> i64 {
+    mut kind: i64 = 0
+    unchecked { kind = syscall(SysHostKind) }
+    if kind >= 0 { return kind }
+    let uts: Ptr = mem_alloc(512)
+    mem_zero(uts, 512)
+    mut rc: i64 = 0
+    unchecked { rc = syscall(SysUname, uts) }
+    if rc == 0 {
+        let mach: Ptr = uts + 260
+        if str_eq(mach, "aarch64") or str_eq(mach, "arm64") { return 4 }
+        if str_eq(mach, "riscv64") { return 5 }
+    }
+    return 0
+}
+
+share fn defaultHostTarget() -> Ptr {
+    when hostOsKind() {
+        1 => { return "x86_64-windows-none" }
+        2 => { return "aarch64-macos-none" }
+        3 => { return "x86_64-darwin-none" }
+        4 => { return "aarch64-linux-none" }
+        5 => { return "riscv64-linux-none" }
+        _ => { return "x86_64-linux-none" }
+    }
+}
+
+fn buildRunTempPath(hostKind: i64) -> Ptr {
+    let dirBuf: Ptr = mem_alloc(512)
+    mut dlen: i64 = 0
+    unchecked { dlen = syscall(SysHostTmpDir, dirBuf, 512) }
+    if dlen <= 0 {
+        mem_copy(dirBuf, "/tmp", 5)
+        dlen = 4
+    }
+    let pidBuf: Ptr = mem_alloc(32)
+    let pidLen: i64 = fmt_i64_dec(pidBuf, os_getpid())
+    let ext: Ptr = if hostKind == 1 { ".exe" } else { "" }
+    let extLen: i64 = str_len(ext)
+    let out: Ptr = mem_alloc(dlen + 10 + pidLen + extLen + 1)
+    mut pos: i64 = 0
+    mem_copy(out + pos, dirBuf, dlen)
+    pos += dlen
+    mem_copy(out + pos, "/crux_run_", 10)
+    pos += 10
+    mem_copy(out + pos, pidBuf, pidLen)
+    pos += pidLen
+    if extLen > 0 {
+        mem_copy(out + pos, ext, extLen)
+        pos += extLen
+    }
+    set8(out + pos, 0)
+    return out
+}
+
+share fn cmdRun(target: Ptr, src: Ptr, release: bool, childArgv: Ptr) -> ExitCode {
+    let hostKind: i64 = hostOsKind()
+    let tmpOut: Ptr = buildRunTempPath(hostKind)
+    let status: ExitCode = cmdBuild(target, tmpOut, src, false, release)
+    if status != ExitOk {
+        return status
+    }
+    set64(childArgv, tmpOut)
+    mut rc: ExitCode = 0
+    if hostKind == 1 {
+        unchecked { rc = syscall(SysHostSpawn, tmpOut, childArgv) }
+    } else {
+        let stBuf: Ptr = mem_alloc(16)
+        rc = os_spawn_wait_buf(tmpOut, childArgv, stBuf)
+    }
+    os_unlink(tmpOut)
+    return rc
 }
 
 share fn lowerToIr(src: Ptr, json: bool) -> ExitCode {

@@ -53,19 +53,18 @@ jobs:
 
           "$D/crux-linux-x86_64" version
           "$D/crux-linux-x86_64" selfcheck
-          "$D/crux-linux-x86_64" build --release -o /tmp/ex_x64 examples/http_router.rx
-          /tmp/ex_x64
+          "$D/crux-linux-x86_64" run examples/http_router.rx
           "$D/crux-tools-linux-x86_64" version
 
           qemu-aarch64 "$D/crux-linux-aarch64" version
           qemu-aarch64 "$D/crux-linux-aarch64" selfcheck
-          qemu-aarch64 "$D/crux-linux-aarch64" build --release --target=aarch64-linux-none -o /tmp/ex_arm64 examples/http_router.rx
+          qemu-aarch64 "$D/crux-linux-aarch64" build --release -o /tmp/ex_arm64 examples/http_router.rx
           qemu-aarch64 /tmp/ex_arm64
           qemu-aarch64 "$D/crux-tools-linux-aarch64" version
 
           qemu-riscv64 "$D/crux-linux-riscv64" version
           qemu-riscv64 "$D/crux-linux-riscv64" selfcheck
-          qemu-riscv64 "$D/crux-linux-riscv64" build --release --target=riscv64-linux-none -o /tmp/ex_rv64 examples/http_router.rx
+          qemu-riscv64 "$D/crux-linux-riscv64" build --release -o /tmp/ex_rv64 examples/http_router.rx
           qemu-riscv64 /tmp/ex_rv64
           qemu-riscv64 "$D/crux-tools-linux-riscv64" version
 
@@ -124,16 +123,17 @@ jobs:
           "$OUT/crux-darwin-aarch64" check compiler/main.rx
 
           cat > /tmp/mac_smoke.rx << 'RXEOF'
-          fn add(a: i64, b: i64) -> i64 { return a + b }
-          fn main() -> i64 {
-              if add(20, 22) != 42 { return 1 }
+          fn main() -> i64 with io.stdout {
+              mut sum: i64 = 0
+              for i of 1..=5 { sum += i }
+              say("macOS crux run ok:", sum)
+              if sum != 15 { return 1 }
               return 0
           }
           RXEOF
-          "$OUT/crux-darwin-aarch64" build --release --target=aarch64-macos-none -o /tmp/mac_smoke /tmp/mac_smoke.rx
-          file /tmp/mac_smoke
-          chmod +x /tmp/mac_smoke
-          /tmp/mac_smoke
+          mac_out=$("$OUT/crux-darwin-aarch64" run /tmp/mac_smoke.rx)
+          echo "$mac_out"
+          test "$mac_out" = "macOS crux run ok: 15"
 
           "$OUT/crux-darwin-aarch64" build --release --target=c99 -o /tmp/http_router.c examples/http_router.rx
           clang -std=c99 -O1 -w /tmp/http_router.c -o /tmp/http_router -lm
@@ -204,18 +204,26 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $SmokeRx = Join-Path $env:RUNNER_TEMP "win_smoke.rx"
-          $SmokeExe = Join-Path $env:RUNNER_TEMP "win_smoke.exe"
           @(
-            'fn add(a: i64, b: i64) -> i64 { return a + b }'
-            'fn main() -> i64 {'
-            '    if add(20, 22) != 42 { return 1 }'
+            'fn main() -> i64 with io.stdout {'
+            '    mut sum: i64 = 0'
+            '    for i of 1..=5 { sum += i }'
+            '    say("Windows crux run ok:", sum)'
+            '    if sum != 15 { return 1 }'
             '    return 0'
             '}'
           ) | Set-Content -Path $SmokeRx -Encoding Ascii
-          & $Crux build --release --target=x86_64-windows-none -o $SmokeExe $SmokeRx
+          $WinOut = & $Crux run $SmokeRx
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $SmokeExe
+          Write-Host $WinOut
+          if ($WinOut.Trim() -ne "Windows crux run ok: 15") { throw "Unexpected crux run stdout: $WinOut" }
+
+          # Also verify default host target on `crux build` (no --target flag needed on Windows!)
+          $SmokeExe = Join-Path $env:RUNNER_TEMP "win_smoke.exe"
+          & $Crux build --release -o $SmokeExe $SmokeRx
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $ExeOut = & $SmokeExe
+          if ($LASTEXITCODE -ne 0 -or $ExeOut.Trim() -ne "Windows crux run ok: 15") { throw "Unexpected native exe output: $ExeOut" }
 
           $RouterC = Join-Path $env:RUNNER_TEMP "http_router.c"
           $RouterExe = Join-Path $env:RUNNER_TEMP "http_router.exe"

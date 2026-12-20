@@ -12,6 +12,7 @@ share fn printUsage() {
     put_str("  crux version | selfcheck | --explain <CODE|category>\n")
     put_str("  crux check [--json | --parallel <files...> | --save-cache <out.rxdb> <src.rx>] <file.rx>\n")
     put_str("  crux build [--dev|--release|-O0|-O2] [--target=<t>] [--feature=<f>] [--json] -o <out> <src.rx>\n")
+    put_str("  crux run [--dev|--release|-O0|-O2] [--target=<t>] [--feature=<f>] <src.rx> [-- args...]\n")
     put_str("  crux compile --target=<target> <out> <src.rx>\n")
     put_str("  crux summon <tree|why|audit|unused|conflicts|graph> [--format svg|dot] <entry.rx> [module]\n")
     put_str("  crux boot --mode=full <compiler_dir> | --mode=fast (--lock=<lock.rxd> <bin> | <bin> <b3>)\n")

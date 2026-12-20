@@ -17,7 +17,9 @@ share fn linkPe64(arch: i64, isUefi: bool) -> Ptr {
     let rawTextLen: i64 = if mcLen > 0 { mcLen } else { 16 }
     let winEntryOff: i64 = (rawTextLen + 15) & (-16)
     let stubLen: i64 = if isArm64 { 24 } else if isUefi { 18 } else { 22 }
-    let textLen: i64 = winEntryOff + stubLen
+    let hasWinSys: bool = not isArm64 and not isUefi
+    let sysStubOff: i64 = (winEntryOff + stubLen + 15) & (-16)
+    let textLen: i64 = if hasWinSys { sysStubOff + PeX64SysStubCap } else { winEntryOff + stubLen }
     let dataLen: i64 = if irGlobCount > 0 { irGlobCount * 8 } else { 16 }
 
     let fnMetaRec: PeFnMeta = buildPeFnMeta(textLen)
@@ -73,7 +75,7 @@ share fn linkPe64(arch: i64, isUefi: bool) -> Ptr {
     let imgSz: i64 = peAlign(eiaRva + eiaLen, PeSectAlign)
     let total: i64 = eiaRawOff + eiaRawSz
 
-    patchPe64Relocs(isArm64, roRva, textRva, dataRva)
+    patchPe64Relocs(isArm64, roRva, textRva, dataRva, sysStubOff)
 
     let img: Ptr = mem_alloc(total)
     mem_zero(img, total)
@@ -88,11 +90,13 @@ share fn linkPe64(arch: i64, isUefi: bool) -> Ptr {
     let opt: i64 = PeHdrOff + 24
     set16(img + opt + 0, PeMagicPlus)
     set32(img + opt + 4, textRawSz)
+    set32(img + opt + 8, roRawSz + dataRawSz + idataRawSz + pdataRawSz + relocRawSz + eiaRawSz)
     set32(img + opt + 16, textRva + winEntryOff)
     set32(img + opt + 20, textRva)
     set64(img + opt + 24, PeImageBase)
     set32(img + opt + 32, PeSectAlign)
     set32(img + opt + 36, PeFileAlign)
+    set16(img + opt + 40, 6)
     set16(img + opt + 48, 6)
     set32(img + opt + 56, imgSz)
     set32(img + opt + 60, hdrRaw)
@@ -124,8 +128,14 @@ share fn linkPe64(arch: i64, isUefi: bool) -> Ptr {
     if irRodataLen > 0 { mem_copy(img + roRawOff, irRodataBuf, irRodataLen) }
     if mcLen > 0       { mem_copy(img + textRawOff, mcText, mcLen) }
     let mainOff: i64 = if irEntryFn >= 0 { get64(mcFnOffs + irEntryFn * 8) } else { 0 }
-    if isArm64 { emitPeArm64Stub(img + textRawOff, winEntryOff, textRva, mainOff, get64(iatMeta + 0)) }
-    else { emitPeX64Stub(img + textRawOff, winEntryOff, textRva, mainOff, get64(iatMeta + 0), isUefi) }
+    if isArm64 {
+        emitPeArm64Stub(img + textRawOff, winEntryOff, textRva, mainOff, get64(iatMeta + 0))
+    } else {
+        emitPeX64Stub(img + textRawOff, winEntryOff, textRva, mainOff, get64(iatMeta + 0), isUefi)
+        if hasWinSys {
+            emitPeX64SysStub(img + textRawOff, sysStubOff, textRva, get64(iatMeta + 0))
+        }
+    }
     for i of 0..irGlobCount {
         mut val: i64 = irGlobInitVal(i)
         if irGlobIsString(i) { val = PeImageBase + roRva + val }
