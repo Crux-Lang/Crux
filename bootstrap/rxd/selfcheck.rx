@@ -1,0 +1,142 @@
+summon ./compile
+
+// Populate one 32-byte flat record entry
+fn putFlatRec(recs: Ptr, idx: i64, key: Ptr, kind: i64, val: i64, len: ByteLen) -> i64 {
+    let base: Ptr = recs + idx * 32
+    set64(base + 0, key)
+    set64(base + 8, kind)
+    set64(base + 16, val)
+    set64(base + 24, len)
+    return 0
+}
+
+fn checkFlatPlate(lenBox: Ptr) -> RxdPlate {
+    let recs: Ptr = mem_alloc(3 * 32)
+    putFlatRec(recs, 0, "name",   RxdKind.Str,  "@crux/boot", 10)
+    putFlatRec(recs, 1, "budget", RxdKind.I64,  268435456,    0)
+    putFlatRec(recs, 2, "code",   RxdKind.Blob, "ABCD",       4)
+
+    let plate: RxdPlate = buildFlatPlate(recs, 3, 0)
+    let len: ByteLen = rxdOutLen
+    if plate == 0 or verifyPlate(plate, len) != RxdOk { return 0 }
+
+    let name: Ptr = plateFindRoot(plate, "name")
+    let budget: Ptr = plateFindRoot(plate, "budget")
+    if slotInt(budget) != 268435456 or slotLen(name) != 10 { return 0 }
+    if not mem_eq(slotPtr(plate, name), "@crux/boot", 10) { return 0 }
+    set64(lenBox, len)
+    return plate
+}
+
+fn checkTextCompile() -> bool {
+    let text: Ptr = "budget: 256MB\nlat: 50ns\ncnt: 42_u64\nok: true\nsig: hex\"deadbeef\"\nraw: b64\"Q1JVWA==\"\nitems: [\"a\", \"b\"]\n"
+    let plate: RxdPlate = compileRxdText(text, str_len(text))
+    if plate == 0 or verifyPlate(plate, rxdOutLen) != RxdOk { return false }
+
+    if slotInt(plateFindRoot(plate, "budget")) != 268435456 { return false }
+    if slotInt(plateFindRoot(plate, "lat")) != 50 { return false }
+    let cnt: Ptr = plateFindRoot(plate, "cnt")
+    if slotKind(cnt) != RxdKind.U64 or slotInt(cnt) != 42 { return false }
+    if slotInt(plateFindRoot(plate, "ok")) != 1 { return false }
+
+    let sig: Ptr = plateFindRoot(plate, "sig")
+    if slotKind(sig) != RxdKind.Blob or slotLen(sig) != 4 or get8(slotPtr(plate, sig)) != 0xDE {
+        return false
+    }
+    let raw: Ptr = plateFindRoot(plate, "raw")
+    if slotKind(raw) != RxdKind.Blob or slotLen(raw) != 4 or not mem_eq(slotPtr(plate, raw), "CRUX", 4) {
+        return false
+    }
+    return slotCount(plateFindRoot(plate, "items")) == 2
+}
+
+// Verify alignment, hash, reserved-byte, alias, flag, and key tampering fail closed
+fn checkPlateTamper(plate: RxdPlate, len: ByteLen) -> bool {
+    if verifyPlate(plate + 1, len) != RxdErrAlign { return false }
+
+    set8(plate + RxdHeaderSize, get8(plate + RxdHeaderSize) ^ 1)
+    let bitRc: i64 = verifyPlate(plate, len)
+    set8(plate + RxdHeaderSize, get8(plate + RxdHeaderSize) ^ 1)
+    if bitRc != RxdErrHash { return false }
+
+    set8(plate + 50, 1)
+    let resRc: i64 = verifyPlate(plate, len)
+    set8(plate + 50, 0)
+    if resRc != RxdErrHeader { return false }
+
+    let trailer: i64 = get64(plate + RxdHeadTrailer)
+    let blobSlot: Ptr = plate + RxdHeaderSize + 2 * RxdPairSize + RxdSlotSize
+    let origBlob: i64 = get64(blobSlot)
+    let arena: i64 = get64(plate + RxdHeadArena)
+    set64(blobSlot, RxdKind.Blob | (arena << 16))
+    blake3_hash(plate, trailer, plate + trailer)
+    let aliasRc: i64 = verifyPlate(plate, len)
+    set64(blobSlot, origBlob)
+    if aliasRc != RxdErrOrder { return false }
+
+    set16(plate + RxdHeadFlags, RxdFlagLe | RxdFlagSealed)
+    let flagRc: i64 = verifyPlate(plate, len)
+    set16(plate + RxdHeadFlags, RxdFlagLe | RxdFlagSealed | RxdFlagBlake3)
+    if flagRc != RxdErrHeader { return false }
+
+    let origKey: i64 = get64(plate + RxdHeaderSize)
+    set64(plate + RxdHeaderSize, RxdKind.I64)
+    blake3_hash(plate, trailer, plate + trailer)
+    let keyRc: i64 = verifyPlate(plate, len)
+    set64(plate + RxdHeaderSize, origKey)
+    blake3_hash(plate, trailer, plate + trailer)
+    return keyRc == RxdErrHeader
+}
+
+fn checkEdgeCases() -> bool {
+    let dup: Ptr = "a: 1\na: 2\n"
+    if compileRxdText(dup, str_len(dup)) != 0 { return false }
+
+    let raw: Ptr = "doc: \"\"\"\nline1\nline2\"\"\"\n"
+    let rp: RxdPlate = compileRxdText(raw, str_len(raw))
+    if rp == 0 or verifyPlate(rp, rxdOutLen) != RxdOk { return false }
+    let doc: Ptr = plateFindRoot(rp, "doc")
+    if doc == 0 or slotLen(doc) != 11 { return false }
+
+    let vec: Ptr = mem_alloc(24)
+    set64(vec + 0, 10)
+    set64(vec + 8, 20)
+    set64(vec + 16, 30)
+    let recs: Ptr = mem_alloc(64)
+    putFlatRec(recs, 0, "pi",  RxdKind.F64,    0x400921FB54442D18, 0)
+    putFlatRec(recs, 1, "vec", RxdKind.VecI64, vec,                3)
+    let fp: RxdPlate = buildFlatPlate(recs, 2, 0)
+    if fp == 0 or verifyPlate(fp, rxdOutLen) != RxdOk { return false }
+    if slotInt(plateFindRoot(fp, "pi")) != 0x400921FB54442D18 { return false }
+    if plateVecAt(fp, plateFindRoot(fp, "vec"), 2) != 30 { return false }
+
+    // RXD v1 inline short-string packing (<= 7B uses zero arena bytes).
+    let shortSrc: Ptr = "tag: \"crux\"\nempty: \"\"\nseven: \"1234567\"\n"
+    let sp: RxdPlate = compileRxdText(shortSrc, str_len(shortSrc))
+    let spLen: ByteLen = rxdOutLen
+    if sp == 0 or verifyPlate(sp, spLen) != RxdOk { return false }
+    let tagSlot: Ptr = plateFindRoot(sp, "tag")
+    let sevSlot: Ptr = plateFindRoot(sp, "seven")
+    if not slotIsInline(tagSlot) or slotLen(tagSlot) != 4 { return false }
+    if not mem_eq(slotPtr(sp, tagSlot), "crux", 4) { return false }
+    if not slotIsInline(sevSlot) or slotLen(sevSlot) != 7 { return false }
+    if get64(sp + RxdHeadArena) != get64(sp + RxdHeadTrailer) { return false }
+
+    // Non-zero trailing padding byte in inline short string must fail closed.
+    let spTrailer: i64 = get64(sp + RxdHeadTrailer)
+    set8(tagSlot + 15, 0x7F)
+    blake3_hash(sp, spTrailer, sp + spTrailer)
+    let padRc: i64 = verifyPlate(sp, spLen)
+    set8(tagSlot + 15, 0)
+    blake3_hash(sp, spTrailer, sp + spTrailer)
+    return padRc == RxdErrHeader
+}
+
+share fn rxdSelfcheck() -> bool {
+    let lenBox: Ptr = mem_alloc(8)
+    let plate: RxdPlate = checkFlatPlate(lenBox)
+    if plate == 0 { return false }
+    if not checkTextCompile() { return false }
+    if not checkPlateTamper(plate, get64(lenBox)) { return false }
+    return checkEdgeCases()
+}

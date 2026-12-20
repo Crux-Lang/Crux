@@ -1,0 +1,160 @@
+summon {
+    core {
+        bytes
+        blake3
+        sha256
+    }
+    driver/hygiene
+}
+
+// Insertion-sort path pointer array lexicographically
+share fn sortPaths(paths: Ptr, count: i64) -> i64 {
+    for i of 1..count {
+        let key: Ptr = get64(paths + i * 8)
+        mut j: i64 = i - 1
+        while j >= 0 and str_cmp(get64(paths + j * 8), key) > 0 {
+            set64(paths + (j + 1) * 8, get64(paths + j * 8))
+            j -= 1
+        }
+        set64(paths + (j + 1) * 8, key)
+    }
+    return 0
+}
+
+fn sortOrder(paths: Ptr, order: Ptr, count: i64) -> i64 {
+    for i of 1..count {
+        let idx: i64 = get64(order + i * 8)
+        let key: Ptr = get64(paths + idx * 8)
+        mut j: i64 = i - 1
+        while j >= 0 and str_cmp(get64(paths + get64(order + j * 8) * 8), key) > 0 {
+            set64(order + (j + 1) * 8, get64(order + j * 8))
+            j -= 1
+        }
+        set64(order + (j + 1) * 8, idx)
+    }
+    return 0
+}
+
+fn hasDupOrder(paths: Ptr, order: Ptr, count: i64) -> bool {
+    for i of 1..count {
+        let prev: Ptr = get64(paths + get64(order + (i - 1) * 8) * 8)
+        let cur: Ptr = get64(paths + get64(order + i * 8) * 8)
+        if str_eq(prev, cur) { return true }
+    }
+    return false
+}
+
+fn hasDupPaths(paths: Ptr, count: i64) -> bool {
+    for i of 1..count {
+        if str_eq(get64(paths + (i - 1) * 8), get64(paths + i * 8)) {
+            return true
+        }
+    }
+    return false
+}
+
+fn writeRecord(stream: Ptr, pos: i64, path: Ptr, data: Ptr, size: ByteLen) -> i64 {
+    let plen: ByteLen = str_len(path)
+    mut cur: i64 = pos
+    mem_copy(stream + cur, path, plen)
+    cur += plen
+    set8(stream + cur, 0)
+    cur += 1
+    set64(stream + cur, size)
+    cur += 8
+    mem_copy(stream + cur, data, size)
+    return cur + size
+}
+
+fn orderedSize(paths: Ptr, lens: Ptr, order: Ptr, count: i64) -> ByteLen {
+    mut total: ByteLen = 0
+    for i of 0..count {
+        let slot: i64 = get64(order + i * 8)
+        total += str_len(get64(paths + slot * 8)) + 1 + 8 + get64(lens + slot * 8)
+    }
+    return total
+}
+
+// Deterministically hash in-memory source files
+share fn hashBundle(paths: Ptr, bufs: Ptr, lens: Ptr, count: i64, hex: Ptr) -> i64 {
+    let order: Ptr = mem_alloc(count * 8)
+    for i of 0..count {
+        if not isSafePath(get64(paths + i * 8)) { return ErrBadPath }
+        let status: i64 = checkHygiene(get64(bufs + i * 8), get64(lens + i * 8))
+        if status != CleanOk { return status }
+        set64(order + i * 8, i)
+    }
+
+    sortOrder(paths, order, count)
+    if hasDupOrder(paths, order, count) { return ErrDupPath }
+
+    let total: ByteLen = orderedSize(paths, lens, order, count)
+    let work: Extent = extent_new(total + 4096)
+    if work == 0 { return ErrBundleIo }
+    let prev: Extent = extent_push_active(work)
+    after {
+        extent_pop_active(prev)
+        extent_free(work)
+    }
+
+    let stream: Ptr = mem_alloc(total + 1)
+    mut pos: i64 = 0
+    for i of 0..count {
+        let slot: i64 = get64(order + i * 8)
+        pos = writeRecord(stream, pos, get64(paths + slot * 8), get64(bufs + slot * 8), get64(lens + slot * 8))
+    }
+    blake3_hex(stream, pos, hex)
+    return CleanOk
+}
+
+fn loadFiles(dir: Ptr, sorted: Ptr, count: i64, bufs: Ptr, lens: Ptr, totalBox: Ptr) -> i64 {
+    mut total: ByteLen = 0
+    for i of 0..count {
+        let rel: Ptr = get64(sorted + i * 8)
+        let data: Ptr = read_whole_file(join_path(dir, rel))
+        if data == 0 { return ErrBundleIo }
+        let len: ByteLen = io_last_len
+        let status: i64 = checkHygiene(data, len)
+        if status != CleanOk { return status }
+        set64(bufs + i * 8, data)
+        set64(lens + i * 8, len)
+        total += str_len(rel) + 1 + 8 + len
+    }
+    set64(totalBox, total)
+    return CleanOk
+}
+
+// Bundle disk source files and emit digests
+share fn packBundle(dir: Ptr, paths: Ptr, count: i64, out: Ptr, b3: Ptr, sha: Ptr) -> i64 {
+    if count <= 0 { return ErrBundleIo }
+    with extent work(cap: 16777216) {
+        let prev: Extent = extent_push_active(work)
+        after { extent_pop_active(prev) }
+
+        let sorted: Ptr = mem_alloc(count * 8)
+        for i of 0..count {
+            let rel: Ptr = get64(paths + i * 8)
+            if not isSafePath(rel) { return ErrBadPath }
+            set64(sorted + i * 8, rel)
+        }
+        sortPaths(sorted, count)
+        if hasDupPaths(sorted, count) { return ErrDupPath }
+
+        let bufs: Ptr = mem_alloc(count * 8)
+        let lens: Ptr = mem_alloc(count * 8)
+        let totalBox: Ptr = mem_alloc(8)
+        let status: i64 = loadFiles(dir, sorted, count, bufs, lens, totalBox)
+        if status != CleanOk { return status }
+
+        let stream: Ptr = mem_alloc(get64(totalBox) + 1)
+        mut pos: i64 = 0
+        for i of 0..count {
+            pos = writeRecord(stream, pos, get64(sorted + i * 8), get64(bufs + i * 8), get64(lens + i * 8))
+        }
+
+        if out != 0 and not write_whole_file(out, stream, pos, 420) { return ErrBundleIo }
+        if b3 != 0 { blake3_hex(stream, pos, b3) }
+        if sha != 0 { sha256_hex(stream, pos, sha) }
+    }
+    return CleanOk
+}

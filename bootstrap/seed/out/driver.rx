@@ -1,0 +1,248 @@
+// Stage-0 bootstrap build driver (native x86_64-linux-none/s0 and portable c99-posix-none).
+// Full 22-target cross-compilation lives in the Stage-1 compiler (`compiler/`).
+
+summon {
+    core/bytes
+    driver/target
+    seed {
+        lex/loader
+        parse/program
+        sema/check
+        ssa/opt
+    }
+    verify/eia/relink
+    seed/emit {
+        common
+        x64/driver => x64
+        c99/driver => c99
+    }
+    ./elf64
+    ./verify
+    ./rxdb
+}
+
+// Compilation options set by CLI or test harnesses
+share mut optEpoch: i64          = 1
+share mut optRequireSigned: bool = false
+share mut optMinimalElf: bool    = false
+share mut optRelease: bool       = false
+share mut optAuthCeiling: i64    = -1
+share mut optDiagJson: bool      = false
+share mut optDiagQuiet: bool     = false
+share mut optCacheDir: i64       = 0
+share mut lastCacheHit: bool     = false
+
+fn makeCachePath(dir: i64, keyHex: i64) -> i64 {
+    let dlen: i64 = str_len(dir)
+    let klen: i64 = str_len(keyHex)
+    let out: i64 = mem_alloc(dlen + 1 + klen + 6)
+    mem_copy(out, dir, dlen)
+    set8(out + dlen, '/')
+    mem_copy(out + dlen + 1, keyHex, klen)
+    mem_copy(out + dlen + 1 + klen, ".rxdb", 5)
+    set8(out + dlen + 1 + klen + 5, 0)
+    return out
+}
+
+fn targetOutMode(tid: i64) -> i64 {
+    if tid == TargetId.WasiWasm32 or tid == TargetId.C99 or tid == TargetId.Arm64Image or tid == TargetId.Rv64Opensbi {
+        return 420
+    }
+    return 493
+}
+
+fn buildFlagsTag() -> i64 {
+    mut tag: i64 = 0
+    if optRelease { tag |= 1 }
+    if optMinimalElf { tag |= 2 }
+    if optRequireSigned { tag |= 4 }
+    return tag
+}
+
+fn hashAndScheduleProg(prog: i64, tid: i64, outKey: i64) -> i64 {
+    rxdbHashReset()
+    let weights: i64 = mem_alloc(2048 * 8)
+    let batches: i64 = mem_alloc(2048 * 8)
+    let itemKey: i64 = mem_alloc(65)
+    let digest: i64 = mem_alloc(32)
+    mem_zero(digest, 32)
+    let chain: i64 = mem_alloc(104)
+    let tag: i64 = buildFlagsTag()
+
+    mut fcnt: i64 = 0
+    mut cur: i64 = prog
+    while cur != 0 and fcnt < 2048 {
+        let kind: i64 = astGet(cur, AstKind)
+        if kind == Ast.Fn or kind == Ast.Global {
+            rxdbAstHash(cur, tid, optEpoch, itemKey)
+            mem_copy(chain + 0, digest, 32)
+            mem_copy(chain + 32, itemKey, 64)
+            set64(chain + 96, tag)
+            blake3_hash(chain, 104, digest)
+            if kind == Ast.Fn {
+                set64(weights + fcnt * 8, rxdbCountNodes(cur))
+                fcnt += 1
+            }
+        }
+        cur = astGet(cur, AstNext)
+    }
+    let nbatches: i64 = lptSchedule(weights, fcnt, 4, 2048, batches)
+    bytes_to_hex(digest, 32, outKey)
+    return nbatches
+}
+
+fn tryRestoreCached(cachePath: i64, keyHex: i64, tid: i64, outPath: i64) -> bool {
+    let buf: i64 = read_whole_file(cachePath)
+    if buf == 0 or io_last_len < 128 { return false }
+    if rxdbVerifyUnit(buf, io_last_len) != RxdbOk { return false }
+    let sk: i64 = plateFindRoot(buf, "key")
+    let si: i64 = plateFindRoot(buf, "isa")
+    let sa: i64 = plateFindRoot(buf, "abi")
+    let sc: i64 = plateFindRoot(buf, "code")
+    if sk == 0 or si == 0 or sa == 0 or sc == 0 { return false }
+    if slotInt(si) != tid or slotInt(sa) != optEpoch or slotLen(sk) != 64 { return false }
+    if not mem_eq(slotPtr(buf, sk), keyHex, 64) { return false }
+
+    let bptr: i64 = slotPtr(buf, sc)
+    let blen: i64 = slotLen(sc)
+    if blen <= 0 { return false }
+    let skipVerify: bool = tid == TargetId.C99 or (tid == TargetId.LinuxX64 and optMinimalElf and not optRequireSigned)
+    if not skipVerify and verifyBinary(bptr, blen) != EIA_OK { return false }
+    if not write_whole_file(outPath, bptr, blen, targetOutMode(tid)) { return false }
+    lastCacheHit = true
+    return true
+}
+
+fn storeCachedUnit(cachePath: i64, keyHex: i64, tid: i64, outPath: i64) -> i64 {
+    let data: i64 = read_whole_file(outPath)
+    let len: i64 = io_last_len
+    if data == 0 or len <= 0 { return 0 }
+    os_mkdir(optCacheDir, 493)
+    let plate: i64 = rxdbBuildUnit(keyHex, tid, optEpoch, data, len)
+    if plate != 0 and rxdbVerifyUnit(plate, rxdOutLen) == RxdbOk {
+        write_whole_file(cachePath, plate, rxdOutLen, 420)
+    }
+    return 0
+}
+
+fn buildSignedEia(isa: i64, mask: i64) -> i64 {
+    let blob: i64 = buildProgramEia(isa, optEpoch, mask)
+    if optRequireSigned and eiaOutLen <= 0 { return -1 }
+    return blob
+}
+
+fn emitForTarget(tid: i64, outPath: i64, prog: i64, mask: i64) -> i64 {
+    when tid {
+        TargetId.C99 => {
+            if optRequireSigned { return 15 }
+            return emitC99(outPath, prog)
+        }
+        TargetId.LinuxX64 => {
+            let entry: i64 = compileX64(prog, X64Os.Linux)
+            if entry < 0 { return emitErr }
+            if optMinimalElf and not optRequireSigned { return emitElf64Minimal(outPath, entry) }
+            let eb: i64 = buildSignedEia(EIA_ISA_X64, mask)
+            if eb < 0 { return 15 }
+            return emitElf64(outPath, entry, tid, eb, eiaOutLen)
+        }
+        TargetId.OpenbsdX64 | TargetId.FreebsdX64 => {
+            let os: i64 = if tid == TargetId.FreebsdX64 { X64Os.FreeBsd } else { X64Os.OpenBsd }
+            let entry: i64 = compileX64(prog, os)
+            if entry < 0 { return emitErr }
+            let eb: i64 = buildSignedEia(EIA_ISA_X64, mask)
+            if eb < 0 { return 15 }
+            return emitElf64(outPath, entry, tid, eb, eiaOutLen)
+        }
+        _ => { return 64 }
+    }
+}
+
+// Lex, parse, check, optimize, and emit inside active extent
+fn compileInner(tid: i64, outPath: i64, paths: i64, count: i64) -> i64 {
+    lexInit(1048576)
+    for i of 0..count {
+        let rc: i64 = loadFileTree(get64(paths + i * 8))
+        if rc != 0 {
+            addLexDiag(rc)
+            return rc
+        }
+    }
+    if lexFinish() != 0 {
+        addLexDiag(lexErr)
+        return lexErr
+    }
+
+    parseInit(524288)
+    parseWordBits = targetBits(tid)
+    mut prog: i64 = parseProgram()
+    if parseErr != 0 { return parseErr }
+
+    let semaRc: i64 = checkProgram(prog)
+    if semaRc != 0 { return semaRc }
+
+    let mask: i64 = scanCslAuth(prog)
+    if optAuthCeiling >= 0 and checkCaps(mask, optAuthCeiling) != 0 {
+        addDiag("E-EOP-001", 78, 0, 1, "program uses capabilities above --auth-ceiling", "remove privileged OS calls or raise --auth-ceiling", 0, 0)
+        return 78
+    }
+
+    mut cachePath: i64 = 0
+    mut cacheKey: i64 = 0
+    if optRelease or optCacheDir != 0 {
+        if optRelease {
+            prog = rxdbPruneProg(prog, tid == TargetId.WasiWasm32)
+            let optRc: i64 = optimizeProgram(prog)
+            if optRc != 0 { return optRc }
+        }
+        cacheKey = mem_alloc(65)
+        let nbatches: i64 = hashAndScheduleProg(prog, tid, cacheKey)
+        if optCacheDir != 0 {
+            cachePath = makeCachePath(optCacheDir, cacheKey)
+            if tryRestoreCached(cachePath, cacheKey, tid, outPath) { return 0 }
+        } else if optRelease {
+            let meta: i64 = mem_alloc(40)
+            mem_copy(meta + 0, ssaCert32, 32)
+            set64(meta + 32, nbatches)
+            let plate: i64 = rxdbBuildUnit(cacheKey, tid, optEpoch, meta, 40)
+            if plate == 0 or rxdbVerifyUnit(plate, rxdOutLen) != RxdbOk { return 79 }
+        }
+    }
+
+    let emitRc: i64 = emitForTarget(tid, outPath, prog, mask)
+    if emitRc != 0 { return emitRc }
+
+    if cachePath != 0 and cacheKey != 0 {
+        storeCachedUnit(cachePath, cacheKey, tid, outPath)
+    }
+    return 0
+}
+
+share fn compileFiles(triple: i64, outPath: i64, paths: i64, count: i64) -> i64 {
+    let tid: i64 = parseTarget(triple)
+    if tid == TargetId.Unknown or str_eq(targetName(tid), "unknown") { return 64 }
+    if diagSavedBuf == 0 { diagSavedBuf = mem_alloc(4096) }
+    diagSavedLen = 0
+    if ssaCert32 == 0 { ssaCert32 = mem_alloc(32) }
+    mem_zero(ssaCert32, 32)
+    lastCacheHit = false
+    parseStrictS0 = str_eq(triple, "x86_64-linux-s0")
+
+    mut rc: i64 = 70
+    with extent work(cap: 268435456) {
+        let prev: i64 = extent_push_active(work)
+        after {
+            detachDiags()
+            extent_pop_active(prev)
+        }
+        resetDiags()
+        rc = compileInner(tid, outPath, paths, count)
+        if rc != 0 and diagCount() > 0 {
+            let text: i64 = formatAllDiags(optDiagJson)
+            saveDiagSnapshot(text, diagOutLen)
+            if not optDiagQuiet and diagOutLen > 0 {
+                os_write(2, text, diagOutLen)
+            }
+        }
+    }
+    return rc
+}

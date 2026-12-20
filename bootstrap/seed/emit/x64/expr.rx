@@ -1,0 +1,283 @@
+summon ./call
+
+fn x64EmitVar(name: i64, len: i64) -> i64 {
+    let lidx: i64 = emitFindLocal(name, len)
+    if lidx >= 0 {
+        let rec: i64 = emitLocs + lidx * LocRecSize
+        let off: i64 = get64(rec + LocOff)
+        if typeWide(get64(rec + LocType)) {
+            x64SubRsp(128)
+            x64MovRdiRsp()
+            x64LeaRsiRbp(off)
+            x64CallHelper(X64Helper.Copy128)
+            return 0
+        }
+        x64LoadRbp(off)
+        return 0
+    }
+    let gidx: i64 = emitFindGlob(name, len)
+    if gidx >= 0 {
+        let rec: i64 = emitGlobs + gidx * GlobRecSize
+        let ty: i64 = get64(rec + GlobType)
+        if get64(rec + GlobFlags) != 0 {
+            if typeWide(ty) {
+                x64SubRsp(128)
+                x64MovRdiRsp()
+                x64MovRsiPatch(X64Helper.RoAddr, get64(rec + GlobRoOff))
+                x64CallHelper(X64Helper.Copy128)
+                return 0
+            }
+            x64MovRax(get64(rec + GlobBssOff))
+            return 0
+        }
+        if typeWide(ty) {
+            x64SubRsp(128)
+            x64MovRdiRsp()
+            x64MovRsiPatch(X64Helper.BssAddr, get64(rec + GlobBssOff))
+            x64CallHelper(X64Helper.Copy128)
+            return 0
+        }
+        x64MovRaxPatch(X64Helper.BssAddr, get64(rec + GlobBssOff))
+        emitByte(0x48) emitByte(0x8B) emitByte(0x00)           // mov rax, [rax]
+        return 0
+    }
+    emitErr = 30
+    return 0
+}
+
+fn x64EmitInt(node: i64) -> i64 {
+    let big: i64 = astGet(node, AstBig)
+    if big != 0 {
+        let ro: i64 = addRoRaw(big, 128)
+        x64SubRsp(128)
+        x64MovRdiRsp()
+        x64MovRsiPatch(X64Helper.RoAddr, ro)
+        x64CallHelper(X64Helper.Copy128)
+        return 0
+    }
+    x64MovRax(astGet(node, AstVal))
+    return 0
+}
+
+fn x64EmitStr(node: i64) -> i64 {
+    let ro: i64 = addRoString(astGet(node, AstName), astGet(node, AstNameLen))
+    x64MovRaxPatch(X64Helper.RoAddr, ro)
+    return 0
+}
+
+fn x64EmitUnary(node: i64) -> i64 {
+    let sub: i64 = astGet(node, AstA)
+    if astGet(node, AstOp) == Tok.Minus {
+        let rty: i64 = emitExprType(node)
+        if typeWide(rty) {
+            let sty: i64 = emitExprType(sub)
+            x64EmitExpr(sub)
+            if not typeWide(sty) {
+                x64SubRsp(128)
+                x64MovRdiRsp()
+                emitByte(0x48) emitByte(0x89) emitByte(0xC6)   // mov rsi, rax
+                x64MovRdxImm32(typeSigned(sty))
+                x64CallHelper(X64Helper.Widen1024)
+            }
+            x64MovRdiRsp()
+            x64MovRdxImm32(WideAlu.Neg)
+            x64CallHelper(X64Helper.Alu1024)
+            if not typeIsLit(rty) { x64NormWide(rty) }
+        } else {
+            x64EmitExprAs(sub, rty)
+            x64NegRax()
+            if not typeIsLit(rty) { x64NormNarrow(rty) }
+        }
+        return 0
+    }
+    let sty: i64 = emitExprType(sub)
+    x64EmitExpr(sub)
+    x64TestTruthy(sty)
+    x64SetccAl(X64SetEq)
+    return 0
+}
+
+// Emit constant-time masked select for wide values: dst = else ^ ((then ^ else) & mask).
+fn x64EmitCtSelectWide(node: i64, cond: i64, ty: i64) -> i64 {
+    x64EmitExprAs(astGet(node, AstB), ty)
+    x64EmitExprAs(astGet(node, AstC), ty)
+    x64EmitExpr(cond)
+    x64TestTruthy(emitExprType(cond))
+    x64SetccAl(X64SetNe)
+    x64NegRax()                                                          // rax = 0 or -1 (mask)
+    emitByte(0x48) emitByte(0x31) emitByte(0xC9)                         // xor rcx, rcx (byte off)
+    let loop: i64 = emitLen
+    emitByte(0x48) emitByte(0x8B) emitByte(0x14) emitByte(0x0C)          // mov rdx, [rsp+rcx] (else)
+    emitByte(0x48) emitByte(0x8B) emitByte(0xB4) emitByte(0x0C) emitU32(128) // mov rsi, [rsp+rcx+128] (then)
+    emitByte(0x48) emitByte(0x31) emitByte(0xD6)                         // xor rsi, rdx
+    emitByte(0x48) emitByte(0x21) emitByte(0xC6)                         // and rsi, rax
+    emitByte(0x48) emitByte(0x31) emitByte(0xD6)                         // xor rsi, rdx
+    emitByte(0x48) emitByte(0x89) emitByte(0xB4) emitByte(0x0C) emitU32(128) // mov [rsp+rcx+128], rsi
+    emitByte(0x48) emitByte(0x83) emitByte(0xC1) emitByte(8)             // add rcx, 8
+    emitByte(0x48) emitByte(0x81) emitByte(0xF9) emitU32(128)            // cmp rcx, 128
+    x64JccTo(X64CcLt, loop)
+    x64AddRsp(128)
+    return 0
+}
+
+// Emit constant-time CMOVNE select for narrow values
+fn x64EmitCtSelectNarrow(node: i64, cond: i64, ty: i64) -> i64 {
+    x64EmitExprAs(astGet(node, AstB), ty)
+    emitByte(0x50)                                                       // push rax (then)
+    x64EmitExprAs(astGet(node, AstC), ty)
+    emitByte(0x50)                                                       // push rax (else)
+    x64EmitExpr(cond)
+    x64TestTruthy(emitExprType(cond))
+    emitByte(0x59)                                                       // pop rcx (else)
+    emitByte(0x5A)                                                       // pop rdx (then)
+    emitByte(0x48) emitByte(0x89) emitByte(0xC8)                         // mov rax, rcx
+    emitByte(0x48) emitByte(0x0F) emitByte(0x45) emitByte(0xC2)          // cmovne rax, rdx
+    return 0
+}
+
+// Emit conditional if-expression (constant-time or branching)
+fn x64EmitIfExpr(node: i64) -> i64 {
+    let cond: i64 = astGet(node, AstA)
+    let rty: i64 = emitExprType(node)
+    if astGet(node, AstOp) == 1 {
+        if typeWide(rty) { return x64EmitCtSelectWide(node, cond, rty) }
+        return x64EmitCtSelectNarrow(node, cond, rty)
+    }
+    x64EmitExpr(cond)
+    x64TestTruthy(emitExprType(cond))
+    let alt: i64 = x64Jcc(X64CcEq)
+    x64EmitExprAs(astGet(node, AstB), rty)
+    let done: i64 = x64Jmp()
+    patchRel32(alt, emitLen)
+    x64EmitExprAs(astGet(node, AstC), rty)
+    patchRel32(done, emitLen)
+    return 0
+}
+
+fn x64EmitLogic(op: i64, lhs: i64, rhs: i64) -> i64 {
+    x64EmitExpr(lhs)
+    x64TestTruthy(emitExprType(lhs))
+    let cc: i64 = if op == Tok.Or { X64CcNe } else { X64CcEq }
+    let short: i64 = x64Jcc(cc)
+    x64EmitExpr(rhs)
+    x64TestTruthy(emitExprType(rhs))
+    x64SetccAl(X64SetNe)
+    let done: i64 = x64Jmp()
+    patchRel32(short, emitLen)
+    if op == Tok.And { x64ZeroRax() } else { x64MovRax(1) }
+    patchRel32(done, emitLen)
+    return 0
+}
+
+fn x64EmitNarrowCmp(op: i64, ty: i64) -> i64 {
+    emitByte(0x48) emitByte(0x39) emitByte(0xC8)               // cmp rax, rcx
+    let sgn: i64 = typeSigned(ty)
+    mut cc: i64 = X64SetEq
+    when op {
+        Tok.Ne => { cc = X64SetNe }
+        Tok.Lt => { cc = if sgn == 1 { X64SetLt } else { X64SetB } }
+        Tok.Le => { cc = if sgn == 1 { X64SetLe } else { X64SetBe } }
+        Tok.Gt => { cc = if sgn == 1 { X64SetGt } else { X64SetA } }
+        Tok.Ge => { cc = if sgn == 1 { X64SetGe } else { X64SetAe } }
+        _      => {}
+    }
+    x64SetccAl(cc)
+    return 0
+}
+
+fn x64EmitNarrowBin(op: i64, ty: i64, lhs: i64, rhs: i64) -> i64 {
+    x64EmitExprAs(lhs, ty)
+    emitByte(0x50)                                             // push rax (lhs)
+    if op == Tok.Shl or op == Tok.Shr {
+        let rty: i64 = emitExprType(rhs)
+        x64EmitExpr(rhs)
+        if typeWide(rty) {
+            emitByte(0x48) emitByte(0x8B) emitByte(0x04) emitByte(0x24) // mov rax, [rsp] (shift count)
+            x64AddRsp(128)
+        }
+    } else {
+        x64EmitExprAs(rhs, ty)
+    }
+    emitByte(0x48) emitByte(0x89) emitByte(0xC1)                         // mov rcx, rax (rhs)
+    emitByte(0x58)                                                       // pop rax (lhs)
+    when op {
+        Tok.Plus => {
+            emitByte(0x48) emitByte(0x01) emitByte(0xC8)                 // add rax, rcx
+            x64NormNarrow(ty)
+        }
+        Tok.Minus => {
+            emitByte(0x48) emitByte(0x29) emitByte(0xC8)                 // sub rax, rcx
+            x64NormNarrow(ty)
+        }
+        Tok.Star => {
+            emitByte(0x48) emitByte(0x0F) emitByte(0xAF) emitByte(0xC1)  // imul rax, rcx
+            x64NormNarrow(ty)
+        }
+        Tok.Slash | Tok.Percent => {
+            if typeSigned(ty) == 1 {
+                emitByte(0x48) emitByte(0x99)                            // cqo
+                emitByte(0x48) emitByte(0xF7) emitByte(0xF9)             // idiv rcx
+            } else {
+                emitByte(0x48) emitByte(0x31) emitByte(0xD2)             // xor rdx, rdx
+                emitByte(0x48) emitByte(0xF7) emitByte(0xF1)             // div rcx
+            }
+            if op == Tok.Percent { emitByte(0x48) emitByte(0x89) emitByte(0xD0) } // mov rax, rdx
+            x64NormNarrow(ty)
+        }
+        Tok.Amp => {
+            emitByte(0x48) emitByte(0x21) emitByte(0xC8)                 // and rax, rcx
+            x64NormNarrow(ty)
+        }
+        Tok.Pipe => {
+            emitByte(0x48) emitByte(0x09) emitByte(0xC8)                 // or rax, rcx
+            x64NormNarrow(ty)
+        }
+        Tok.Caret => {
+            emitByte(0x48) emitByte(0x31) emitByte(0xC8)                 // xor rax, rcx
+            x64NormNarrow(ty)
+        }
+        Tok.Shl => {
+            emitByte(0x48) emitByte(0xD3) emitByte(0xE0)                 // shl rax, cl
+            x64NormNarrow(ty)
+        }
+        Tok.Shr => {
+            if typeSigned(ty) == 1 { emitByte(0x48) emitByte(0xD3) emitByte(0xF8) } // sar rax, cl
+            else { emitByte(0x48) emitByte(0xD3) emitByte(0xE8) }                   // shr rax, cl
+            x64NormNarrow(ty)
+        }
+        _ => { x64EmitNarrowCmp(op, ty) }
+    }
+    return 0
+}
+
+fn x64EmitBin(node: i64) -> i64 {
+    let op: i64 = astGet(node, AstOp)
+    let lhs: i64 = astGet(node, AstA)
+    let rhs: i64 = astGet(node, AstB)
+    if op == Tok.And or op == Tok.Or {
+        return x64EmitLogic(op, lhs, rhs)
+    }
+    mut ty: i64 = TyI64
+    if op == Tok.Shl or op == Tok.Shr {
+        ty = typeConcrete(emitExprType(lhs))
+    } else {
+        ty = combineTypes(emitExprType(lhs), emitExprType(rhs))
+    }
+    if typeWide(ty) { return x64EmitWideBin(op, ty, lhs, rhs) }
+    return x64EmitNarrowBin(op, ty, lhs, rhs)
+}
+
+share fn x64EmitExpr(node: i64) -> i64 {
+    if emitErr != 0 or node == 0 { return 0 }
+    let kind: i64 = astGet(node, AstKind)
+    when kind {
+        Ast.Int    => { return x64EmitInt(node) }
+        Ast.Str    => { return x64EmitStr(node) }
+        Ast.Var    => { return x64EmitVar(astGet(node, AstName), astGet(node, AstNameLen)) }
+        Ast.Call   => { return x64EmitCall(node) }
+        Ast.Unary  => { return x64EmitUnary(node) }
+        Ast.IfExpr => { return x64EmitIfExpr(node) }
+        Ast.Bin    => { return x64EmitBin(node) }
+        _          => { return 0 }
+    }
+}

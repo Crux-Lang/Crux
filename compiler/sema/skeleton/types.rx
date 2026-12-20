@@ -1,0 +1,216 @@
+summon ./access
+summon sema/modgraph
+
+fn resolveGenericType(tree: Ptr, node: CstNode) -> TypeId {
+    let tokens: Ptr = cstTokens(tree)
+    let base: InternId = streamVal(tokens, cstTok(tree, cstNthChild(tree, node, 0)))
+    let count: i64 = cstChildCount(tree, node) - 1
+    let args: Ptr = mem_alloc(count * 8)
+    for i of 0..count {
+        set64(args + i * 8, resolveTypeNode(tree, cstNthChild(tree, node, i + 1)))
+    }
+
+    let structId: i64 = resolveStructForFile(skelCurFile, base)
+    if structId >= 0 {
+        if structGenCount(structId) != count {
+            emitDiag(
+                "E-TYP-011", DiagExitSema, cstSpan(tree, node), "generic type argument count mismatch", 0,
+                internPtr(base), internLen(base)
+            )
+            return TyError
+        }
+        return makeStructType(structId, args, count)
+    }
+
+    let enumId: i64 = resolveEnumForFile(skelCurFile, base)
+    if enumId >= 0 {
+        if enumGenCount(enumId) != count {
+            emitDiag(
+                "E-TYP-011", DiagExitSema, cstSpan(tree, node), "generic enum argument count mismatch", 0,
+                internPtr(base), internLen(base)
+            )
+            return TyError
+        }
+        return makeEnumType(enumId, args, count)
+    }
+
+    emitDiag(
+        "E-RES-001", DiagExitSema, cstSpan(tree, node), "unknown generic type", 0, internPtr(base), internLen(base)
+    )
+    return TyError
+}
+
+fn resolveNamedType(tree: Ptr, node: CstNode) -> TypeId {
+    let tokens: Ptr = cstTokens(tree)
+    let headName: InternId = streamVal(tokens, cstTok(tree, node))
+    let firstChild: CstNode = cstFirst(tree, node)
+
+    // Qualified module type: `modAlias.TypeName`
+    if firstChild != 0 and cstNext(tree, firstChild) == 0 {
+        let qualName: InternId = streamVal(tokens, cstTok(tree, firstChild))
+        let hit: QualTypeHit = resolveQualTypeForFile(skelCurFile, headName, qualName)
+        if hit.id >= 0 {
+            when hit.kind {
+                QualTypeKind.Struct => { return makeStructType(hit.id, 0, 0) }
+                QualTypeKind.Enum   => { return makeEnumType(hit.id, 0, 0) }
+                QualTypeKind.Alias  => {
+                    let cached: i64 = aliasType(hit.id)
+                    if cached >= 0 { return cached }
+                    setAliasType(hit.id, -2)
+                    let savedFile: i64 = skelCurFile
+                    skelCurFile = aliasFile(hit.id)
+                    let resolved: TypeId = resolveTypeNode(aliasTree(hit.id), aliasNode(hit.id))
+                    skelCurFile = savedFile
+                    setAliasType(hit.id, resolved)
+                    return resolved
+                }
+                _ => {}
+            }
+        }
+    }
+
+    mut name: InternId = headName
+    mut child: CstNode = firstChild
+    while child != 0 {
+        name = streamVal(tokens, cstTok(tree, child))
+        child = cstNext(tree, child)
+    }
+
+    for gi of 0..skelCurGenCount {
+        if get64(skelGenNames + (skelCurGenOff + gi) * 8) == name {
+            return makeGenParamType(name, gi)
+        }
+    }
+
+    let prim: TypeId = lookupPrimType(name)
+    if prim == TyError {
+        emitDiag(
+            "E-TYP-001", DiagExitSema, cstSpan(tree, node), "invalid integer bit width (valid: i1..i1024, u0..u1024)",
+            0, internPtr(name), internLen(name)
+        )
+        return TyError
+    }
+    if prim >= 0 { return prim }
+
+    let structId: i64 = resolveStructForFile(skelCurFile, name)
+    if structId >= 0 { return makeStructType(structId, 0, 0) }
+    let enumId: i64 = resolveEnumForFile(skelCurFile, name)
+    if enumId >= 0 { return makeEnumType(enumId, 0, 0) }
+
+    let aliasId: i64 = resolveAliasForFile(skelCurFile, name)
+    if aliasId >= 0 {
+        let cached: i64 = aliasType(aliasId)
+        if cached == -2 {
+            emitDiag(
+                "E-CE7-001", DiagExitSema, cstSpan(tree, node), "cyclic type alias definition", 0, internPtr(name),
+                internLen(name)
+            )
+            return TyError
+        }
+        if cached >= 0 { return cached }
+        setAliasType(aliasId, -2)
+        let savedFile: i64 = skelCurFile
+        skelCurFile = aliasFile(aliasId)
+        let resolved: TypeId = resolveTypeNode(aliasTree(aliasId), aliasNode(aliasId))
+        skelCurFile = savedFile
+        setAliasType(aliasId, resolved)
+        return resolved
+    }
+
+    emitDiag("E-RES-001", DiagExitSema, cstSpan(tree, node), "unknown type name", 0, internPtr(name), internLen(name))
+    return TyError
+}
+
+share fn resolveTypeNode(tree: Ptr, node: CstNode) -> TypeId {
+    if node <= 0 { return TyVoid }
+    let tokens: Ptr = cstTokens(tree)
+    let kind: i64 = cstKind(tree, node)
+    let flags: i64 = cstFlags(tree, node)
+
+    if kind == NodeError { return TyError }
+    if kind == NodeTyQual {
+        let inner: TypeId = resolveTypeNode(tree, cstFirst(tree, node))
+        mut sec: i64 = typeSec(inner)
+        if (flags & CstFlagSecret) != 0 { sec |= SecSecret }
+        if (flags & CstFlagTaint) != 0  { sec |= SecTaint }
+        return withSecType(inner, sec)
+    }
+    if kind == NodeTyOpt   { return makeOptType(resolveTypeNode(tree, cstFirst(tree, node))) }
+    if kind == NodeTySlice { return makeSliceType(resolveTypeNode(tree, cstFirst(tree, node))) }
+    if kind == NodeTyPtr   {
+        return makePtrType(resolveTypeNode(tree, cstFirst(tree, node)), (flags & CstFlagMut) != 0)
+    }
+
+    if kind == NodeTyArray {
+        let elem: TypeId = resolveTypeNode(tree, cstNthChild(tree, node, 0))
+        let lenNode: CstNode = cstNthChild(tree, node, 1)
+        let len: i64 = if cstKind(tree, lenNode) == NodeLitInt { streamVal(tokens, cstTok(tree, lenNode)) } else { 0 }
+        return makeArrayType(elem, len)
+    }
+    if kind == NodeTyTuple {
+        let count: i64 = cstChildCount(tree, node)
+        if count == 0 { return TyVoid }
+        let elems: Ptr = mem_alloc(count * 8)
+        for i of 0..count {
+            set64(elems + i * 8, resolveTypeNode(tree, cstNthChild(tree, node, i)))
+        }
+        return makeTupleType(elems, count)
+    }
+    if kind == NodeTyFn {
+        let list: CstNode = cstNthChild(tree, node, 0)
+        let count: i64 = cstChildCount(tree, list)
+        let params: Ptr = if count > 0 { mem_alloc(count * 8) } else { 0 }
+        for i of 0..count {
+            set64(params + i * 8, resolveTypeNode(tree, cstNthChild(tree, list, i)))
+        }
+        let retNode: CstNode = cstNthChild(tree, node, 1)
+        let retType: TypeId = if retNode != 0 { resolveTypeNode(tree, retNode) } else { TyVoid }
+        return makeFnType(params, count, retType, AuthNone)
+    }
+    if kind == NodeErrUnion {
+        let count: i64 = cstChildCount(tree, node)
+        let errs: Ptr = mem_alloc(count * 8)
+        for i of 0..count {
+            set64(errs + i * 8, resolveTypeNode(tree, cstNthChild(tree, node, i)))
+        }
+        return makeErrUnionType(errs, count)
+    }
+    if kind == NodeTyGeneric { return resolveGenericType(tree, node) }
+    if kind == NodeTyName    { return resolveNamedType(tree, node) }
+    return TyError
+}
+
+// Depth-first search to reject infinite-size recursive value structs
+fn checkStructCycleDfs(structId: i64, state: Ptr) -> bool {
+    let mark: i64 = get8(state + structId)
+    if mark == 1 { return true }
+    if mark == 2 { return false }
+    set8(state + structId, 1)
+
+    let start: i64 = structFieldStart(structId)
+    let count: i64 = structFieldCount(structId)
+    for i of 0..count {
+        let fieldTy: TypeId = stripSecType(structFieldType(start + i))
+        if typeKind(fieldTy) == KindStruct and checkStructCycleDfs(typeP1(fieldTy), state) {
+            let name: InternId = structName(structId)
+            emitDiag(
+                "E-TYP-011", DiagExitSema, structFieldSpan(start + i),
+                "recursive infinite-size struct value cycle", "break cycle using a pointer (*T) or extent handle",
+                internPtr(name), internLen(name)
+            )
+            set8(state + structId, 2)
+            return true
+        }
+    }
+    set8(state + structId, 2)
+    return false
+}
+
+share fn verifyStructCycles() {
+    if skelStructCount <= 0 { return }
+    let state: Ptr = mem_alloc(skelStructCount)
+    mem_zero(state, skelStructCount)
+    for id of 0..skelStructCount {
+        checkStructCycleDfs(id, state)
+    }
+}

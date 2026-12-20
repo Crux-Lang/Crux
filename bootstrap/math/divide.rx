@@ -1,0 +1,162 @@
+summon core/bytes
+summon math/bits
+
+const Mask32: i64   = 0xFFFFFFFF
+const TwoPow32: i64 = 4294967296
+
+share fn umulhi64(a: i64, b: i64) -> i64 {
+    let a0: i64 = a & Mask32
+    let a1: i64 = ushr64(a, 32)
+    let b0: i64 = b & Mask32
+    let b1: i64 = ushr64(b, 32)
+    let p00: i64 = a0 * b0
+    let p01: i64 = a0 * b1
+    let p10: i64 = a1 * b0
+    let p11: i64 = a1 * b1
+    let mid: i64 = ushr64(p00, 32) + (p01 & Mask32) + (p10 & Mask32)
+    return p11 + ushr64(p01, 32) + ushr64(p10, 32) + ushr64(mid, 32)
+}
+
+share fn udivmod64(num: i64, den: i64, remOut: Ptr) -> i64 {
+    if den == 0 {
+        if remOut != 0 { set64(remOut, 0) }
+        return 0
+    }
+    if ult64(num, den) {
+        if remOut != 0 { set64(remOut, num) }
+        return 0
+    }
+    mut quot: i64 = 0
+    mut shift: i64 = clz64(den) - clz64(num)
+    mut div: i64 = den << shift
+    mut rem: i64 = num
+    for _step of 0..(shift + 1) {
+        quot = quot << 1
+        if not ult64(rem, div) {
+            rem -= div
+            quot |= 1
+        }
+        div = ushr64(div, 1)
+    }
+    if remOut != 0 { set64(remOut, rem) }
+    return quot
+}
+
+share fn udiv64(num: i64, den: i64) -> i64 {
+    return udivmod64(num, den, 0)
+}
+
+share fn urem64(num: i64, den: i64) -> i64 {
+    let box: Ptr = mem_alloc(8)
+    udivmod64(num, den, box)
+    return get64(box)
+}
+
+share fn isPow2(val: i64) -> bool {
+    return val != 0 and (val & (val - 1)) == 0
+}
+
+share fn log2Pow2(val: i64) -> i64 {
+    if not isPow2(val) { return -1 }
+    return ctz64(val)
+}
+
+// Store 24-byte magic multiplier triple
+fn writeMagic(out: Ptr, mult: i64, add: i64, shift: i64) -> bool {
+    set64(out + 0, mult)
+    set64(out + 8, add)
+    set64(out + 16, shift)
+    return true
+}
+
+// Solve Granlund-Montgomery 64-bit unsigned magic constants
+share fn magicU64(den: i64, out: Ptr) -> bool {
+    if den == 0 or den == 1 { return false }
+    let half: i64 = SignBit64
+    let remBox: Ptr = mem_alloc(8)
+    let nc: i64 = (-1) - urem64(-den, den)
+
+    mut exp: i64 = 63
+    mut q1: i64 = udivmod64(half, nc, remBox)
+    mut r1: i64 = get64(remBox)
+    mut q2: i64 = udivmod64(half - 1, den, remBox)
+    mut r2: i64 = get64(remBox)
+    mut add: i64 = 0
+
+    for _iter of 0..66 {
+        exp += 1
+        if not ult64(r1, nc - r1) {
+            q1 = (q1 << 1) + 1
+            r1 = (r1 << 1) - nc
+        } else {
+            q1 = q1 << 1
+            r1 = r1 << 1
+        }
+        if not ult64(r2 + 1, den - r2) {
+            if not ult64(q2, half - 1) { add = 1 }
+            q2 = (q2 << 1) + 1
+            r2 = (r2 << 1) + 1 - den
+        } else {
+            if not ult64(q2, half) { add = 1 }
+            q2 = q2 << 1
+            r2 = (r2 << 1) + 1
+        }
+        let delta: i64 = den - 1 - r2
+        if not (ult64(exp, 128) and (ult64(q1, delta) or (q1 == delta and r1 == 0))) {
+            break
+        }
+    }
+    return writeMagic(out, q2 + 1, add, exp - 64)
+}
+
+// Evaluate unsigned 64-bit magic division
+share fn evalMagicU64(val: i64, magic: Ptr) -> i64 {
+    let mult: i64 = get64(magic + 0)
+    let add: i64 = get64(magic + 8)
+    let shift: i64 = get64(magic + 16)
+    let high: i64 = umulhi64(val, mult)
+    if add == 0 { return ushr64(high, shift) }
+    return ushr64(high + ushr64(val - high, 1), shift - 1)
+}
+
+share fn lemireConst(den: i64) -> i64 {
+    if den < 2 or den >= TwoPow32 { return 0 }
+    return udiv64(-1, den) + 1
+}
+
+share fn evalLemire(val: i64, factor: i64) -> i64 {
+    return umulhi64(factor, val & Mask32)
+}
+
+// Test one shift candidate for AVX2 32-bit magic
+fn tryAvx2Shift(den: i64, nc: i64, shift: i64, out: Ptr) -> bool {
+    let pow: i64 = 1 << (32 + shift)
+    let mult: i64 = (pow + den - 1) / den
+    if mult < TwoPow32 and (mult * den - pow) * nc < pow {
+        return writeMagic(out, mult, 0, shift)
+    }
+    return false
+}
+
+// Solve AVX2 32-bit unsigned magic constants
+share fn magicAvx2U32(den: i64, out: Ptr) -> bool {
+    if den < 3 or den >= 1073741824 { return false }
+    let bits: i64 = 64 - clz64(den - 1)
+    let nc: i64 = (TwoPow32 / den) * den - 1
+    if tryAvx2Shift(den, nc, bits - 1, out) { return true }
+    if tryAvx2Shift(den, nc, bits, out) { return true }
+    let pow: i64 = 1 << (32 + bits)
+    let mult: i64 = (pow + den - 1) / den
+    return writeMagic(out, mult - TwoPow32, 1, bits)
+}
+
+// Evaluate AVX2 32-bit magic division
+share fn evalAvx2U32(val: i64, magic: Ptr) -> i64 {
+    let low: i64 = val & Mask32
+    let mult: i64 = get64(magic + 0)
+    let add: i64 = get64(magic + 8)
+    let shift: i64 = get64(magic + 16)
+    let high: i64 = ushr64(low * mult, 32)
+    if add == 0 { return ushr64(high, shift) }
+    return ushr64(ushr64(low - high, 1) + high, shift - 1)
+}

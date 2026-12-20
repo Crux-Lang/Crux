@@ -1,0 +1,19 @@
+Crux Programming Language
+Copyright (c) 2026 The Crux Authors
+https://github.com/Crux-Lang
+
+The Crux compiler, runtime library, standard library, language server,
+and associated tooling are open-source software dual-licensed under
+either of:
+
+  - Apache License, Version 2.0 (see LICENSE-APACHE)
+  - MIT License (see LICENSE-MIT)
+
+at your option.
+
+Specifications and written documentation are licensed under CC-BY-4.0
+(see legal/LICENSE-CC-BY-4.0), and small example/documentation snippets
+are dedicated under CC0-1.0 (see legal/LICENSE-CC0).
+
+The Crux name and project logos are not granted by these copyright
+licenses; see legal/TRADEMARK-POLICY.md.

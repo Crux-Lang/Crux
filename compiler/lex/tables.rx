@@ -1,0 +1,136 @@
+summon ./tokens
+
+// ASCII identifier and digit classification helpers
+share fn isIdentStart(ch: i64) -> bool {
+    return (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or ch == '_'
+}
+
+share fn isIdentCont(ch: i64) -> bool {
+    return isIdentStart(ch) or (ch >= '0' and ch <= '9')
+}
+
+share fn isAsciiDigit(ch: i64) -> bool {
+    return ch >= '0' and ch <= '9'
+}
+
+share fn hexDigitVal(ch: i64) -> i64 {
+    if ch >= '0' and ch <= '9' { return ch - '0' }
+    if ch >= 'a' and ch <= 'f' { return ch - 'a' + 10 }
+    if ch >= 'A' and ch <= 'F' { return ch - 'A' + 10 }
+    return -1
+}
+
+// Operator category checks used by the parser
+share fn isAssignOp(kind: i64) -> bool {
+    return kind == TokEq or (kind >= TokPlusEq and kind <= TokShrEq)
+}
+
+share fn isCmpOp(kind: i64) -> bool {
+    return kind >= TokEqEq and kind <= TokGe
+}
+
+share fn lookupKeyword(ptr: Ptr, len: ByteLen) -> i64 {
+    if len < 2 or len > 9 { return TokIdent }
+    let first: i64 = get8(ptr)
+    when len {
+        2 => {
+            if first == 'a' and mem_eq(ptr, "as", 2) { return TokAs }
+            if first == 'f' and mem_eq(ptr, "fn", 2) { return TokFn }
+            if first == 'i' and mem_eq(ptr, "if", 2) { return TokIf }
+            if first == 'o' {
+                if mem_eq(ptr, "of", 2) { return TokOf }
+                if mem_eq(ptr, "or", 2) { return TokOr }
+            }
+            return TokIdent
+        }
+        3 => {
+            if first == 'a' and mem_eq(ptr, "and", 3) { return TokAnd }
+            if first == 'f' and mem_eq(ptr, "for", 3) { return TokFor }
+            if first == 'l' and mem_eq(ptr, "let", 3) { return TokLet }
+            if first == 'm' and mem_eq(ptr, "mut", 3) { return TokMut }
+            if first == 'n' and mem_eq(ptr, "not", 3) { return TokNot }
+            return TokIdent
+        }
+        4 => {
+            if first == 'b' and mem_eq(ptr, "bake", 4) { return TokBake }
+            if first == 'e' {
+                if mem_eq(ptr, "else", 4) { return TokElse }
+                if mem_eq(ptr, "enum", 4) { return TokEnum }
+            }
+            if first == 'f' {
+                if mem_eq(ptr, "fail", 4) { return TokFail }
+                if mem_eq(ptr, "from", 4) { return TokFrom }
+            }
+            if first == 'n' and mem_eq(ptr, "none", 4) { return TokNone }
+            if first == 'p' and mem_eq(ptr, "pass", 4) { return TokPass }
+            if first == 's' and mem_eq(ptr, "spec", 4) { return TokSpec }
+            if first == 't' and mem_eq(ptr, "true", 4) { return TokTrue }
+            if first == 'w' {
+                if mem_eq(ptr, "when", 4) { return TokWhen }
+                if mem_eq(ptr, "with", 4) { return TokWith }
+            }
+            return TokIdent
+        }
+        5 => {
+            if first == 'a' {
+                if mem_eq(ptr, "after", 5) { return TokAfter }
+                if mem_eq(ptr, "alias", 5) { return TokAlias }
+            }
+            if first == 'b' and mem_eq(ptr, "break", 5) { return TokBreak }
+            if first == 'c' {
+                if mem_eq(ptr, "catch", 5) { return TokCatch }
+                if mem_eq(ptr, "const", 5) { return TokConst }
+            }
+            if first == 'f' and mem_eq(ptr, "false", 5) { return TokFalse }
+            if first == 'p' and mem_eq(ptr, "panic", 5) { return TokPanic }
+            if first == 's' {
+                if mem_eq(ptr, "share", 5) { return TokShare }
+                if mem_eq(ptr, "spawn", 5) { return TokSpawn }
+            }
+            if first == 't' and mem_eq(ptr, "taint", 5) { return TokTaint }
+            if first == 'w' and mem_eq(ptr, "while", 5) { return TokWhile }
+            return TokIdent
+        }
+        6 => {
+            if first == 'e' and mem_eq(ptr, "extent", 6) { return TokExtent }
+            if first == 'r' and mem_eq(ptr, "return", 6) { return TokReturn }
+            if first == 's' {
+                if mem_eq(ptr, "secret", 6) { return TokSecret }
+                if mem_eq(ptr, "struct", 6) { return TokStruct }
+                if mem_eq(ptr, "summon", 6) { return TokSummon }
+            }
+            return TokIdent
+        }
+        8 => {
+            if first == 'c' and mem_eq(ptr, "continue", 8) { return TokContinue }
+            return TokIdent
+        }
+        9 => {
+            if first == 'u' and mem_eq(ptr, "unchecked", 9) { return TokUnchecked }
+            return TokIdent
+        }
+        _ => { return TokIdent }
+    }
+}
+
+// Look up a byte or time unit suffix and return `(unitKind << 56) | multiplier`
+share fn lookupUnit(ptr: Ptr, len: ByteLen) -> i64 {
+    if len == 1 {
+        let ch: i64 = get8(ptr)
+        if ch == 'B' { return (UnitBytes << 56) | 1 }
+        if ch == 's' { return (UnitTimeNs << 56) | 1000000000 }
+        if ch == 'm' { return (UnitTimeNs << 56) | 60000000000 }
+        if ch == 'h' { return (UnitTimeNs << 56) | 3600000000000 }
+        return 0
+    }
+    if len == 2 {
+        if mem_eq(ptr, "KB", 2) { return (UnitBytes << 56) | 1024 }
+        if mem_eq(ptr, "MB", 2) { return (UnitBytes << 56) | 1048576 }
+        if mem_eq(ptr, "GB", 2) { return (UnitBytes << 56) | 1073741824 }
+        if mem_eq(ptr, "TB", 2) { return (UnitBytes << 56) | 1099511627776 }
+        if mem_eq(ptr, "ns", 2) { return (UnitTimeNs << 56) | 1 }
+        if mem_eq(ptr, "us", 2) { return (UnitTimeNs << 56) | 1000 }
+        if mem_eq(ptr, "ms", 2) { return (UnitTimeNs << 56) | 1000000 }
+    }
+    return 0
+}

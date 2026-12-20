@@ -1,0 +1,71 @@
+summon bootstrap/core/bytes
+summon core/types
+
+share const DiagExitLex: i64   = 10
+share const DiagExitSyn: i64   = 11
+share const DiagExitSema: i64  = 12
+share const DiagExitSec: i64   = 13
+
+share fn packSpan(file: FileId, off: i64, len: i64) -> Span64 {
+    mut width: i64 = len
+    if width < 1     { width = 1 }
+    if width > 65535 { width = 65535 }
+    return 1 | ((off & 0xFFFFFFFF) << 1) | (width << 33) | ((file & 0x7FFF) << 49)
+}
+
+share fn isValidSpan(span: Span64) -> bool {
+    return (span & 1) != 0
+}
+
+share fn spanFile(span: Span64) -> FileId {
+    if not isValidSpan(span) { return 0 }
+    return ushr64(span, 49) & 0x7FFF
+}
+
+share fn spanOffset(span: Span64) -> i64 {
+    if not isValidSpan(span) { return 0 }
+    return ushr64(span, 1) & 0xFFFFFFFF
+}
+
+share fn spanLen(span: Span64) -> i64 {
+    if not isValidSpan(span) { return 1 }
+    let width: i64 = ushr64(span, 33) & 0xFFFF
+    return if width <= 0 { 1 } else { width }
+}
+
+share fn editDistance(a: Ptr, lenA: ByteLen, b: Ptr, lenB: ByteLen) -> i64 {
+    if lenA <= 0 { return lenB }
+    if lenB <= 0 { return lenA }
+    let diff: i64 = if lenA > lenB { lenA - lenB } else { lenB - lenA }
+    if diff > 3 or lenA > 64 or lenB > 64 { return 99 }
+
+    let prev: Ptr = mem_alloc((lenB + 1) * 8)
+    let curr: Ptr = mem_alloc((lenB + 1) * 8)
+    for col of 0..(lenB + 1) { set64(prev + col * 8, col) }
+
+    for row of 1..(lenA + 1) {
+        set64(curr, row)
+        let chA: i64 = get8(a + row - 1)
+        for col of 1..(lenB + 1) {
+            let cost: i64 = if chA == get8(b + col - 1) { 0 } else { 1 }
+            let del: i64  = get64(prev + col * 8) + 1
+            let ins: i64  = get64(curr + (col - 1) * 8) + 1
+            let sub: i64  = get64(prev + (col - 1) * 8) + cost
+            mut best: i64 = del
+            if ins < best { best = ins }
+            if sub < best { best = sub }
+            set64(curr + col * 8, best)
+        }
+        mem_copy(prev, curr, (lenB + 1) * 8)
+    }
+    return get64(prev + lenB * 8)
+}
+
+share fn formatDidYouMean(name: Ptr, len: ByteLen) -> Ptr {
+    let out: Ptr = mem_alloc(len + 20)
+    mem_copy(out, "did you mean '", 14)
+    mem_copy(out + 14, name, len)
+    mem_copy(out + 14 + len, "'?", 2)
+    set8(out + 16 + len, 0)
+    return out
+}

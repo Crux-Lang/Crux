@@ -1,0 +1,244 @@
+summon ./say
+
+// Emit BSD syscall trap with optional carry errno negation
+fn x64EmitBsdTrap(mode: i64, nr: i64, negErr: bool) -> i64 {
+    if mode == X64Os.OpenBsd { emitRecordPinSyscall(emitLen, nr) }
+    x64Syscall()
+    if negErr {
+        emitByte(0x73) emitByte(0x03)                          // jae +3 (CF=0 => success)
+        x64NegRax()                                            // convert BSD errno to -errno
+    }
+    x64Ret()
+    return 0
+}
+
+// Translate Linux syscall numbers to OpenBSD or FreeBSD
+fn x64EmitBsdBridge(mode: i64) -> i64 {
+    let start: i64 = emitLen
+
+    x64CmpRaxImm8(X64LinuxWrite)
+    let tryMmap: i64 = x64Jcc(X64CcNe)
+    x64MovRaxImm32(X64BsdWrite)
+    x64EmitBsdTrap(mode, X64BsdWrite, true)
+
+    patchRel32(tryMmap, emitLen)
+    x64CmpRaxImm8(X64LinuxMmap)
+    let tryMunmap: i64 = x64Jcc(X64CcNe)
+    let mmapNr: i64 = if mode == X64Os.OpenBsd { X64ObsdMmap } else { X64FbsdMmap }
+    x64MovRaxImm32(mmapNr)
+    emitByte(0x49) emitByte(0xC7) emitByte(0xC2) emitU32(X64BsdMapAnon) // mov r10, MAP_ANON
+    x64EmitBsdTrap(mode, mmapNr, true)
+
+    patchRel32(tryMunmap, emitLen)
+    x64CmpRaxImm8(X64LinuxMunmap)
+    let tryExit: i64 = x64Jcc(X64CcNe)
+    x64MovRaxImm32(X64BsdMunmap)
+    x64EmitBsdTrap(mode, X64BsdMunmap, true)
+
+    patchRel32(tryExit, emitLen)
+    x64CmpRaxImm8(X64LinuxExit)
+    let doExit: i64 = x64Jcc(X64CcEq)
+    x64CmpRaxImm32(X64LinuxExitGrp)
+    let enosys: i64 = x64Jcc(X64CcNe)
+    patchRel32(doExit, emitLen)
+    x64MovRaxImm32(X64BsdExit)
+    x64EmitBsdTrap(mode, X64BsdExit, false)
+
+    patchRel32(enosys, emitLen)
+    x64MovRaxImm32(X64ErrEnosys)
+    x64Ret()
+    return start
+}
+
+fn x64EmitUefiSysTab() -> i64 {
+    x64MovRaxPatch(X64Helper.BssAddr, emitUefiBss)
+    emitByte(0x48) emitByte(0x8B) emitByte(0x00)               // mov rax, [rax] (EFI_SYSTEM_TABLE*)
+    x64TestRax()
+    return 0
+}
+
+// Convert UTF-8 bytes in [rsi..rsi+rdx] to UTF-16LE on stack and call ConOut->OutputString.
+fn x64EmitUefiWrite() -> i64 {
+    emitByte(0x48) emitByte(0x89) emitByte(0x54) emitByte(0x24) emitByte(40) // mov [rsp+40], rdx (save len)
+    emitByte(0x48) emitByte(0x83) emitByte(0xFA) emitByte(64)                // cmp rdx, 64
+    let lenOk: i64 = x64Jcc(X64CcLe)
+    x64MovRdxImm32(64)
+    patchRel32(lenOk, emitLen)
+    emitByte(0x48) emitByte(0x31) emitByte(0xC9)                             // xor rcx, rcx
+
+    let loop: i64 = emitLen
+    emitByte(0x48) emitByte(0x39) emitByte(0xD1)                             // cmp rcx, rdx
+    let done: i64 = x64Jcc(X64CcGe)
+    emitByte(0x0F) emitByte(0xB6) emitByte(0x04) emitByte(0x0E)              // movzx eax, byte [rsi+rcx]
+    emitByte(0x66) emitByte(0x89) emitByte(0x44) emitByte(0x4C) emitByte(64) // mov [rsp+rcx*2+64], ax
+    emitByte(0x48) emitByte(0xFF) emitByte(0xC1)                             // inc rcx
+    x64JmpTo(loop)
+
+    patchRel32(done, emitLen)
+    emitByte(0x66) emitByte(0xC7) emitByte(0x44) emitByte(0x4C) emitByte(64) emitByte(0) emitByte(0) // NUL term
+    x64EmitUefiSysTab()
+    let noTab: i64 = x64Jcc(X64CcEq)
+    emitByte(0x48) emitByte(0x8B) emitByte(0x48) emitByte(64)                // mov rcx, [rax+64] (ConOut)
+    emitByte(0x48) emitByte(0x8D) emitByte(0x54) emitByte(0x24) emitByte(64) // lea rdx, [rsp+64] (UTF-16)
+    emitByte(0xFF) emitByte(0x51) emitByte(8)                                // call [rcx+8] (OutputString)
+    patchRel32(noTab, emitLen)
+    emitByte(0x48) emitByte(0x8B) emitByte(0x44) emitByte(0x24) emitByte(40) // mov rax, [rsp+40] (orig len)
+    return x64Jmp()
+}
+
+// Emit UEFI AllocatePool handler for mmap (BootServices->AllocatePool at offset 64).
+fn x64EmitUefiMmap() -> i64 {
+    emitByte(0x48) emitByte(0xC7) emitByte(0x44) emitByte(0x24) emitByte(40) emitU32(0) // mov qword [rsp+40], 0
+    x64EmitUefiSysTab()
+    let noBs: i64 = x64Jcc(X64CcEq)
+    emitByte(0x48) emitByte(0x8B) emitByte(0x40) emitByte(96)                // mov rax, [rax+96] (BootServices)
+    x64MovRcxImm32(2)                                                        // EfiLoaderData = 2
+    emitByte(0x48) emitByte(0x89) emitByte(0xF2)                             // mov rdx, rsi (size)
+    emitByte(0x4C) emitByte(0x8D) emitByte(0x44) emitByte(0x24) emitByte(40) // lea r8, [rsp+40] (&outPtr)
+    emitByte(0xFF) emitByte(0x50) emitByte(64)                               // call [rax+64] (AllocatePool)
+    patchRel32(noBs, emitLen)
+    emitByte(0x48) emitByte(0x8B) emitByte(0x44) emitByte(0x24) emitByte(40) // mov rax, [rsp+40]
+    return x64Jmp()
+}
+
+// Emit UEFI FreePool handler for munmap (BootServices->FreePool at offset 72).
+fn x64EmitUefiMunmap() -> i64 {
+    x64EmitUefiSysTab()
+    let noBs: i64 = x64Jcc(X64CcEq)
+    emitByte(0x48) emitByte(0x8B) emitByte(0x40) emitByte(96)                // mov rax, [rax+96] (BootServices)
+    emitByte(0x48) emitByte(0x89) emitByte(0xF9)                             // mov rcx, rdi (ptr)
+    emitByte(0xFF) emitByte(0x50) emitByte(72)                               // call [rax+72] (FreePool)
+    patchRel32(noBs, emitLen)
+    x64ZeroRax()
+    return x64Jmp()
+}
+
+fn x64EmitUefiBridge() -> i64 {
+    let start: i64 = emitLen
+    x64EnterFrame()
+    emitByte(0x48) emitByte(0x83) emitByte(0xE4) emitByte(0xF0) // and rsp, -16 (16B align)
+    x64SubRsp(224)
+
+    x64CmpRaxImm8(X64LinuxWrite)
+    let tryMmap: i64 = x64Jcc(X64CcNe)
+    let done1: i64 = x64EmitUefiWrite()
+
+    patchRel32(tryMmap, emitLen)
+    x64CmpRaxImm8(X64LinuxMmap)
+    let tryMunmap: i64 = x64Jcc(X64CcNe)
+    let done2: i64 = x64EmitUefiMmap()
+
+    patchRel32(tryMunmap, emitLen)
+    x64CmpRaxImm8(X64LinuxMunmap)
+    let tryExit: i64 = x64Jcc(X64CcNe)
+    let done3: i64 = x64EmitUefiMunmap()
+
+    patchRel32(tryExit, emitLen)
+    x64CmpRaxImm8(X64LinuxExit)
+    let doExit: i64 = x64Jcc(X64CcEq)
+    x64CmpRaxImm32(X64LinuxExitGrp)
+    let enosys: i64 = x64Jcc(X64CcNe)
+    patchRel32(doExit, emitLen)
+    x64ZeroRax()
+    let done4: i64 = x64Jmp()
+
+    patchRel32(enosys, emitLen)
+    x64MovRaxImm32(X64ErrEnosys)
+
+    let epi: i64 = emitLen
+    patchRel32(done1, epi)
+    patchRel32(done2, epi)
+    patchRel32(done3, epi)
+    patchRel32(done4, epi)
+    x64RetFrame()
+    return start
+}
+
+// Win64 GetStdHandle + WriteFile bridge for Linux write(fd, buf, len).
+fn x64EmitWin64Write() -> i64 {
+    emitByte(0x48) emitByte(0x89) emitByte(0x74) emitByte(0x24) emitByte(48) // mov [rsp+48], rsi (buf)
+    emitByte(0x48) emitByte(0x89) emitByte(0x54) emitByte(0x24) emitByte(56) // mov [rsp+56], rdx (len)
+    x64MovRcxImm32(-11)                                                      // STD_OUTPUT_HANDLE
+    emitByte(0x48) emitByte(0x83) emitByte(0xFF) emitByte(2)                 // cmp rdi, 2 (stderr?)
+    let stdout: i64 = x64Jcc(X64CcNe)
+    x64MovRcxImm32(-12)                                                      // STD_ERROR_HANDLE
+    patchRel32(stdout, emitLen)
+    x64CallIat(X64WinStdHandle)
+    emitByte(0x48) emitByte(0x89) emitByte(0xC1)                             // mov rcx, rax (hFile)
+    emitByte(0x48) emitByte(0x8B) emitByte(0x54) emitByte(0x24) emitByte(48) // mov rdx, [rsp+48] (buf)
+    emitByte(0x4C) emitByte(0x8B) emitByte(0x44) emitByte(0x24) emitByte(56) // mov r8, [rsp+56] (len)
+    emitByte(0x4C) emitByte(0x8D) emitByte(0x4C) emitByte(0x24) emitByte(40) // lea r9, [rsp+40] (&written)
+    emitByte(0x48) emitByte(0xC7) emitByte(0x44) emitByte(0x24) emitByte(32) emitU32(0) // lpOverlapped = 0
+    x64CallIat(X64WinWriteFile)
+    emitByte(0x8B) emitByte(0x44) emitByte(0x24) emitByte(40)                // mov eax, [rsp+40] (written)
+    return x64Jmp()
+}
+
+// Emit Win64 VirtualAlloc(NULL, size, MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE) for mmap.
+fn x64EmitWin64Mmap() -> i64 {
+    emitByte(0x48) emitByte(0x31) emitByte(0xC9)                             // xor rcx, rcx (lpAddress=0)
+    emitByte(0x48) emitByte(0x89) emitByte(0xF2)                             // mov rdx, rsi (dwSize)
+    emitByte(0x49) emitByte(0xC7) emitByte(0xC0) emitU32(0x3000)             // mov r8, MEM_COMMIT|RESERVE
+    emitByte(0x49) emitByte(0xC7) emitByte(0xC1) emitU32(4)                  // mov r9, PAGE_READWRITE
+    x64CallIat(X64WinVirtAlloc)
+    return x64Jmp()
+}
+
+// Emit Win64 VirtualFree(ptr, 0, MEM_RELEASE) for munmap.
+fn x64EmitWin64Munmap() -> i64 {
+    emitByte(0x48) emitByte(0x89) emitByte(0xF9)                             // mov rcx, rdi (lpAddress)
+    emitByte(0x48) emitByte(0x31) emitByte(0xD2)                             // xor rdx, rdx (dwSize=0)
+    emitByte(0x49) emitByte(0xC7) emitByte(0xC0) emitU32(0x8000)             // mov r8, MEM_RELEASE
+    x64CallIat(X64WinVirtFree)
+    x64ZeroRax()
+    return x64Jmp()
+}
+
+fn x64EmitWin64Bridge() -> i64 {
+    let start: i64 = emitLen
+    x64EnterFrame()
+    emitByte(0x48) emitByte(0x83) emitByte(0xE4) emitByte(0xF0) // and rsp, -16 (16B align)
+    emitByte(0x48) emitByte(0x83) emitByte(0xEC) emitByte(64)   // sub rsp, 64 (shadow + locals)
+
+    x64CmpRaxImm8(X64LinuxWrite)
+    let tryMmap: i64 = x64Jcc(X64CcNe)
+    let done1: i64 = x64EmitWin64Write()
+
+    patchRel32(tryMmap, emitLen)
+    x64CmpRaxImm8(X64LinuxMmap)
+    let tryMunmap: i64 = x64Jcc(X64CcNe)
+    let done2: i64 = x64EmitWin64Mmap()
+
+    patchRel32(tryMunmap, emitLen)
+    x64CmpRaxImm8(X64LinuxMunmap)
+    let tryExit: i64 = x64Jcc(X64CcNe)
+    let done3: i64 = x64EmitWin64Munmap()
+
+    patchRel32(tryExit, emitLen)
+    x64CmpRaxImm8(X64LinuxExit)
+    let doExit: i64 = x64Jcc(X64CcEq)
+    x64CmpRaxImm32(X64LinuxExitGrp)
+    let enosys: i64 = x64Jcc(X64CcNe)
+    patchRel32(doExit, emitLen)
+    emitByte(0x48) emitByte(0x89) emitByte(0xF9)                // mov rcx, rdi (uExitCode)
+    x64CallIat(X64WinExitProc)
+
+    patchRel32(enosys, emitLen)
+    x64MovRaxImm32(X64ErrEnosys)
+
+    let epi: i64 = emitLen
+    patchRel32(done1, epi)
+    patchRel32(done2, epi)
+    patchRel32(done3, epi)
+    x64RetFrame()
+    return start
+}
+
+// Dispatch OS-specific syscall bridge helper
+share fn x64EmitOsSyscallHelper(mode: i64) -> i64 {
+    when mode {
+        X64Os.OpenBsd | X64Os.FreeBsd => { return x64EmitBsdBridge(mode) }
+        X64Os.Uefi                    => { return x64EmitUefiBridge() }
+        _                             => { return x64EmitWin64Bridge() }
+    }
+}

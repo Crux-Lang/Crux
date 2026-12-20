@@ -1,0 +1,489 @@
+// Crux Stage-1 lexer converting UTF-8 source text into a flat `TokenStream`.
+//
+// Supports nested string interpolation (`"a={x}"`) via an explicit brace-depth stack,
+// arbitrary-width integer literals up to 1024 bits (stored in `lexWidePool`), numeric
+// unit suffixes (`KB`, `ms`, etc.), and source-hygiene checks before tokenization.
+
+summon ./hygiene
+
+share fn readEscape(start: i64) -> i64 {
+    if lexPos >= lexLen {
+        emitDiag("E-LEX-007", DiagExitLex, packSpan(lexFile, start, 1), "unterminated escape sequence", 0, 0, 0)
+        return 0
+    }
+    let esc: i64 = get8(lexSrc + lexPos)
+    lexPos += 1
+    when esc {
+        'n' => { return '\n' }
+        'r' => { return '\r' }
+        't' => { return '\t' }
+        '0' => { return 0 }
+        '\\' => { return '\\' }
+        '"' => { return '"' }
+        '\'' => { return '\'' }
+        'x' => {
+            if lexPos + 1 < lexLen {
+                let hi: i64 = hexDigitVal(get8(lexSrc + lexPos))
+                let lo: i64 = hexDigitVal(get8(lexSrc + lexPos + 1))
+                if hi >= 0 and lo >= 0 {
+                    lexPos += 2
+                    return (hi << 4) | lo
+                }
+            }
+            emitDiag("E-LEX-007", DiagExitLex, packSpan(lexFile, start, 2), "invalid \\xHH hex escape", 0, 0, 0)
+            return 0
+        }
+        _ => {
+            emitDiag("E-LEX-007", DiagExitLex, packSpan(lexFile, start, 2), "unknown escape sequence", 0, 0, 0)
+            return esc
+        }
+    }
+}
+
+struct StrLitBuf {
+    data: Ptr,
+    len:  i64,
+    cap:  i64
+}
+
+mut fn StrLitBuf.push(ch: i64) {
+    if .len >= .cap {
+        let nextCap: i64 = .cap * 2
+        let next: Ptr = mem_alloc(nextCap)
+        mem_copy(next, .data, .len)
+        .data = next
+        .cap = nextCap
+    }
+    set8(.data + .len, ch)
+    .len += 1
+}
+
+share fn scanStringSegment(start: i64, cont: bool) {
+    mut sb: StrLitBuf = StrLitBuf {
+        data: mem_alloc(4096),
+        len:  0,
+        cap:  4096
+    }
+
+    while lexPos < lexLen {
+        let ch: i64 = get8(lexSrc + lexPos)
+        if ch == '"' {
+            lexPos += 1
+            let id: InternId = internSlice(sb.data, sb.len)
+            let kind: i64 = if cont { TokStrTail } else { TokStr }
+            pushTok(kind, TokFlagNone, start, lexPos - start, id, UnitNone)
+            return
+        }
+        if lexAllowInterp and ch == '{' {
+            if lexPos + 1 < lexLen and get8(lexSrc + lexPos + 1) == '{' {
+                lexPos += 2
+                sb.push('{')
+                continue
+            }
+            lexPos += 1
+            let id: InternId = internSlice(sb.data, sb.len)
+            let kind: i64 = if cont { TokStrMid } else { TokStrHead }
+            pushTok(kind, TokFlagNone, start, lexPos - start, id, UnitNone)
+            if lexInterpSp < MaxInterpDepth {
+                set64(lexInterpBraces + lexInterpSp * 8, 0)
+                lexInterpSp += 1
+            }
+            return
+        }
+        if lexAllowInterp and ch == '}' and lexPos + 1 < lexLen and
+            get8(lexSrc + lexPos + 1) == '}' {
+            lexPos += 2
+            sb.push('}')
+            continue
+        }
+        if ch == '\\' {
+            let escStart: i64 = lexPos
+            lexPos += 1
+            sb.push(readEscape(escStart))
+            continue
+        }
+        if ch == '\n' {
+            emitDiag(
+                "E-LEX-004", DiagExitLex, packSpan(lexFile, start, lexPos - start),
+                "unterminated string literal before newline", "close the string with '\"'", 0, 0
+            )
+            let id: InternId = internSlice(sb.data, sb.len)
+            let kind: i64 = if cont { TokStrTail } else { TokStr }
+            pushTok(kind, TokFlagNone, start, lexPos - start, id, UnitNone)
+            return
+        }
+        sb.push(ch)
+        lexPos += 1
+    }
+
+    emitDiag(
+        "E-LEX-004", DiagExitLex, packSpan(lexFile, start, lexPos - start), "unterminated string literal at EOF", 0, 0,
+        0
+    )
+    let id: InternId = internSlice(sb.data, sb.len)
+    let kind: i64 = if cont { TokStrTail } else { TokStr }
+    pushTok(kind, TokFlagNone, start, lexPos - start, id, UnitNone)
+}
+
+// Accumulate wide integer limbs, parse optional unit suffix, and emit TokInt
+fn finishIntLiteral(start: i64, digitStart: i64, numEnd: i64, base: i64, flagsIn: i64) {
+    mut flags: i64 = flagsIn
+    let limbs: Ptr = mem_alloc(WideLitBytes)
+    mem_zero(limbs, WideLitBytes)
+    mut overflow: bool = false
+    for p of digitStart..numEnd {
+        let ch: i64 = get8(lexSrc + p)
+        if ch == '_' { continue }
+        if not wideMulAdd(limbs, base, hexDigitVal(ch)) {
+            overflow = true
+            break
+        }
+    }
+    if overflow {
+        emitDiag(
+            "E-LEX-006", DiagExitLex, packSpan(lexFile, start, numEnd - start),
+            "integer literal exceeds 1024-bit maximum width", "value must fit within u1024", 0, 0
+        )
+    }
+
+    mut wide: bool = false
+    for i of 1..16 {
+        if get64(limbs + i * 8) != 0 {
+            wide = true
+            break
+        }
+    }
+
+    mut unit: i64 = UnitNone
+    mut val: i64 = get64(limbs)
+    if lexPos < lexLen and isIdentStart(get8(lexSrc + lexPos)) {
+        let uStart: i64 = lexPos
+        while lexPos < lexLen and isIdentCont(get8(lexSrc + lexPos)) {
+            lexPos += 1
+        }
+        let uLen: i64 = lexPos - uStart
+        let packed: i64 = lookupUnit(lexSrc + uStart, uLen)
+        if packed != 0 {
+            unit = ushr64(packed, 56) & 255
+            flags |= TokFlagUnit
+            if not wide { val = val * (packed & 0x00FFFFFFFFFFFFFF) }
+        } else {
+            emitDiag(
+                "E-LEX-008", DiagExitLex, packSpan(lexFile, uStart, uLen), "unknown unit suffix on integer literal",
+                "valid units: B KB MB GB TB ns us ms s m h", lexSrc + uStart, uLen
+            )
+        }
+    }
+
+    if wide {
+        val = pushWideLit(limbs)
+        flags |= TokFlagWide
+    }
+    pushTok(TokInt, flags, start, lexPos - start, val, unit)
+}
+
+fn isBaseDigit(ch: i64, base: i64) -> bool {
+    if base == 16 { return hexDigitVal(ch) >= 0 }
+    if base == 10 { return isAsciiDigit(ch) }
+    if base == 8  { return ch >= '0' and ch <= '7' }
+    return ch == '0' or ch == '1'
+}
+
+share fn scanNumber(start: i64) {
+    mut base: i64 = 10
+    mut flags: i64 = TokFlagNone
+    mut digitStart: i64 = start
+
+    if get8(lexSrc + lexPos) == '0' and lexPos + 1 < lexLen {
+        let tag: i64 = get8(lexSrc + lexPos + 1)
+        if tag == 'x' or tag == 'X' {
+            base = 16
+            flags |= TokFlagHex
+            lexPos += 2
+            digitStart = lexPos
+        } else if tag == 'b' or tag == 'B' {
+            base = 2
+            lexPos += 2
+            digitStart = lexPos
+        } else if tag == 'o' or tag == 'O' {
+            base = 8
+            lexPos += 2
+            digitStart = lexPos
+        }
+    }
+
+    mut isFloat: bool = false
+    mut digits: i64 = 0
+    while lexPos < lexLen {
+        let ch: i64 = get8(lexSrc + lexPos)
+        if ch == '_' {
+            lexPos += 1
+            continue
+        }
+        if isBaseDigit(ch, base) {
+            digits += 1
+            lexPos += 1
+            continue
+        }
+        break
+    }
+
+    if base == 10 and lexPos + 1 < lexLen and get8(lexSrc + lexPos) == '.' and isAsciiDigit(get8(lexSrc + lexPos + 1)) {
+        isFloat = true
+        lexPos += 1
+        while lexPos < lexLen {
+            let fc: i64 = get8(lexSrc + lexPos)
+            if isAsciiDigit(fc) or fc == '_' { lexPos += 1 }
+            else { break }
+        }
+    }
+
+    if base == 10 and lexPos < lexLen and (get8(lexSrc + lexPos) == 'e' or get8(lexSrc + lexPos) == 'E') {
+        isFloat = true
+        lexPos += 1
+        if lexPos < lexLen and (get8(lexSrc + lexPos) == '+' or get8(lexSrc + lexPos) == '-') {
+            lexPos += 1
+        }
+        mut expDigits: i64 = 0
+        while lexPos < lexLen {
+            let ec: i64 = get8(lexSrc + lexPos)
+            if isAsciiDigit(ec) {
+                expDigits += 1
+                lexPos += 1
+            } else if ec == '_' {
+                lexPos += 1
+            } else {
+                break
+            }
+        }
+        if expDigits == 0 {
+            emitDiag(
+                "E-LEX-005", DiagExitLex, packSpan(lexFile, start, lexPos - start), "missing digits in float exponent",
+                0, 0, 0
+            )
+        }
+    }
+
+    if digits == 0 {
+        emitDiag(
+            "E-LEX-005", DiagExitLex, packSpan(lexFile, start, lexPos - start), "missing digits in numeric literal", 0,
+            0, 0
+        )
+        pushTok(TokInt, TokFlagNone, start, lexPos - start, 0, UnitNone)
+        return
+    }
+    let numEnd: i64 = lexPos
+    if isFloat {
+        let bits: Float64Bits = f64ParseDec(lexSrc + start, numEnd - start)
+        pushTok(TokFloat, TokFlagNone, start, numEnd - start, bits, UnitNone)
+        return
+    }
+    finishIntLiteral(start, digitStart, numEnd, base, flags)
+}
+
+fn eatByte(expected: i64) -> bool {
+    if lexPos < lexLen and get8(lexSrc + lexPos) == expected {
+        lexPos += 1
+        return true
+    }
+    return false
+}
+
+fn pushSimple(kind: i64, start: i64, len: i64) -> i64 {
+    return pushTok(kind, TokFlagNone, start, len, 0, UnitNone)
+}
+
+fn scanPunct(file: FileId, start: i64, ch: i64) {
+    when ch {
+        '(' => { pushSimple(TokLParen, start, 1) }
+        ')' => { pushSimple(TokRParen, start, 1) }
+        '[' => { pushSimple(TokLBrack, start, 1) }
+        ']' => { pushSimple(TokRBrack, start, 1) }
+        ',' => { pushSimple(TokComma,  start, 1) }
+        ':' => { pushSimple(TokColon,  start, 1) }
+        ';' => { pushSimple(TokSemi,   start, 1) }
+        '@' => { pushSimple(TokAt,     start, 1) }
+        '#' => { pushSimple(TokHash,   start, 1) }
+        '~' => { pushSimple(TokTilde,  start, 1) }
+        '.' => {
+            if eatByte('.') {
+                if eatByte('=') { pushSimple(TokDotDotEq, start, 3) }
+                else { pushSimple(TokDotDot, start, 2) }
+            } else { pushSimple(TokDot, start, 1) }
+        }
+        '?' => { if eatByte('?') { pushSimple(TokQMark2, start, 2) } else { pushSimple(TokQMark, start, 1) } }
+        '!' => { if eatByte('=') { pushSimple(TokBangEq, start, 2) } else { pushSimple(TokBang, start, 1) } }
+        '=' => {
+            if eatByte('=')      { pushSimple(TokEqEq, start, 2) }
+            else if eatByte('>') { pushSimple(TokFatArrow, start, 2) }
+            else                 { pushSimple(TokEq, start, 1) }
+        }
+        '+' => { if eatByte('=') { pushSimple(TokPlusEq, start, 2) } else { pushSimple(TokPlus, start, 1) } }
+        '-' => {
+            if eatByte('>')      { pushSimple(TokArrow, start, 2) }
+            else if eatByte('=') { pushSimple(TokMinusEq, start, 2) }
+            else                 { pushSimple(TokMinus, start, 1) }
+        }
+        '*' => { if eatByte('=') { pushSimple(TokStarEq, start, 2) }  else { pushSimple(TokStar, start, 1) } }
+        '/' => { if eatByte('=') { pushSimple(TokSlashEq, start, 2) } else { pushSimple(TokSlash, start, 1) } }
+        '%' => { if eatByte('=') { pushSimple(TokModEq, start, 2) }   else { pushSimple(TokPercent, start, 1) } }
+        '&' => { if eatByte('=') { pushSimple(TokAmpEq, start, 2) }   else { pushSimple(TokAmp, start, 1) } }
+        '|' => {
+            if eatByte('>')      { pushSimple(TokPipeFwd, start, 2) }
+            else if eatByte('=') { pushSimple(TokPipeEq, start, 2) }
+            else                 { pushSimple(TokPipe, start, 1) }
+        }
+        '^' => { if eatByte('=') { pushSimple(TokCaretEq, start, 2) } else { pushSimple(TokCaret, start, 1) } }
+        '<' => {
+            if eatByte('=') { pushSimple(TokLe, start, 2) }
+            else if eatByte('<') {
+                if eatByte('=') { pushSimple(TokShlEq, start, 3) } else { pushSimple(TokShl, start, 2) }
+            } else { pushSimple(TokLt, start, 1) }
+        }
+        '>' => {
+            if eatByte('=') { pushSimple(TokGe, start, 2) }
+            else if eatByte('>') {
+                if eatByte('=') { pushSimple(TokShrEq, start, 3) } else { pushSimple(TokShr, start, 2) }
+            } else { pushSimple(TokGt, start, 1) }
+        }
+        _ => {
+            if ch < 128 {
+                emitDiag("E-SYN-001", DiagExitSyn, packSpan(file, start, 1), "unexpected character in source", 0, 0, 0)
+                pushTok(TokError, TokFlagNone, start, 1, ch, UnitNone)
+            }
+        }
+    }
+}
+
+fn scanIdent(start: i64) {
+    lexPos += 1
+    while lexPos < lexLen and isIdentCont(get8(lexSrc + lexPos)) { lexPos += 1 }
+    let len: i64 = lexPos - start
+    let kw: i64  = lookupKeyword(lexSrc + start, len)
+    if kw != TokIdent {
+        pushSimple(kw, start, len)
+        return
+    }
+    let id: InternId = internSlice(lexSrc + start, len)
+    pushTok(TokIdent, TokFlagNone, start, len, id, UnitNone)
+}
+
+fn scanRawString(file: FileId, start: i64) {
+    lexPos += 2
+    let bodyStart: i64 = lexPos
+    while lexPos < lexLen and get8(lexSrc + lexPos) != '"' { lexPos += 1 }
+    let id: InternId = internSlice(lexSrc + bodyStart, lexPos - bodyStart)
+    if not eatByte('"') {
+        emitDiag(
+            "E-LEX-004", DiagExitLex, packSpan(file, start, lexPos - start), "unterminated raw string literal", 0, 0, 0
+        )
+    }
+    pushTok(TokStr, TokFlagRawStr, start, lexPos - start, id, UnitNone)
+}
+
+fn scanChar(file: FileId, start: i64) {
+    lexPos += 1
+    mut val: i64 = 0
+    if lexPos < lexLen {
+        if get8(lexSrc + lexPos) == '\\' {
+            let escStart: i64 = lexPos
+            lexPos += 1
+            val = readEscape(escStart)
+        } else {
+            val = get8(lexSrc + lexPos)
+            lexPos += 1
+        }
+    }
+    if not eatByte('\'') {
+        emitDiag(
+            "E-LEX-007", DiagExitLex, packSpan(file, start, lexPos - start), "unterminated char literal",
+            "close char literal with single quote", 0, 0
+        )
+    }
+    pushTok(TokChar, TokFlagNone, start, lexPos - start, val, UnitNone)
+}
+
+fn scanBrace(start: i64, ch: i64) {
+    lexPos += 1
+    if ch == '{' {
+        if lexInterpSp > 0 {
+            let top: Ptr = lexInterpBraces + (lexInterpSp - 1) * 8
+            set64(top, get64(top) + 1)
+        }
+        pushSimple(TokLBrace, start, 1)
+        return
+    }
+    if lexInterpSp > 0 {
+        let top: Ptr = lexInterpBraces + (lexInterpSp - 1) * 8
+        let depth: i64 = get64(top)
+        if depth == 0 {
+            lexInterpSp -= 1
+            scanStringSegment(start, true)
+            return
+        }
+        set64(top, depth - 1)
+    }
+    pushSimple(TokRBrace, start, 1)
+}
+
+// Lex a source buffer into a flat TokenStream terminated by TK_EOF
+share fn lexSource(file: FileId, src: Ptr, len: ByteLen, allowInterp: bool) -> Ptr {
+    ensureIntern()
+    checkSourceHygiene(file, src, len)
+
+    let tokens: Ptr   = allocTokenStream(file, len)
+    lexFile          = file
+    lexSrc           = src
+    lexLen           = len
+    lexPos           = 0
+    lexNlBefore     = false
+    lexAllowInterp  = allowInterp
+    lexStream            = tokens
+    lexInterpSp     = 0
+    lexInterpBraces = mem_alloc(MaxInterpDepth * 8)
+
+    while lexPos < lexLen {
+        skipWsAndComments()
+        if lexPos >= lexLen { break }
+        let start: i64 = lexPos
+        let ch: i64    = get8(lexSrc + lexPos)
+
+        if ch == 'r' and lexPos + 1 < lexLen and get8(lexSrc + lexPos + 1) == '"' {
+            scanRawString(file, start)
+            continue
+        }
+        if isIdentStart(ch) {
+            scanIdent(start)
+            continue
+        }
+        if isAsciiDigit(ch) {
+            scanNumber(start)
+            continue
+        }
+        if ch == '"' {
+            lexPos += 1
+            scanStringSegment(start, false)
+            continue
+        }
+        if ch == '\'' {
+            scanChar(file, start)
+            continue
+        }
+        if ch == '{' or ch == '}' {
+            scanBrace(start, ch)
+            continue
+        }
+
+        lexPos += 1
+        scanPunct(file, start, ch)
+    }
+
+    if lexInterpSp > 0 {
+        emitDiag(
+            "E-SYN-009", DiagExitSyn, packSpan(file, lexLen, 1), "unclosed string interpolation at EOF",
+            "close interpolation with matching brace and quote", 0, 0
+        )
+    }
+    pushSimple(TokEof, lexLen, 0)
+    return tokens
+}

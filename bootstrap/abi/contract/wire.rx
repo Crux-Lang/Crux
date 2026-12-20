@@ -1,0 +1,92 @@
+// Binary contract blob assembler and unified wire facade
+
+summon {
+    ./fmt
+    ./keys
+}
+
+// Populates the 144-byte UEIA v1 header at the start of blob
+share fn writeHeader(
+    blob: i64,
+    isa: i64,
+    epoch: i64,
+    auth: i64,
+    symbols: i64,
+    fields: i64,
+    holes: i64,
+    total: i64
+) -> i64 {
+    mem_copy(blob + HeaderMagic, "UEIA", 4)
+    set16(blob + HeaderMajor, 1)
+    set16(blob + HeaderMinor, 0)
+    set32(blob + HeaderIsa, isa)
+    set32(blob + HeaderFlags, contractFlags(isa, auth))
+    set64(blob + HeaderEpoch, epoch)
+    set64(blob + HeaderAuth, auth)
+    set32(blob + HeaderSymbols, symbols)
+    set32(blob + HeaderFields, fields)
+    set32(blob + HeaderHoles, holes)
+    set32(blob + HeaderTotal, total)
+    mem_copy(blob + HeaderSealTag, "EIAWH0LE", 8)
+    return 0
+}
+
+// Copies symbol, field, and hole tables sequentially after the header
+share fn copyTables(
+    blob: i64,
+    symData: i64,
+    symbols: i64,
+    fieldData: i64,
+    fields: i64,
+    holeData: i64,
+    holes: i64
+) -> i64 {
+    mut cursor: i64 = HeaderBytes
+    if symbols > 0 and symData != 0 {
+        let bytes: i64 = symbols * SymbolBytes
+        mem_copy(blob + cursor, symData, bytes)
+        cursor += bytes
+    }
+    if fields > 0 and fieldData != 0 {
+        let bytes: i64 = fields * FieldBytes
+        mem_copy(blob + cursor, fieldData, bytes)
+        cursor += bytes
+    }
+    if holes > 0 and holeData != 0 {
+        let bytes: i64 = holes * HoleBytes
+        mem_copy(blob + cursor, holeData, bytes)
+        cursor += bytes
+    }
+    return cursor - HeaderBytes
+}
+
+// Computes the BLAKE3-256 digest of the table bytes and writes it into the header
+share fn sealTables(blob: i64, size: i64) -> i64 {
+    let digest: i64 = mem_alloc(32)
+    blake3_hash(blob + HeaderBytes, size, digest)
+    mem_copy(blob + HeaderTableHash, digest, 32)
+    return 0
+}
+
+share fn buildContract(
+    isa: i64,
+    epoch: i64,
+    auth: i64,
+    symData: i64,
+    symbols: i64,
+    fieldData: i64,
+    fields: i64,
+    holeData: i64,
+    holes: i64,
+    outSize: i64
+) -> i64 {
+    let size: i64 = contractTableSize(symbols, fields, holes)
+    let total: i64 = HeaderBytes + size
+    let blob: i64 = mem_alloc(total)
+    mem_zero(blob, total)
+    writeHeader(blob, isa, epoch, auth, symbols, fields, holes, total)
+    copyTables(blob, symData, symbols, fieldData, fields, holeData, holes)
+    sealTables(blob, size)
+    if outSize != 0 { set64(outSize, total) }
+    return blob
+}

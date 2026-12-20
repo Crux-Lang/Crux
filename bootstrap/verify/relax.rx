@@ -1,0 +1,71 @@
+summon core/bytes
+summon math/relax
+
+share enum BranchKind {
+    None,
+    X64Rel8,
+    Rv64Btype,
+    Rv64Jal,
+    A64Tbz,
+    A64Bcond,
+    A64Bl,
+    X64JmpRel8,
+}
+
+share enum BranchState {
+    Short,
+    Long,
+    Far,
+}
+
+share const BR_X64_REL8: i64     = JumpKind.X64Jcc
+share const BR_RV64_BTYPE: i64   = JumpKind.Rv64Btype
+share const BR_RV64_JAL: i64     = JumpKind.Rv64Jal
+share const BR_A64_TBZ: i64      = JumpKind.Arm64Tbz
+share const BR_A64_BCOND: i64    = JumpKind.Arm64Bcond
+share const BR_A64_BL: i64       = JumpKind.Arm64Bl
+share const BR_X64_JMP_REL8: i64 = JumpKind.X64Jmp
+
+share const BR_STATE_SHORT: i64 = JumpSpan.Short
+share const BR_STATE_LONG: i64  = JumpSpan.Long
+share const BR_STATE_FAR: i64   = JumpSpan.Far
+
+share const RELAX_OK: i64           = RelaxOk
+share const RELAX_ERR_OVERFLOW: i64 = RelaxOverflow
+share const RELAX_P_MAX: i64        = 4
+share mut relaxEscalated: bool     = false
+
+share fn absI64(x: i64) -> i64 { return abs64(x) }
+
+share fn relaxBranches(blkBaseLens: i64, nblks: i64, brs: i64, nbrs: i64, blkOffs: i64) -> i64 {
+    let esc: i64 = mem_alloc(8)
+    let rc: i64 = solveBranches(blkBaseLens, nblks, brs, nbrs, blkOffs, RELAX_P_MAX, esc)
+    relaxEscalated = get64(esc) != 0
+    return rc
+}
+
+share const EIA_POLICY_OK: i64        = 0
+share const EIA_ERR_HASH: i64         = -3
+share const EIA_ERR_EPOCH_MAJOR: i64  = -9
+share const EIA_ERR_NARROW: i64       = -13
+share const EIA_ERR_AUTH: i64         = -15
+share const EIA_ERR_EPOCH_REPLAY: i64 = -16
+
+share fn eiaRelinkPolicyCheck(
+    hashOk: bool,
+    clientMajor: i64,
+    provMajor: i64,
+    minEpoch: i64,
+    provEpoch: i64,
+    allowedAuth: i64,
+    provAuth: i64,
+    clientFieldSz: i64,
+    provFieldSz: i64
+) -> i64 {
+    if not hashOk { return EIA_ERR_HASH }
+    if provMajor != clientMajor { return EIA_ERR_EPOCH_MAJOR }
+    if provEpoch < minEpoch { return EIA_ERR_EPOCH_REPLAY }
+    if (provAuth & (-1 - allowedAuth)) != 0 { return EIA_ERR_AUTH }
+    if provFieldSz < clientFieldSz { return EIA_ERR_NARROW }
+    return EIA_POLICY_OK
+}

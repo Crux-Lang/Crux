@@ -1,0 +1,102 @@
+summon {
+    bootstrap/core/bytes
+    rt/os/csl
+    rt/os/linux
+    std/cap
+}
+
+// Byte size of a Linux IPv4 sockaddr_in structure.
+share const TcpSockaddrInSz: i64 = 16
+
+share fn tcpPackIpv4(outAddr: Ptr, a: i64, b: i64, c: i64, d: i64, port: i64) -> i64 {
+    mem_zero(outAddr, TcpSockaddrInSz)
+    set16(outAddr, RtAfInet)
+    set8(outAddr + 2, (port >> 8) & 255)
+    set8(outAddr + 3, port & 255)
+    set8(outAddr + 4, a & 255)
+    set8(outAddr + 5, b & 255)
+    set8(outAddr + 6, c & 255)
+    set8(outAddr + 7, d & 255)
+    return TcpSockaddrInSz
+}
+
+// Read the big-endian TCP port number from a 16-byte sockaddr_in buffer.
+share fn tcpUnpackPort(addr: Ptr) -> i64 {
+    return (get8(addr + 2) << 8) | get8(addr + 3)
+}
+
+share fn tcpListenLoopback(secretKey: Ptr, tok: CapToken, port: i64, backlog: i64) -> FileCap {
+    let now: i64 = cslClockMonoNs()
+    if not tok.verify(secretKey, CapFlagNet, now) {
+        return OsErrPerm
+    }
+    let fd: FileCap = rtSockOpen(RtAfInet, RtSockStream | RtSockCloexec, 0)
+    if fd < 0 {
+        return fd
+    }
+    rtSockSetReuseaddr(fd)
+    let addr: Ptr = mem_alloc(TcpSockaddrInSz)
+    tcpPackIpv4(addr, 127, 0, 0, 1, port)
+    let bindRc: i64 = rtSockBind(fd, addr, TcpSockaddrInSz)
+    if bindRc < 0 {
+        cslClose(fd)
+        return bindRc
+    }
+    let listenRc: i64 = rtSockListen(fd, backlog)
+    if listenRc < 0 {
+        cslClose(fd)
+        return listenRc
+    }
+    return fd
+}
+
+share fn tcpLocalPort(fd: FileCap) -> i64 {
+    let addr: Ptr = mem_alloc(TcpSockaddrInSz)
+    let addrLen: Ptr = mem_alloc(8)
+    mem_zero(addr, TcpSockaddrInSz)
+    set32(addrLen, TcpSockaddrInSz)
+    let rc: i64 = rtSockGetsockname(fd, addr, addrLen)
+    if rc < 0 {
+        return rc
+    }
+    return tcpUnpackPort(addr)
+}
+
+share fn tcpConnectIpv4(secretKey: Ptr, tok: CapToken, a: i64, b: i64, c: i64, d: i64, port: i64) -> FileCap {
+    let now: i64 = cslClockMonoNs()
+    if not tok.verify(secretKey, CapFlagNet, now) {
+        return OsErrPerm
+    }
+    let fd: FileCap = rtSockOpen(RtAfInet, RtSockStream | RtSockCloexec, 0)
+    if fd < 0 {
+        return fd
+    }
+    let addr: Ptr = mem_alloc(TcpSockaddrInSz)
+    tcpPackIpv4(addr, a, b, c, d, port)
+    let connRc: i64 = rtSockConnect(fd, addr, TcpSockaddrInSz)
+    if connRc < 0 {
+        cslClose(fd)
+        return connRc
+    }
+    return fd
+}
+
+share fn tcpAccept(secretKey: Ptr, tok: CapToken, listenFd: FileCap) -> FileCap {
+    let now: i64 = cslClockMonoNs()
+    if not tok.verify(secretKey, CapFlagNet, now) {
+        return OsErrPerm
+    }
+    return rtSockAccept(listenFd, RtSockCloexec)
+}
+
+share fn tcpSend(fd: FileCap, buf: Ptr, len: ByteLen) -> ByteLen {
+    return cslWrite(fd, buf, len)
+}
+
+share fn tcpRecv(fd: FileCap, buf: Ptr, cap: ByteLen) -> ByteLen {
+    return cslRead(fd, buf, cap)
+}
+
+share fn tcpClose(fd: FileCap) -> i64 {
+    return cslClose(fd)
+}

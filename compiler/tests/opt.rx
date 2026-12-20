@@ -1,0 +1,234 @@
+summon {
+    ./harness
+    opt {
+        pipeline
+        cost
+    }
+    opt/analysis {
+        loops
+        aliasing
+        calls
+        liveness
+    }
+    codegen {
+        release/driver
+        targets/wasm32/emit => wasm32
+        targets/c99
+    }
+    link {
+        elf64
+        pe32
+        macho
+    }
+}
+
+fn optLowerAndRun(tmpl: Ptr) -> OptStats? {
+    resetDiags()
+    let src: Ptr = makeCode(tmpl)
+    registerDiagFile(0, "opt_test.rx", src, str_len(src))
+    let ts: Ptr = lexSource(0, src, str_len(src), true)
+    let tree: Ptr = parseModule(ts)
+    if hasDiagErrors() {
+        return none
+    }
+    let trees: Ptr = mem_alloc(8)
+    let fids: Ptr = mem_alloc(8)
+    set64(trees, tree)
+    set64(fids, 0)
+    if not typeCheckProgram(trees, fids, 1) {
+        return none
+    }
+    lowerProgram()
+    if verifyIrModule() != 0 {
+        return none
+    }
+    return runReleaseOptPipeline()
+}
+
+fn testSsaAndStoreFwd() -> i64 {
+    put_str("[Opt] SSA phis, store-to-load forwarding, and optimization pipeline\n")
+
+    let tmpl: Ptr =
+        str_join(
+            str_join(
+                "fn branch_phi(c: i64) -> i64 $\n    mut x: i64 = 10\n    mut y: i64 = 20\n",
+                "    if c > 0 $ x = 30 ` else $ x = 40 `\n    let z: i64 = y + 5\n    return x + z\n`\n"
+            ),
+            str_join(
+                "fn float_mix(a: f64, b: f64) -> f64 $\n    let c: f64 = a + b\n    let d: f64 = a * b\n",
+                "    return c + d\n`\nfn main() -> i64 $ return branch_phi(1) `\n"
+            )
+        )
+    let res1: OptStats? = optLowerAndRun(tmpl)
+    checkTrue("compile and optimize branch_phi + float_mix", res1 != none)
+    let s1: OptStats = res1 ?? optStatsNew()
+    checkTrue("mem2reg built phi at merge block (>= 1)",    s1.phisBuilt >= 1)
+    checkTrue("store-fwd recorded defs and uses",           s1.memDefs >= 2 and s1.memUses >= 1)
+    checkEq("IR verifies cleanly after phi+store-fwd",      verifyIrModule(), 0)
+    return 0
+}
+
+fn testCostModelsAndPipeline() -> i64 {
+    let soundSrc: Ptr =
+        str_join(
+            str_join(
+                "fn sub_ab(x: i64, y: i64) -> i64 $ return x - y `\n",
+                str_join(
+                    "fn sub_ba(x: i64, y: i64) -> i64 $ return y - x `\n",
+                    "fn hi_a() -> i64 $ return 4294967296 `\nfn hi_b() -> i64 $ return 8589934592 `\n"
+                )
+            ),
+            str_join(
+                "fn fdiv(x: u64) -> u64 $ return (x / 8.to_u64()) + (x % 16.to_u64()) `\n",
+                str_join(
+                    "fn main() -> i64 $ return sub_ab(9, 2) + sub_ba(9, 2) + hi_a() + hi_b() + ",
+                    "fdiv(35.to_u64()).to_i64() `\n"
+                )
+            )
+        )
+    let res2: OptStats? = optLowerAndRun(soundSrc)
+    checkTrue("soundness test module optimizes cleanly", res2 != none)
+    let s2: OptStats = res2 ?? optStatsNew()
+    checkEq("ICF does not merge sub_ab/sub_ba or hi_a/hi_b", s2.icfMerged, 0)
+    checkTrue("known-bits FastDiv reduces udiv/8 and urem/16 (>= 2)", s2.fastDiv >= 2)
+
+    let badIvSrc: Ptr =
+        str_join(
+            "fn bad_iv(xs: [i64]) -> i64 $\n    mut i: i64 = 0\n    mut acc: i64 = 0\n",
+            str_join(
+                "    while i < xs.len $\n        acc = acc + xs[i]\n        i = i - 1\n    `\n",
+                "    return acc\n`\nfn main() -> i64 $ return 0 `\n"
+            )
+        )
+    let res3: OptStats? = optLowerAndRun(badIvSrc)
+    checkTrue("countdown loop compiles cleanly", res3 != none)
+    let s3: OptStats = res3 ?? optStatsNew()
+    checkEq("BCE refuses to elide bounds check on i = i - 1", s3.boundsElim, 0)
+
+    checkTrue(
+        "hoist cost prefers depth-0 over depth-2 when pressure <= K",
+        hoistNetCost(OpMul, 0, 0, false) < hoistNetCost(OpMul, 2, 0, false)
+    )
+    checkTrue(
+        "inliner barrier accepts small hot call and blocks huge cold bloat",
+        shouldInlineFn(100, 1, 1024, 64, false) and not shouldInlineFn(1, 0, 131072, 2048, false)
+    )
+
+    let p3Src: Ptr =
+        str_join(
+            str_join(
+                "struct Pkt $ a: u8, b: i64, c: bool, d: u32 `\nfn sum_for(n: i64) -> i64 $\n",
+                "    mut s: i64 = 0\n    for i of 0..n $ s = s + i `\n    return s\n`\n"
+            ),
+            str_join(
+                "fn main() -> i64 $\n    mut p = Pkt $ a: 7.to_u8(), b: 100, c: true, d: 33.to_u32() `\n",
+                str_join(
+                    "    p.a = 9.to_u8()\n",
+                    "    return p.a.to_i64() + p.b + (if p.c $ 1 ` else $ 0 `) + p.d.to_i64() + sum_for(5)\n`\n"
+                )
+            )
+        )
+    checkTrue("packed struct + 4-block for loop lowers and verifies", optLowerAndRun(p3Src) != none)
+    checkEq("packed struct (u8,i64,bool,u32) == 16 bytes", structSize(0), 16)
+    checkTrue("loop detector finds 4-block natural loop", analyzeLoops(0) >= 1)
+    checkTrue("call graph marks both functions live", buildCallGraph() >= 2 and fnIsLive(0) and fnIsLive(1))
+    checkTrue("liveness computes pressure and uses on sum_for", analyzeLiveness(0) > 0)
+
+    let p4Src: Ptr =
+        str_join(
+            str_join(
+                "fn add2(a: i64, b: i64) -> i64 $ return a + b `\nfn hot_for(n: i64, k: i64) -> i64 $\n",
+                "    mut acc: i64 = 0\n    for i of 0..n $\n        let inv: i64 = k * 7 + 3\n"
+            ),
+            str_join(
+                "        acc = acc + inv + i\n    `\n    let nn: i64 = (n & 1023) / 8\n",
+                "    return add2(acc, nn)\n`\nfn main() -> i64 $ return hot_for(10, 4) `\n"
+            )
+        )
+    let res4: OptStats? = optLowerAndRun(p4Src)
+    checkTrue("full pipeline optimizes and verifies cleanly", res4 != none)
+    let s4: OptStats = res4 ?? optStatsNew()
+    checkTrue("known-bits proves (n&1023)>=0 and shifts div", s4.signedToUnsignedDiv >= 1 and s4.fastDiv >= 1)
+    checkTrue("LICM hoists invariant from 4-block for loop", s4.hoisted >= 1)
+    checkTrue("SCC inliner inlines pure leaf add2", s4.inlined >= 1)
+    checkTrue("optimization witness hash populated", optWitnessHash != 0 and get64(optWitnessHash) != 0)
+
+    let wasmImg: WasmOutput = emitWasmModule()
+    checkTrue("Wasm emits valid module with coalesced locals", wasmImg.data != 0 and wasmImg.savedLocals > 0)
+    return 0
+}
+
+// Verify live 200k tail-call execution, magic division, ICF, GC, and all linker outputs.
+fn testLiveTcoAndLinkers() -> i64 {
+    let p5Src: Ptr =
+        str_join(
+            str_join(
+                str_join(
+                    "fn dead_fn(x: i64) -> i64 $ return x * 17 + 3 `\n",
+                    "fn dup_a(x: i64) -> i64 $ let t: i64 = x * 3 + 1\n return t ^ 5 `\n"
+                ),
+                str_join(
+                    "fn dup_b(x: i64) -> i64 $ let t: i64 = x * 3 + 1\n return t ^ 5 `\n",
+                    "fn tail_sum(n: i64, acc: i64) -> i64 $\n    if n == 0 $ return acc `\n"
+                )
+            ),
+            str_join(
+                str_join(
+                    "    return tail_sum(n - 1, acc + 3)\n`\nfn fast_div_rem(x: i64) -> i64 $\n",
+                    "    let u: i64 = x & 1048575\n    return (u / 7) + (u % 13)\n`\nfn main() -> i64 $\n"
+                ),
+                str_join(
+                    "    let t: i64 = tail_sum(200001, 0) & 63\n    let d: i64 = fast_div_rem(1000)\n",
+                    "    let f: i64 = dup_a(4) + dup_b(4)\n    return (t + d + f) & 127\n`\n"
+                )
+            )
+        )
+    checkTrue("TCO + FastDiv + ICF + GC optimizes cleanly",   optLowerAndRun(p5Src) != none)
+    checkTrue("release x64 codegen succeeds",                 compileReleaseX64Module())
+    checkTrue("live TCO emitted tail jump (>= 1)",            relStatTcoJmps >= 1)
+    checkTrue("live magic div/rem fired (>= 2)",              relStatMagicDiv >= 2)
+    checkTrue("dead-fn GC skipped dead_fn (>= 1)",            relStatGcSkip >= 1)
+    checkTrue("ICF aliased dup_b -> dup_a (>= 1)",            relStatIcfSkip >= 1)
+
+    let imgP5: Ptr = linkElf64X64()
+    checkEq("W128+W64 verifies TCO+MagicDiv+ICF ELF64", w128VerifyElfBuf(imgP5, elfOutLen), W128_OK)
+    checkEq("EIA verifies release ELF64",               eiaVerifyContainer(imgP5, elfOutLen), EIA_OK)
+    checkTrue("write /tmp/opt_p5_live", write_whole_file("/tmp/opt_p5_live", imgP5, elfOutLen, 493))
+    let rc5: i64 = runBinary("/tmp/opt_p5_live")
+    os_unlink("/tmp/opt_p5_live")
+    checkEq("live x64 exec (200k TCO + FastDiv + ICF) == 45", rc5, 45)
+
+    checkTrue(
+        "ELF64 emits 8 sections including .sframe", get16(imgP5 + 60) == 8 and bufContains(imgP5, elfOutLen, ".sframe")
+    )
+    let p6Src: Ptr = "mut GREET: i64 = \"crux\"\nfn main() -> i64 $ return GREET & 255 `\n"
+    checkTrue("string-global module compiles cleanly", optLowerAndRun(p6Src) != none and compileReleaseX64Module())
+
+    let peImg: Ptr = linkPe32X64()
+    checkTrue(
+        "PE32+ emits KERNEL32.dll IAT and .reloc",
+        peImg != 0 and peIatCount >= 4 and peRelocCount >= 1 and bufContains(peImg, peOutLen, "KERNEL32.dll")
+    )
+    checkEq("PE32+ passes EIA seal", eiaVerifyContainer(peImg, peOutLen), EIA_OK)
+
+    let mhImg: Ptr = linkMacho64(true)
+    checkTrue(
+        "Mach-O 64 ARM64 emits chained fixups and libSystem",
+        mhImg != 0 and machoFixupsLen > 32 and bufContains(mhImg, machoOutLen, "libSystem.B.dylib")
+    )
+    checkEq("Mach-O 64 ARM64 passes EIA + CodeDirectory", eiaVerifyContainer(mhImg, machoOutLen), EIA_OK)
+
+    let c99Img: C99Output = emitC99Module()
+    checkTrue(
+        "C99 emits portable 3-OS write shim",
+        c99Img.data != 0 and bufContains(c99Img.data, c99Img.len, "crx_csl_write")
+    )
+    return 0
+}
+
+share fn runOptTests() -> i64 {
+    testSsaAndStoreFwd()
+    testCostModelsAndPipeline()
+    testLiveTcoAndLinkers()
+    return 0
+}

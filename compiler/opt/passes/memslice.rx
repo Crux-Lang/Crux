@@ -1,0 +1,155 @@
+summon ssa/builders
+summon opt/stats
+
+fn markSlotEscaped(escaped: Ptr, instStart: InstId, instCount: i64, ref: SsaRef) {
+    if refTag(ref) == RefTagInst {
+        let rel: i64 = refIdx(ref) - instStart
+        if rel >= 0 and rel < instCount { set8(escaped + rel, 1) }
+    }
+}
+
+fn scanEscapeInfo(
+    bStart: BlockId, bEnd: BlockId, instStart: InstId, instCount: i64, promotable: Ptr, escaped: Ptr
+) {
+    for blkId of bStart..bEnd {
+        mut id: InstId = blockHead(blkId)
+        while id != 0 {
+            let op: i64 = instOp(id)
+            let sec: i64 = instSec(id)
+            let a: SsaRef = instA(id)
+            let b: SsaRef = instB(id)
+            let c: SsaRef = instC(id)
+
+            if op == OpAlloca and instImm(id) <= 8 and (sec & SecFlagVolatile) == 0 {
+                let rel: i64 = id - instStart
+                if rel >= 0 and rel < instCount { set8(promotable + rel, 1) }
+            }
+            if op == OpCall or op == OpICall or op == OpSyscall {
+                for ai of 0..b { markSlotEscaped(escaped, instStart, instCount, irArgAt(a, ai)) }
+                if op == OpICall { markSlotEscaped(escaped, instStart, instCount, c) }
+            } else if op == OpLoad64 {
+                if (sec & SecFlagVolatile) != 0 { markSlotEscaped(escaped, instStart, instCount, a) }
+            } else if op == OpStore64 {
+                markSlotEscaped(escaped, instStart, instCount, b)
+                if (sec & SecFlagVolatile) != 0 { markSlotEscaped(escaped, instStart, instCount, a) }
+            } else {
+                markSlotEscaped(escaped, instStart, instCount, a)
+                if op != OpBr {
+                    markSlotEscaped(escaped, instStart, instCount, b)
+                    markSlotEscaped(escaped, instStart, instCount, c)
+                }
+            }
+            id = instNext(id)
+        }
+    }
+}
+
+fn safeSlotOf(addr: SsaRef, instStart: InstId, instCount: i64, promotable: Ptr, escaped: Ptr) -> i64 {
+    if refTag(addr) != RefTagInst { return -1 }
+    let slot: i64 = refIdx(addr) - instStart
+    if slot < 0 or slot >= instCount { return -1 }
+    if get8(promotable + slot) == 0 or get8(escaped + slot) != 0 { return -1 }
+    return slot
+}
+
+// Forward stores to subsequent loads and kill overwritten stores within one block
+fn forwardInBlock(
+    blkId: BlockId, instStart: InstId, instCount: i64, promotable: Ptr, escaped: Ptr, curVal: Ptr, hasVal: Ptr,
+    lastStore: Ptr, mut stats: OptStats
+) {
+    mem_zero(hasVal, instCount)
+    mem_zero(lastStore, instCount * 4)
+
+    mut id: InstId = blockHead(blkId)
+    while id != 0 {
+        let op: i64 = instOp(id)
+        if op == OpStore64 {
+            let slot: i64 = safeSlotOf(instA(id), instStart, instCount, promotable, escaped)
+            if slot >= 0 {
+                let prevStore: InstId = get32(lastStore + slot * 4)
+                if prevStore != 0 and (instSec(prevStore) & (SecFlagVolatile | SecFlagTrap)) == 0 {
+                    setInstOp(prevStore, OpNop)
+                    stats.deadStores += 1
+                }
+                set32(curVal + slot * 4, instB(id))
+                set8(hasVal + slot, 1)
+                set32(lastStore + slot * 4, id)
+            }
+        } else if op == OpLoad64 {
+            let slot: i64 = safeSlotOf(instA(id), instStart, instCount, promotable, escaped)
+            if slot >= 0 {
+                if get8(hasVal + slot) != 0 {
+                    setInstOp(id, OpCopy)
+                    setInstA(id, get32(curVal + slot * 4))
+                    setInstB(id, RefNone)
+                    stats.memForwarded += 1
+                } else {
+                    set32(lastStore + slot * 4, 0)
+                }
+            }
+        }
+        id = instNext(id)
+    }
+}
+
+// Delete stores and allocas whose stack slots are never read anywhere in the function
+fn pruneDeadAllocas(
+    bStart: BlockId, bEnd: BlockId, instStart: InstId, instCount: i64, promotable: Ptr, escaped: Ptr,
+    mut stats: OptStats
+) {
+    let readCount: Ptr = mem_alloc(instCount * 4)
+    mem_zero(readCount, instCount * 4)
+    for blkId of bStart..bEnd {
+        mut id: InstId = blockHead(blkId)
+        while id != 0 {
+            if instOp(id) == OpLoad64 {
+                let slot: i64 = safeSlotOf(instA(id), instStart, instCount, promotable, escaped)
+                if slot >= 0 { set32(readCount + slot * 4, get32(readCount + slot * 4) + 1) }
+            }
+            id = instNext(id)
+        }
+    }
+    for blkId of bStart..bEnd {
+        mut id: InstId = blockHead(blkId)
+        while id != 0 {
+            let op: i64 = instOp(id)
+            if op == OpStore64 and (instSec(id) & (SecFlagVolatile | SecFlagTrap)) == 0 {
+                let slot: i64 = safeSlotOf(instA(id), instStart, instCount, promotable, escaped)
+                if slot >= 0 and get32(readCount + slot * 4) == 0 {
+                    setInstOp(id, OpNop)
+                    stats.deadStores += 1
+                }
+            } else if op == OpAlloca and (instSec(id) & (SecFlagVolatile | SecFlagTrap)) == 0 {
+                let slot: i64 = id - instStart
+                if slot >= 0 and slot < instCount and get8(promotable + slot) != 0 and
+                   get8(escaped + slot) == 0 and get32(readCount + slot * 4) == 0 {
+                    setInstOp(id, OpNop)
+                    stats.deadStores += 1
+                }
+            }
+            id = instNext(id)
+        }
+    }
+}
+
+share fn runMemSlicePass(fnId: FnId, mut stats: OptStats) {
+    let bStart: BlockId = irFnBlockStart(fnId)
+    let bEnd: BlockId = bStart + irFnBlockCount(fnId)
+    let instStart: InstId = irFnInstStart(fnId)
+    let instCount: i64 = irFnInstCount(fnId)
+    if instCount <= 0 { return }
+
+    let escaped: Ptr = mem_alloc(instCount)
+    let promotable: Ptr = mem_alloc(instCount)
+    mem_zero(escaped, instCount)
+    mem_zero(promotable, instCount)
+
+    scanEscapeInfo(bStart, bEnd, instStart, instCount, promotable, escaped)
+    let curVal: Ptr = mem_alloc(instCount * 4)
+    let hasVal: Ptr = mem_alloc(instCount)
+    let lastStore: Ptr = mem_alloc(instCount * 4)
+    for blkId of bStart..bEnd {
+        forwardInBlock(blkId, instStart, instCount, promotable, escaped, curVal, hasVal, lastStore, stats)
+    }
+    pruneDeadAllocas(bStart, bEnd, instStart, instCount, promotable, escaped, stats)
+}

@@ -1,0 +1,193 @@
+summon bootstrap/core/bytes
+
+const SbufMinCap: i64 = 64
+
+share struct StrBuf {
+    data: Ptr,
+    len:  ByteLen,
+    cap:  ByteLen
+}
+
+fn sbufCalcCap(curCap: ByteLen, needed: ByteLen) -> ByteLen {
+    mut nextCap: ByteLen = curCap * 2
+    if nextCap < SbufMinCap {
+        nextCap = SbufMinCap
+    }
+    while nextCap < needed {
+        nextCap *= 2
+    }
+    return nextCap
+}
+
+share fn sbufNew(initCap: ByteLen) -> StrBuf {
+    mut cap: ByteLen = initCap
+    if cap < SbufMinCap {
+        cap = SbufMinCap
+    }
+    let data: Ptr = mem_alloc(cap + 1)
+    set8(data, 0)
+    return StrBuf {
+        data: data,
+        len:  0,
+        cap:  cap
+    }
+}
+
+share mut fn StrBuf.clear() {
+    .len = 0
+    set8(.data, 0)
+}
+
+share mut fn StrBuf.pushByte(ch: i64) {
+    if .len + 1 > .cap {
+        let nextCap: ByteLen = sbufCalcCap(.cap, .len + 1)
+        let nextData: Ptr = mem_alloc(nextCap + 1)
+        if .len > 0 {
+            mem_copy(nextData, .data, .len)
+        }
+        .data = nextData
+        .cap = nextCap
+    }
+    set8(.data + .len, ch & 255)
+    .len += 1
+    set8(.data + .len, 0)
+}
+
+share mut fn StrBuf.pushBytes(src: Ptr, count: ByteLen) {
+    if count <= 0 or src == 0 {
+        return
+    }
+    if .len + count > .cap {
+        let nextCap: ByteLen = sbufCalcCap(.cap, .len + count)
+        let nextData: Ptr = mem_alloc(nextCap + 1)
+        if .len > 0 {
+            mem_copy(nextData, .data, .len)
+        }
+        .data = nextData
+        .cap = nextCap
+    }
+    mem_copy(.data + .len, src, count)
+    .len += count
+    set8(.data + .len, 0)
+}
+
+share mut fn StrBuf.pushStr(cstr: Ptr) {
+    if cstr == 0 {
+        return
+    }
+    let count: ByteLen = str_len(cstr)
+    if count <= 0 {
+        return
+    }
+    if .len + count > .cap {
+        let nextCap: ByteLen = sbufCalcCap(.cap, .len + count)
+        let nextData: Ptr = mem_alloc(nextCap + 1)
+        if .len > 0 {
+            mem_copy(nextData, .data, .len)
+        }
+        .data = nextData
+        .cap = nextCap
+    }
+    mem_copy(.data + .len, cstr, count)
+    .len += count
+    set8(.data + .len, 0)
+}
+
+share mut fn StrBuf.pushI64(val: i64) {
+    // Reserve worst-case 21 bytes ("-9223372036854775808") in one check.
+    if .len + 24 > .cap {
+        let nextCap: ByteLen = sbufCalcCap(.cap, .len + 24)
+        let nextData: Ptr = mem_alloc(nextCap + 1)
+        if .len > 0 {
+            mem_copy(nextData, .data, .len)
+        }
+        .data = nextData
+        .cap = nextCap
+    }
+    if val == 0 {
+        set8(.data + .len, '0')
+        .len += 1
+        set8(.data + .len, 0)
+        return
+    }
+    mut num: i64 = val
+    if num < 0 {
+        set8(.data + .len, '-')
+        .len += 1
+    }
+    let start: ByteLen = .len
+    while num != 0 {
+        mut rem: i64 = num % 10
+        if rem < 0 {
+            rem = -rem
+        }
+        set8(.data + .len, '0' + rem)
+        .len += 1
+        num = num / 10
+    }
+    mut lo: ByteLen = start
+    mut hi: ByteLen = .len - 1
+    while lo < hi {
+        let tmp: i64 = get8(.data + lo)
+        set8(.data + lo, get8(.data + hi))
+        set8(.data + hi, tmp)
+        lo += 1
+        hi -= 1
+    }
+    set8(.data + .len, 0)
+}
+
+share mut fn StrBuf.pushHexU8(byteVal: i64) {
+    if .len + 2 > .cap {
+        let nextCap: ByteLen = sbufCalcCap(.cap, .len + 2)
+        let nextData: Ptr = mem_alloc(nextCap + 1)
+        if .len > 0 {
+            mem_copy(nextData, .data, .len)
+        }
+        .data = nextData
+        .cap = nextCap
+    }
+    let hex: Ptr = "0123456789abcdef"
+    set8(.data + .len, get8(hex + ((byteVal >> 4) & 15)))
+    set8(.data + .len + 1, get8(hex + (byteVal & 15)))
+    .len += 2
+    set8(.data + .len, 0)
+}
+
+share fn StrBuf.eqCstr(cstr: Ptr) -> bool {
+    let len: ByteLen = str_len(cstr)
+    if .len != len {
+        return false
+    }
+    return mem_eq(.data, cstr, len)
+}
+
+share fn bytesFind(hay: Ptr, hayLen: ByteLen, needle: Ptr, needleLen: ByteLen) -> i64 {
+    if needleLen <= 0 {
+        return 0
+    }
+    if hay == 0 or needle == 0 or needleLen > hayLen {
+        return -1
+    }
+    let limit: i64 = hayLen - needleLen + 1
+    for i of 0..limit {
+        if mem_eq(hay + i, needle, needleLen) {
+            return i
+        }
+    }
+    return -1
+}
+
+share fn bytesStartsWith(buf: Ptr, len: ByteLen, prefix: Ptr, prefixLen: ByteLen) -> bool {
+    if prefixLen > len {
+        return false
+    }
+    return mem_eq(buf, prefix, prefixLen)
+}
+
+share fn bytesEndsWith(buf: Ptr, len: ByteLen, suffix: Ptr, suffixLen: ByteLen) -> bool {
+    if suffixLen > len {
+        return false
+    }
+    return mem_eq(buf + (len - suffixLen), suffix, suffixLen)
+}

@@ -1,0 +1,152 @@
+summon ./cfg
+summon ./isadec
+
+share fn w128VerifyElfBuf(img: i64, len: i64) -> i64 {
+    if len < 52 + 128 { return W128_ERR_ELF_MAGIC }
+    if get8(img) != 0x7F or get8(img + 1) != 'E' or get8(img + 2) != 'L' or get8(img + 3) != 'F' {
+        return W128_ERR_ELF_MAGIC
+    }
+    let eclass: i64 = get8(img + 4)
+    if (eclass != 1 and eclass != 2) or get8(img + 5) != 1 { return W128_ERR_ELF_MAGIC }
+
+    let mach: i64 = get16(img + 18)
+    mut phoff: i64 = 0
+    mut phent: i64 = 0
+    mut phnum: i64 = 0
+    mut ehsz: i64 = 64
+    mut minPhent: i64 = 56
+
+    if eclass == 2 {
+        if len < 64 + 128 { return W128_ERR_ELF_MAGIC }
+
+        if mach != 62 and mach != 183 and mach != 243 { return W128_ERR_ELF_MAGIC }
+        phoff = get64(img + 32)
+        phent = get16(img + 54)
+        phnum = get16(img + 56)
+        ehsz = 64
+        minPhent = 56
+    } else {
+        if mach != 3 and mach != 40 and mach != 83 and mach != 105 and mach != 243 { return W128_ERR_ELF_MAGIC }
+        phoff = get32(img + 28)
+        phent = get16(img + 42)
+        phnum = get16(img + 44)
+        ehsz = 52
+        minPhent = 32
+    }
+
+    if phoff < ehsz or phent < minPhent or phnum < 1 or phnum > 64 { return W128_ERR_ELF_MAGIC }
+    if phoff + phnum * phent > len { return W128_ERR_ELF_MAGIC }
+
+    let loadVa: i64 = mem_alloc(64 * 8)
+    let loadMsz: i64 = mem_alloc(64 * 8)
+    mut loadCnt: i64 = 0
+    mut execOff: i64 = -1
+    mut execFsz: i64 = 0
+    mut hasExec: bool = false
+
+    for i of 0..phnum {
+        let ph: i64 = img + phoff + i * phent
+        let pType: i64 = get32(ph + 0)
+        mut pFlags: i64 = 0
+        mut pOffset: i64 = 0
+        mut pVa: i64 = 0
+        mut pFilesz: i64 = 0
+        mut pMemsz: i64 = 0
+        if eclass == 2 {
+            pFlags = get32(ph + 4)
+            pOffset = get64(ph + 8)
+            pVa = get64(ph + 16)
+            pFilesz = get64(ph + 32)
+            pMemsz = get64(ph + 40)
+        } else {
+            pOffset = get32(ph + 4)
+            pVa = get32(ph + 8)
+            pFilesz = get32(ph + 16)
+            pMemsz = get32(ph + 20)
+            pFlags = get32(ph + 24)
+        }
+        if pType == 1 {
+            if (pFlags & 3) == 3 { return W128_ERR_ELF_WX }
+
+            if eclass == 2 and pOffset == 0 and (pFlags & 1) != 0 { return W128_ERR_ELF_RO_EXEC }
+            if pOffset < 0 or pFilesz < 0 or pMemsz < pFilesz or pOffset + pFilesz > len {
+                return W128_ERR_ELF_FOOTER
+            }
+
+            if pMemsz > 0 {
+                for j of 0..loadCnt {
+                    let ov: i64 = get64(loadVa + j * 8)
+                    let om: i64 = get64(loadMsz + j * 8)
+                    if pVa < ov + om and ov < pVa + pMemsz {
+                        return W128_ERR_ELF_WX
+                    }
+                }
+                set64(loadVa + loadCnt * 8, pVa)
+                set64(loadMsz + loadCnt * 8, pMemsz)
+                loadCnt += 1
+            }
+            if (pFlags & 1) != 0 {
+                hasExec = true
+                execOff = pOffset
+                execFsz = pFilesz
+            }
+        }
+    }
+    if not hasExec { return W128_ERR_ELF_WX }
+
+    let f: i64 = img + len - 128
+    if not mem_eq(f, "CRUXW128", 8) { return W128_ERR_ELF_FOOTER }
+    let ver: i64 = get32(f + 8)
+    let wx: i64 = get32(f + 12)
+    let codeLen: i64 = get32(f + 20)
+    let roLen: i64 = get32(f + 24)
+    let textOff: i64 = get32(f + 28)
+    let hdrSz: i64 = phoff + phnum * phent
+    if ver != 2 or wx != 1 { return W128_ERR_ELF_FOOTER }
+    if codeLen < 0 or roLen < 0 or textOff < hdrSz { return W128_ERR_ELF_FOOTER }
+    if textOff + codeLen > len - 128 or hdrSz + roLen > textOff {
+        return W128_ERR_ELF_FOOTER
+    }
+
+    if execFsz > 0 and (textOff < execOff or textOff + codeLen > execOff + execFsz) {
+        return W128_ERR_ELF_FOOTER
+    }
+
+    let chk: i64 = mem_alloc(32)
+    blake3_hash(img + textOff, codeLen, chk)
+    if not mem_eq(chk, f + 32, 32) { return W128_ERR_ELF_HASH }
+
+    blake3_hash(img + hdrSz, roLen, chk)
+    if not mem_eq(chk, f + 64, 32) { return W128_ERR_ELF_HASH }
+
+    blake3_hash(img, len - 128, chk)
+    if not mem_eq(chk, f + 96, 32) { return W128_ERR_ELF_HASH }
+
+    if eclass == 2 {
+        let shoff: i64 = get64(img + 40)
+        let shent: i64 = get16(img + 58)
+        let shnum: i64 = get16(img + 60)
+        if shoff > 0 and shent >= 64 and shnum > 0 and shoff + shnum * shent <= len - 128 {
+            for si of 0..shnum {
+                let sh: i64 = img + shoff + si * shent
+                if get32(sh + 4) == SHT_CRUX_W64 {
+                    let woff: i64 = get64(sh + 24)
+                    let wsz: i64 = get64(sh + 32)
+                    if wsz > 0 {
+                        if woff <= 0 or (wsz & 63) != 0 or woff + wsz > len - 128 {
+                            return W128_ERR_ELF_FOOTER
+                        }
+                        let wcnt: i64 = wsz / W64_SIZE
+                        let wrc: i64 = w64VerifyCfg(img + woff, wcnt, img + textOff, codeLen)
+                        if wrc != W128_OK { return wrc }
+                        let irc: i64 = isaVerifyTextBuf(mach, img + textOff, codeLen, img + woff, wcnt)
+                        if irc != W128_OK { return irc }
+                    }
+                    break
+                }
+            }
+        }
+    }
+
+    return W128_OK
+}

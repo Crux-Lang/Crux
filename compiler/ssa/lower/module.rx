@@ -1,0 +1,207 @@
+// Whole-program CST-to-SSA lowering driver (globals, functions, generics, closures).
+//
+// Lowering emits stack-slot allocas (`OpAlloca`/`OpLoad64`/`OpStore64`) for mutable locals
+// rather than building phis during CST traversal. In `--dev` builds this keeps lowering
+// fast and simple; in `--release` builds `opt/passes/promote.rx` promotes non-escaping slots
+// before downstream optimizations run.
+//
+// LIMITATION: global initializers must reduce to compile-time constants or string literals;
+// non-constant module-level constructors are rejected by design to keep init order explicit.
+
+summon ./stmt
+
+// Populate 16 little-endian 64-bit limbs from a wide global initializer expression
+fn evalWideGlobalLimbs(globId: GlobalId) -> Wide1024 {
+    mut w: Wide1024 = wideZero()
+    let initNode: CstNode = globalInit(globId)
+    let tree: Ptr = globalTree(globId)
+    if initNode == 0 or tree == 0 { return w }
+    let tokens: Ptr = cstTokens(tree)
+    mut cur: CstNode = initNode
+    mut neg: bool = false
+    if cstKind(tree, cur) == NodeUnary and streamKind(tokens, cstTok(tree, cur)) == TokMinus {
+        neg = true
+        cur = cstFirst(tree, cur)
+    }
+    if cstKind(tree, cur) == NodeLitInt {
+        let tok: TokenId = cstTok(tree, cur)
+        if (streamFlags(tokens, tok) & TokFlagWide) != 0 {
+            let ptr: Ptr = lexWidePtr(streamVal(tokens, tok))
+            if ptr != 0 { w = wideFromPtr(ptr) }
+        } else {
+            w = wideFromU64(streamVal(tokens, tok))
+        }
+    }
+    if neg {
+        w = wideZero().sub(w)
+    }
+    return w
+}
+
+fn registerIrGlobals() {
+    for globId of 0..skelGlobalCount {
+        let globTy: TypeId = globalType(globId)
+        if isWideType(globTy) {
+            let wideVal: Wide1024 = evalWideGlobalLimbs(globId)
+            let count: i64 = wideLimbsForType(globTy)
+            let firstSlot: GlobalId = addIrGlobal(wideVal.limb(0), false)
+            for li of 1..count { addIrGlobal(wideVal.limb(li), false) }
+            setIrGlobOfSkel(globId, firstSlot)
+            continue
+        }
+        mut isStr: bool = false
+        mut initVal: i64 = 0
+
+        if not globalIsMut(globId) {
+            initVal = globalVal(globId)
+        } else {
+            let initNode: CstNode = globalInit(globId)
+            let tree: Ptr = globalTree(globId)
+            if initNode != 0 {
+                let kind: i64 = cstKind(tree, initNode)
+                let tokens: Ptr = cstTokens(tree)
+                let tok: TokenId = cstTok(tree, initNode)
+                if kind == NodeLitInt {
+                    if (streamFlags(tokens, tok) & TokFlagWide) != 0 {
+                        let ptr: Ptr = lexWidePtr(streamVal(tokens, tok))
+                        initVal = if ptr != 0 { get64(ptr) } else { 0 }
+                    } else {
+                        initVal = streamVal(tokens, tok)
+                    }
+                } else if kind == NodeLitChar or kind == NodeLitFloat {
+                    initVal = streamVal(tokens, tok)
+                } else if kind == NodeLitStr {
+                    let sid: InternId = streamVal(tokens, tok)
+                    initVal = addRodataStr(internPtr(sid), internLen(sid))
+                    isStr = true
+                } else if kind == NodeLitBool {
+                    initVal = if streamKind(tokens, tok) == TokTrue { 1 } else { 0 }
+                } else if kind == NodeUnary and streamKind(tokens, tok) == TokMinus and
+                          cstKind(tree, cstFirst(tree, initNode)) == NodeLitInt {
+                    initVal = -streamVal(tokens, cstTok(tree, cstFirst(tree, initNode)))
+                } else if kind == NodeIdent {
+                    let constId: GlobalId = findGlobal(streamVal(tokens, tok))
+                    if constId >= 0 and not globalIsMut(constId) { initVal = globalVal(constId) }
+                }
+            }
+        }
+        setIrGlobOfSkel(globId, addIrGlobal(initVal, isStr))
+    }
+}
+
+fn assignIrFnIds() {
+    lowerFnExtentNew = -1
+    lowerFnExtentFree = -1
+    lowerFnMemAlloc = -1
+    lowerFnOsWrite = -1
+
+    mut nextId: FnId = 0
+    for fnId of 0..skelFnCount {
+        if skelFnBody(fnId) <= 0 or skelFnGenCount(fnId) > 0 {
+            setIrFnOfSkel(fnId, -1)
+            continue
+        }
+        setIrFnOfSkel(fnId, nextId)
+        let name: InternId = skelFnName(fnId)
+        if skelFnRecv(fnId) == -1 {
+            if internEq(name, "extent_new")  { lowerFnExtentNew = nextId }
+            if internEq(name, "extent_free") { lowerFnExtentFree = nextId }
+            if internEq(name, "mem_alloc")   { lowerFnMemAlloc = nextId }
+            if internEq(name, "os_write")    { lowerFnOsWrite = nextId }
+        }
+        nextId += 1
+    }
+
+    for instId of 0..genInstCount {
+        let baseFn: FnId = genInstFn(instId)
+        if baseFn >= 0 and skelFnBody(baseFn) > 0 {
+            setGenInstIrFn(instId, nextId)
+            nextId += 1
+        }
+    }
+    resetClosures(nextId)
+}
+
+fn lowerFunctionBody(skelId: FnId, typeArgs: Ptr, argCount: i64, retTyIn: TypeId) {
+    let tree: Ptr = skelFnTree(skelId)
+    let body: CstNode = skelFnBody(skelId)
+    let name: InternId = skelFnName(skelId)
+    let recvSid: StructId = skelFnRecv(skelId)
+    let paramStart: i64 = skelFnParamStart(skelId)
+    let paramCount: i64 = skelFnParamCount(skelId)
+    let totalParams: i64 = paramCount + (if recvSid >= 0 { 1 } else { 0 })
+    let isEntry: bool = recvSid < 0 and name == IdMain and argCount == 0
+    let retF64: bool = isFloatType(stripSecType(retTyIn))
+    let hasSret: bool = sretBytesForType(retTyIn) > 0
+    let irParams: i64 = totalParams + (if hasSret { 1 } else { 0 })
+
+    beginIrFn(name, skelId, irParams, isEntry, retF64)
+    setIrBlock(newIrBlock())
+
+    lowerCurTree = tree
+    lowerCurFile = skelFnFile(skelId)
+    lowerCurRecvSid = recvSid
+    lowerCurRecvRef = if recvSid >= 0 { makeParamRef(0) } else { RefNone }
+    lowerCurRetF64 = retF64
+    lowerCurRetTy = retTyIn
+    lowerCurSretRef = if hasSret { makeParamRef(totalParams) } else { RefNone }
+    lowerLastWideLit = false
+    lowerLocalCount = 0
+    lowerLoopCount = 0
+    lowerAfterCount = 0
+    lowerScopeDepth = 0
+    lowerSpawnPids = RefNone
+    lowerSpawnCnt = RefNone
+
+    lowerErrFlagSlot = emitAlloca(8)
+    lowerErrValSlot = emitAlloca(8)
+
+    let paramBase: i64 = if recvSid >= 0 { 1 } else { 0 }
+    for pi of 0..paramCount {
+        let rawTy: TypeId = skelParamType(paramStart + pi)
+        let pty: TypeId = if argCount > 0 { substType(rawTy, typeArgs, argCount) } else { rawTy }
+        let sec: i64 = secFlagsFromType(pty)
+        if isWideType(pty) {
+            let limbs: i64 = wideLimbsForType(pty)
+            let slot: SsaRef = emitAlloca(limbs * 8)
+            emitWideCopy(slot, makeParamRef(paramBase + pi), limbs, sec)
+            addLowerLocal(skelParamName(paramStart + pi), slot, pty)
+        } else {
+            let slot: SsaRef = emitAlloca(8)
+            emitStore64Sec(slot, emitNarrowNorm(makeParamRef(paramBase + pi), pty, sec), sec)
+            addLowerLocal(skelParamName(paramStart + pi), slot, pty)
+        }
+    }
+
+    let tailVal: SsaRef = lowerBlock(tree, body)
+    if not blockIsTerminated(irCurBlk) {
+        if stripSecType(retTyIn) == TyVoid {
+            emitRet(emitConstI64(0))
+        } else if hasSret and not isNoneRef(tailVal) {
+            emitRet(copyToSret(lowerCurSretRef, tailVal, lowerLastType, retTyIn, secFlagsFromType(retTyIn)))
+        } else {
+            emitRet(if not isNoneRef(tailVal) { tailVal } else { emitConstI64(0) })
+        }
+    }
+    endIrFn()
+}
+
+share fn lowerProgram() -> i64 {
+    initLowerBuffers()
+    resetIr()
+    registerIrGlobals()
+    assignIrFnIds()
+
+    for fnId of 0..skelFnCount {
+        if irFnOfSkel(fnId) >= 0 {
+            lowerFunctionBody(fnId, 0, 0, skelFnRetType(fnId))
+        }
+    }
+    for instId of 0..genInstCount {
+        if genInstIrFn(instId) >= 0 {
+            lowerFunctionBody(genInstFn(instId), genInstArgsPtr(instId), genInstArgCount(instId), genInstRet(instId))
+        }
+    }
+    lowerAllClosures()
+    return irFnCount
+}

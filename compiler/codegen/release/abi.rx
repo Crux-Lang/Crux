@@ -1,0 +1,151 @@
+// Release x86-64 ABI helpers: entry stub, epilogue, safe call argument loading, and constant division.
+
+summon ./state
+summon bootstrap/math/divide
+
+// Emit the Linux ELF _start trampoline calling entryFn and exiting with its return code.
+share fn relEmitStart(entryFn: FnId) {
+    let startOff: i64 = mcLen
+    x64Load64Mem(X64Rdi, X64Rsp)
+    x64LeaRsiRsp8()
+    x64AlignRsp16()
+    mcAddRel(McRelCall, x64CallRel32(), entryFn)
+    x64MovRr(X64Rdi, X64Rax)
+    x64MovRi32Sext(X64Rax, LinuxX64SysExitGroup)
+    x64Syscall()
+    x64Ud2()
+    mcPushW64Block(startOff, mcLen - startOff, true, W64NoSucc, W64NoSucc)
+}
+
+// Scrub stack locals, XMM registers, and scratch GPRs before leaving a secret function.
+fn relEmitSecretScrub() {
+    let wipeBytes: i64 = relCurFrame - relUsedCallee * 8
+    if wipeBytes > 0 {
+        x64Push(X64Rax)
+        x64LeaRbp(X64Rdi, -relCurFrame)
+        x64MovRi32Sext(X64Rcx, wipeBytes)
+        x64RepStosbZero()
+        x64Pop(X64Rax)
+    }
+    for xmmIdx of 0..8 {
+        x64PxorXmm(xmmIdx, xmmIdx)
+    }
+    x64MovRi32Sext(X64Rcx, 0)
+    x64MovRi32Sext(X64Rdx, 0)
+    x64MovRi32Sext(X64Rsi, 0)
+    x64MovRi32Sext(X64Rdi, 0)
+    x64MovRi32Sext(X64R8, 0)
+    x64MovRi32Sext(X64R9, 0)
+    x64MovRi32Sext(X64R10, 0)
+    x64MovRi32Sext(X64R11, 0)
+}
+
+// Emit function epilogue, restoring saved registers and returning errFlag in rdx.
+share fn relEmitEpilogueErr(errFlag: i64) {
+    if relCurSecret {
+        relEmitSecretScrub()
+    }
+    x64MovRi32Sext(X64Rdx, errFlag)
+    if relUseRbp {
+        for idx of 0..relUsedCallee {
+            x64Load64Rbp(get64(relCalleeRegs + idx * 8), -((idx + 1) * 8))
+        }
+        x64Leave()
+        x64Ret()
+        return
+    }
+    if relNeedPad {
+        x64AddRspImm32(8)
+    }
+    mut idx: i64 = relUsedCallee - 1
+    while idx >= 0 {
+        x64Pop(get64(relCalleeRegs + idx * 8))
+        idx -= 1
+    }
+    x64Ret()
+}
+
+// Return the destination register for slot idx in either a syscall or normal call.
+fn relCallDestReg(idx: i64, isSys: bool) -> RegId {
+    if isSys {
+        return relSysReg(idx)
+    }
+    return relArgReg(idx)
+}
+
+// Load register arguments for a call or syscall without clobbering live source registers.
+share fn relLoadRegArgs(argsOff: i64, count: i64, isSys: bool) {
+    if count <= 0 {
+        return
+    }
+    mut conflict: bool = false
+    for i of 0..count {
+        let dstReg: RegId = relCallDestReg(i, isSys)
+        for j of (i + 1)..count {
+            if relRefReg(irArgAt(argsOff, j)) == dstReg {
+                conflict = true
+                break
+            }
+        }
+        if conflict {
+            break
+        }
+    }
+    if not conflict {
+        for i of 0..count {
+            relLoadRef(relCallDestReg(i, isSys), irArgAt(argsOff, i))
+        }
+        return
+    }
+
+    for i of 0..count {
+        relLoadRef(X64Rax, irArgAt(argsOff, i))
+        x64Push(X64Rax)
+    }
+    mut idx: i64 = count - 1
+    while idx >= 0 {
+        x64Pop(relCallDestReg(idx, isSys))
+        idx -= 1
+    }
+}
+
+share fn relTryMagicUdiv(op: i64, divisor: i64) -> bool {
+    if divisor < 3 or isPow2(divisor) {
+        return false
+    }
+    if not magicU64(divisor, relMagicBuf) {
+        return false
+    }
+    let magicMul: i64 = get64(relMagicBuf + 0)
+    let addInd: i64 = get64(relMagicBuf + 8)
+    let shift: i64 = get64(relMagicBuf + 16)
+    if op == OpURem {
+        x64MovRr(X64R10, X64Rax)
+    }
+    if addInd != 0 {
+        x64MovRr(X64R11, X64Rax)
+    }
+    x64MovRi64(X64Rcx, magicMul)
+    x64MulR(X64Rcx)
+    if addInd == 0 {
+        if shift > 0 {
+            x64ShiftRi8(X64ShiftShr, X64Rdx, shift)
+        }
+    } else {
+        x64SubRr(X64R11, X64Rdx)
+        x64ShiftRi8(X64ShiftShr, X64R11, 1)
+        x64AddRr(X64Rdx, X64R11)
+        if shift > 1 {
+            x64ShiftRi8(X64ShiftShr, X64Rdx, shift - 1)
+        }
+    }
+    x64MovRr(X64Rax, X64Rdx)
+    if op == OpURem {
+        x64MovRi32Sext(X64Rcx, divisor)
+        x64ImulRr(X64Rax, X64Rcx)
+        x64SubRr(X64R10, X64Rax)
+        x64MovRr(X64Rax, X64R10)
+    }
+    relStatMagicDiv += 1
+    return true
+}

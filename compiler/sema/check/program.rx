@@ -1,0 +1,96 @@
+summon ./stmt
+
+// Type-check and compile-time evaluate all global `const` declarations
+fn checkConstGlobals() {
+    mut ctfe: CtfeCtx = ctfeNew()
+    for globId of 0..skelGlobalCount {
+        if not globalIsConst(globId) or globalInit(globId) == 0 { continue }
+        let tree: Ptr = globalTree(globId)
+        let initNode: CstNode = globalInit(globId)
+        let declTy: TypeId = globalType(globId)
+
+        curCheckFile = globalFile(globId)
+        skelCurFile = curCheckFile
+        initNodeTypeTable(tree)
+        resetFnSafety(AuthNone, true)
+
+        let rawTy: TypeId = checkExpr(tree, initNode, declTy, false)
+        let initTy: TypeId = if typeKind(stripSecType(rawTy)) == KindFallible {
+            withSecType(typeP1(stripSecType(rawTy)), typeSec(rawTy))
+        } else {
+            rawTy
+        }
+        if declTy == TyIntLit {
+            let concrete: TypeId = if typeKind(stripSecType(initTy)) == KindIntLit { TyI64 } else { initTy }
+            setGlobalType(globId, concrete)
+        } else {
+            checkAssignable(declTy, initTy, cstSpan(tree, initNode), "const initializer type mismatch")
+        }
+        if not hasDiagErrors() {
+            ctfe.evalConst(globId, cstSpan(tree, initNode))
+        }
+    }
+}
+
+// Type-check every function and method body in the program
+fn checkAllFunctions() {
+    for fnId of 0..skelFnCount {
+        let body: CstNode = skelFnBody(fnId)
+        if body <= 0 { continue }
+
+        let tree: Ptr = skelFnTree(fnId)
+        curCheckFile = skelFnFile(fnId)
+        skelCurFile = curCheckFile
+        initNodeTypeTable(tree)
+        checkCurFn = fnId
+        checkCurRecv = skelFnRecv(fnId)
+        checkCurRecvMut = (skelFnFlags(fnId) & CstFlagMut) != 0
+        checkCurRet = skelFnRetType(fnId)
+        checkCurErr = skelFnErrType(fnId)
+        resetFnSafety(skelFnAuth(fnId), (skelFnFlags(fnId) & CstFlagBake) != 0)
+
+        resetScopes()
+        pushScope()
+        let start: i64 = skelFnParamStart(fnId)
+        let count: i64 = skelFnParamCount(fnId)
+        for pi of 0..count {
+            let idx: i64 = start + pi
+            bindLocal(
+                skelParamName(idx), skelParamType(idx), (skelParamFlags(idx) & CstFlagMut) != 0, 0, skelParamSpan(idx)
+            )
+        }
+        checkBlock(tree, body, checkCurRet)
+        popScope()
+    }
+}
+
+share fn typeCheckProgram(trees: Ptr, fileIds: Ptr, fileCount: i64) -> bool {
+    resetSkeleton()
+    resetFile0Types()
+    resetGenerics()
+    resetVisibility()
+    resetCapGraph()
+    resetScopes()
+
+    for i of 0..fileCount {
+        let file: i64 = get64(fileIds + i * 8)
+        let tree: Ptr = get64(trees + i * 8)
+        collectDeclPass1(file, tree)
+        collectFileImports(file, tree)
+    }
+    buildImportReachability(fileCount)
+    for i of 0..fileCount {
+        collectDeclPass2(get64(fileIds + i * 8), get64(trees + i * 8))
+    }
+
+    verifyStructCycles()
+    if not hasDiagErrors() {
+        finalizeStructLayouts()
+    }
+    verifyAllSpecs()
+    verifySelectiveImports(fileCount)
+    checkConstGlobals()
+    checkAllFunctions()
+    verifyTransitiveCapabilities()
+    return not hasDiagErrors()
+}

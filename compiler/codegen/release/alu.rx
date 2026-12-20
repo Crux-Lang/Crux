@@ -1,0 +1,154 @@
+summon ./arith
+
+share fn relCmpCc(op: i64) -> i64 {
+    when op {
+        OpEq  => { return X64CcE }
+        OpNe  => { return X64CcNe }
+        OpSLt => { return X64CcL }
+        OpSLe => { return X64CcLe }
+        OpSGt => { return X64CcG }
+        OpSGe => { return X64CcGe }
+        OpULt => { return X64CcB }
+        OpULe => { return X64CcBe }
+        _     => { return X64CcE }
+    }
+}
+
+share fn relEmitCmpPair(a: SsaRef, b: SsaRef) {
+    let lhs: RegId = relEnsureReg(a, X64Rax)
+    if relIsSmallImm(b) {
+        let immVal: i64 = instImm(refIdx(b))
+        relStatImmFold += 1
+        if immVal == 0 {
+            x64TestRr(lhs, lhs)
+            return
+        }
+        x64AluRi32(X64AluExtCmp, lhs, immVal)
+        return
+    }
+    let rhs: RegId = relEnsureReg(b, X64Rcx)
+    x64CmpRr(lhs, rhs)
+}
+
+share fn relEmitAluMem(id: InstId, op: i64, a: SsaRef, b: SsaRef, c: SsaRef, imm: i64) -> bool {
+    let homeReg: RegId = relInstReg(id)
+    mut dst: RegId = X64Rax
+    if homeReg >= 0 {
+        dst = homeReg
+    }
+    if relEmitMemOp(id, op, a, b, imm, homeReg, dst) {
+        return true
+    }
+
+    when op {
+        OpAdd | OpSub | OpAnd | OpOr | OpXor => {
+            relEmitBinAlu(id, op, a, b, homeReg, dst)
+            return true
+        }
+        OpMul => {
+            relEmitMul(id, a, b, homeReg, dst)
+            return true
+        }
+        OpSDiv | OpSRem | OpUDiv | OpURem => {
+            relEmitDivRem(id, op, a, b)
+            return true
+        }
+        OpShl | OpAShr | OpLShr => {
+            relLoadRef(dst, a)
+            mut shiftExt: i64 = X64ShiftSar
+            if op == OpShl {
+                shiftExt = X64ShiftShl
+            } else if op == OpLShr {
+                shiftExt = X64ShiftShr
+            }
+            if relIsSmallImm(b) {
+                x64ShiftRi8(shiftExt, dst, instImm(refIdx(b)))
+                relStatImmFold += 1
+            } else {
+                relLoadRef(X64Rcx, b)
+                x64ShiftCl(shiftExt, dst)
+            }
+            relCommitSpilled(id, homeReg, dst)
+            return true
+        }
+        OpNeg => {
+            relLoadRef(dst, a)
+            x64NegR(dst)
+            relCommitSpilled(id, homeReg, dst)
+            return true
+        }
+        OpBNot => {
+            relLoadRef(dst, a)
+            x64NotR(dst)
+            relCommitSpilled(id, homeReg, dst)
+            return true
+        }
+        OpLNot => {
+            relLoadRef(X64Rax, a)
+            x64TestRr(X64Rax, X64Rax)
+            x64SetccAl(X64CcE)
+            relStoreInst(id, X64Rax)
+            return true
+        }
+        OpEq | OpNe | OpSLt | OpSLe | OpSGt | OpSGe | OpULt | OpULe => {
+            relEmitCmpPair(a, b)
+            x64SetccAl(relCmpCc(op))
+            relStoreInst(id, X64Rax)
+            return true
+        }
+        OpCtSelect => {
+            let srcA: RegId = relEnsureReg(a, X64Rcx)
+            relLoadRef(dst, b)
+            if refTag(c) == RefTagInst and get8(relFusedSkip + refIdx(c)) == 4 {
+                let cmpId: InstId = refIdx(c)
+                let andId: InstId = refIdx(instA(cmpId))
+                let regX: RegId = relRefReg(instA(andId))
+                let mask: i64 = instImm(refIdx(instB(andId)))
+                mut cc: i64 = X64CcNe
+                if instOp(cmpId) == OpEq {
+                    cc = X64CcE
+                }
+                x64TestRi32(regX, mask)
+                x64CmovccRr(cc, dst, srcA)
+            } else {
+                let condReg: RegId = relEnsureReg(c, X64Rdx)
+                x64TestRr(condReg, condReg)
+                x64CmovccRr(X64CcNe, dst, srcA)
+            }
+            relCommitSpilled(id, homeReg, dst)
+            return true
+        }
+        OpWipe => {
+            relLoadRef(X64Rdi, a)
+            relLoadRef(X64Rcx, b)
+            x64RepStosbZero()
+            return true
+        }
+        OpSpawnFork => {
+            x64MovRi32Sext(X64Rax, 57)
+            x64Syscall()
+            relStoreInst(id, X64Rax)
+            return true
+        }
+        OpSpawnExit => {
+            relLoadRef(X64Rdi, a)
+            x64MovRi32Sext(X64Rax, 231)
+            x64Syscall()
+            x64Ud2()
+            return true
+        }
+        OpSpawnWait => {
+            relLoadRef(X64Rdi, a)
+            x64MovRi32Sext(X64Rsi, 0)
+            x64MovRi32Sext(X64Rdx, 0)
+            x64MovRi32Sext(X64R10, 0)
+            x64MovRi32Sext(X64Rax, 61)
+            x64Syscall()
+            relStoreInst(id, X64Rax)
+            return true
+        }
+        _ => {
+            return false
+        }
+    }
+}

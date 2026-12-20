@@ -1,0 +1,250 @@
+// 32-bit ELF executable linker for i386, Multiboot1, ARMv7, RV32, Thumb-2, MSP430, and AVR.
+
+summon ./elfhdr
+
+share const Elf32ArchI386: i64      = 3
+share const Elf32ArchMultiboot: i64 = 1003
+share const Elf32ArchArm32: i64     = 40
+share const Elf32ArchThumb2: i64    = 1040
+share const Elf32ArchRv32: i64      = 243
+share const Elf32ArchMsp430: i64    = 105
+share const Elf32ArchAvr: i64       = 83
+
+share mut elf32OutLen: ByteLen = 0
+
+// Write one 32-byte ELF32 program header.
+fn writePhdr32(
+    img: Ptr, off: i64, ptype: i64, fileOff: i64, va: i64, fsz: i64, msz: i64, flags: i64, align: i64
+) {
+    set32(img + off + 0, ptype)
+    set32(img + off + 4, fileOff)
+    set32(img + off + 8, va)
+    set32(img + off + 12, va)
+    set32(img + off + 16, fsz)
+    set32(img + off + 20, msz)
+    set32(img + off + 24, flags)
+    set32(img + off + 28, align)
+}
+
+// Write one 40-byte ELF32 section header.
+fn writeShdr32(
+    img: Ptr, off: i64, name: i64, kind: i64, flags: i64, addr: i64, fileOff: i64, size: i64, align: i64
+) {
+    set32(img + off + 0, name)
+    set32(img + off + 4, kind)
+    set32(img + off + 8, flags)
+    set32(img + off + 12, addr)
+    set32(img + off + 16, fileOff)
+    set32(img + off + 20, size)
+    set32(img + off + 24, 0)
+    set32(img + off + 28, 0)
+    set32(img + off + 32, align)
+    set32(img + off + 36, 0)
+}
+
+// Patch one Thumb-2 `movw r0` / `movt r0` or `bl` relocation.
+fn patchThumb2Reloc(kind: i64, off: i64, pcVa: i64, dstVa: i64) {
+    if kind == McRelCall {
+        let disp: i64 = dstVa - (pcVa + 4)
+        let s: i64 = (disp >> 24) & 1
+        let j1: i64 = (((disp >> 23) & 1) ^ 1) ^ s
+        let j2: i64 = (((disp >> 22) & 1) ^ 1) ^ s
+        set16(mcText + off, 0xF000 | (s << 10) | ((disp >> 12) & 0x3FF))
+        set16(mcText + off + 2, 0xD000 | (j1 << 13) | (j2 << 11) | ((disp >> 1) & 0x7FF))
+        return
+    }
+    let lo: i64 = dstVa & 0xFFFF
+    let hi: i64 = (dstVa >> 16) & 0xFFFF
+    set16(mcText + off,     0xF240 | (((lo >> 11) & 1) << 10) | ((lo >> 12) & 0xF))
+    set16(mcText + off + 2, (((lo >> 8) & 7) << 12) | (lo & 0xFF))
+    set16(mcText + off + 4, 0xF2C0 | (((hi >> 11) & 1) << 10) | ((hi >> 12) & 0xF))
+    set16(mcText + off + 6, (((hi >> 8) & 7) << 12) | (hi & 0xFF))
+}
+
+fn patchElf32Relocs(arch: i64, roVa: i64, textVa: i64, dataVa: i64) {
+    for i of 0..mcRelCnt {
+        let rec: Ptr  = mcRels + i * 24
+        let kind: i64 = get64(rec + McRlKind)
+        let off: i64  = get64(rec + McRlOff)
+        let tgt: i64  = get64(rec + McRlTgt)
+        let pcVa: i64 = textVa + off
+        mut dstVa: i64 = dataVa + tgt * 8
+        if kind == McRelCall or kind == McRelFaddr { dstVa = textVa + get64(mcFnOffs + tgt * 8) }
+        else if kind == McRelRodata { dstVa = roVa + tgt }
+
+        if arch == Elf32ArchI386 or arch == Elf32ArchMultiboot {
+            if kind == McRelCall { mcPatch4(off, dstVa - (pcVa + 4)) }
+            else { mcPatch4(off, dstVa) }
+        } else if arch == Elf32ArchArm32 {
+            if kind == McRelCall {
+                mcPatch4(off, 0xEB000000 | (((dstVa - (pcVa + 8)) >> 2) & 0x00FFFFFF))
+            } else {
+                let lo: i64 = dstVa & 0xFFFF
+                let hi: i64 = (dstVa >> 16) & 0xFFFF
+                mcPatch4(off,     0xE3000000 | ((lo & 0xF000) << 4) | (lo & 0x0FFF))
+                mcPatch4(off + 4, 0xE3400000 | ((hi & 0xF000) << 4) | (hi & 0x0FFF))
+            }
+        } else if arch == Elf32ArchRv32 {
+            let delta: i64 = dstVa - pcVa
+            let hi20: i64 = ((delta + 0x800) >> 12) & 0xFFFFF
+            let lo12: i64 = delta & 0xFFF
+            if kind == McRelCall {
+                mcPatch4(off, (hi20 << 12) | (1 << 7) | 0x17)
+                mcPatch4(off + 4, (lo12 << 20) | (1 << 15) | (1 << 7) | 0x67)
+            } else {
+                mcPatch4(off, (hi20 << 12) | (5 << 7) | 0x17)
+                mcPatch4(off + 4, (lo12 << 20) | (5 << 15) | (5 << 7) | 0x13)
+            }
+        } else if arch == Elf32ArchThumb2 {
+            patchThumb2Reloc(kind, off, pcVa, dstVa)
+        } else if arch == Elf32ArchMsp430 {
+            set16(mcText + off, dstVa & 0xFFFF)
+        } else if arch == Elf32ArchAvr {
+            if kind == McRelCall {
+                let w: i64 = (dstVa >> 1) & 0x3FFFFF
+                set16(mcText + off, 0x940E | (((w >> 17) & 0x1F) << 4) | ((w >> 16) & 1))
+                set16(mcText + off + 2, w & 0xFFFF)
+            } else {
+                let lo: i64 = dstVa & 0xFF
+                let hi: i64 = (dstVa >> 8) & 0xFF
+                set16(mcText + off,     0xE000 | (((lo >> 4) & 0xF) << 8) | (8 << 4) | (lo & 0xF))
+                set16(mcText + off + 2, 0xE000 | (((hi >> 4) & 0xF) << 8) | (9 << 4) | (hi & 0xF))
+            }
+        }
+    }
+}
+
+// Link the current 32/16/8-bit machine-code buffer into an ELF32 executable.
+share fn linkElf32(arch: i64) -> Ptr {
+    let isMb: bool    = arch == Elf32ArchMultiboot
+    let isThumb: bool = arch == Elf32ArchThumb2
+    mut mach: i64   = Elf32ArchI386
+    mut eflags: i64 = 0
+    mut baseVa: i64 = 0x08048000
+    mut page: i64   = 4096
+    mut customVa: bool = false
+    mut cTextVa: i64 = 0
+    mut cRoVa: i64   = 0
+    mut cDataVa: i64 = 0
+
+    if isMb {
+        baseVa = 0x00100000
+    } else if arch == Elf32ArchArm32 {
+        mach = 40
+        eflags = 0x05000000
+        baseVa = 0x00010000
+    } else if arch == Elf32ArchRv32 {
+        mach = 243
+        baseVa = 0x00010000
+    } else if isThumb {
+        mach = 40
+        eflags = 0x05000000
+        customVa = true
+        cTextVa = 0x08000000
+        cRoVa = 0x08080000
+        cDataVa = 0x20000000
+    } else if arch == Elf32ArchMsp430 {
+        mach = 105
+        page = 256
+        customVa = true
+        cTextVa = 0xC000
+        cRoVa = 0xB000
+        cDataVa = 0x1C00
+    } else if arch == Elf32ArchAvr {
+        mach = 83
+        eflags = 5
+        page = 256
+        customVa = true
+        cTextVa = 0x0000
+        cRoVa = 0x00800100
+        cDataVa = 0x00800200
+    }
+
+    let hdrSize: i64 = 52 + 3 * 32
+    let mbOff: i64   = hdrSize
+    let roOff: i64   = if isMb { mbOff + 16 } else { elfAlign(hdrSize, 16) }
+    let roLen: i64   = if irRodataLen > 0 { irRodataLen } else { 8 }
+    let seg1Sz: i64  = roOff + roLen
+    let textOff: i64 = elfAlign(seg1Sz, page)
+    let textLen: i64 = if mcLen > 0 { mcLen } else { 16 }
+    let dataOff: i64 = elfAlign(textOff + textLen, page)
+    let dataLen: i64 = if irGlobCount > 0 { irGlobCount * 8 } else { 16 }
+
+    let load0Va: i64 = if customVa { cRoVa } else { baseVa }
+    let roVa: i64    = load0Va + roOff
+    let textVa: i64  = if customVa { cTextVa } else { baseVa + textOff }
+    let dataVa: i64  = if customVa { cDataVa } else { baseVa + dataOff }
+
+    patchElf32Relocs(arch, roVa, textVa, dataVa)
+    if isThumb and mcLen >= 8 {
+        set32(mcText + 4, (textVa + 8) | 1)
+    }
+
+    let eiaIsa: i64  = if arch == Elf32ArchArm32 or
+        isThumb { EIA_ISA_ARM64 } else if arch == Elf32ArchRv32 { EIA_ISA_RV64 } else { EIA_ISA_X64 }
+    let eiaBlob: Ptr = emitIrContract(eiaIsa, 1, 0)
+    let eiaLen: i64  = eiaOutLen
+    let eiaOff: i64  = elfAlign(dataOff + dataLen, 16)
+    let strOff: i64  = elfAlign(eiaOff + eiaLen, 4)
+    let strLen: i64  = 36
+    let shdrOff: i64 = elfAlign(strOff + strLen, 4)
+    let w128Off: i64 = shdrOff + 6 * 40
+    let total: i64   = w128Off + W128Size
+
+    let img: Ptr = mem_alloc(total)
+    mem_zero(img, total)
+    set8(img + 0, 0x7F)
+    mem_copy(img + 1, "ELF", 3)
+    set8(img + 4, 1)
+    set8(img + 5, 1)
+    set8(img + 6, 1)
+    set16(img + 16, 2)
+    set16(img + 18, mach)
+    set32(img + 20, 1)
+    let entryVa: i64 = if isThumb { (textVa + 8) | 1 } else { textVa }
+    set32(img + 24, entryVa)
+    set32(img + 28, 52)
+    set32(img + 32, shdrOff)
+    set32(img + 36, eflags)
+    set16(img + 40, 52)
+    set16(img + 42, 32)
+    set16(img + 44, 3)
+    set16(img + 46, 40)
+    set16(img + 48, 6)
+    set16(img + 50, 5)
+
+    writePhdr32(img, 52 + 0,  1, 0,       load0Va, seg1Sz,  seg1Sz,  4, page)
+    writePhdr32(img, 52 + 32, 1, textOff, textVa,  textLen, textLen, 5, page)
+    writePhdr32(img, 52 + 64, 1, dataOff, dataVa,  dataLen, dataLen, 6, page)
+
+    if isMb {
+        set32(img + mbOff + 0, 0x1BADB002)
+        set32(img + mbOff + 4, 0)
+        set32(img + mbOff + 8, (-0x1BADB002) & 0xFFFFFFFF)
+    }
+    if irRodataLen > 0 { mem_copy(img + roOff, irRodataBuf, irRodataLen) }
+    if mcLen > 0       { mem_copy(img + textOff, mcText, mcLen) }
+    for i of 0..irGlobCount {
+        mut val: i64 = irGlobInitVal(i)
+        if irGlobIsString(i) { val = roVa + val }
+        set64(img + dataOff + i * 8, val)
+    }
+    if eiaLen > 0 { mem_copy(img + eiaOff, eiaBlob, eiaLen) }
+
+    set8(img + strOff + 0, 0)
+    mem_copy(img + strOff + 1,  ".rodata",   8)
+    mem_copy(img + strOff + 9,  ".text",     6)
+    mem_copy(img + strOff + 15, ".data",     6)
+    mem_copy(img + strOff + 21, ".eia",      5)
+    mem_copy(img + strOff + 26, ".shstrtab", 10)
+
+    writeShdr32(img, shdrOff + 1 * 40, 1,  1, 2, roVa,   roOff,   roLen,   4)
+    writeShdr32(img, shdrOff + 2 * 40, 9,  1, 6, textVa, textOff, textLen, 4)
+    writeShdr32(img, shdrOff + 3 * 40, 15, 1, 3, dataVa, dataOff, dataLen, 4)
+    writeShdr32(img, shdrOff + 4 * 40, 21, 1, 0, 0,      eiaOff,  eiaLen,  4)
+    writeShdr32(img, shdrOff + 5 * 40, 26, 3, 0, 0,      strOff,  strLen,  1)
+
+    appendW128Footer(img, w128Off, hdrSize, seg1Sz, textOff, textLen)
+    elf32OutLen = total
+    return img
+}

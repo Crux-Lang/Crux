@@ -1,0 +1,169 @@
+summon {
+    core/bytes
+    core/blake3
+    verify {
+        w128/elf
+        eia/seal
+        bisect
+    }
+}
+
+share const SH_OK: i64 = 0
+share const SH_ERR_C2_BUILD: i64 = 1
+share const SH_ERR_C3_BUILD: i64 = 2
+share const SH_ERR_W128_C2: i64 = 3
+share const SH_ERR_W128_C3: i64 = 4
+share const SH_ERR_FIXED_POINT: i64 = 5
+
+fn makeTargetFlag(triple: i64) -> i64 {
+    let tl: i64 = str_len(triple)
+    let out: i64 = mem_alloc(9 + tl + 1)
+    mem_copy(out, "--target=", 9)
+    mem_copy(out + 9, triple, tl)
+    set8(out + 9 + tl, 0)
+    return out
+}
+
+share fn spawnBootstrapBuildTarget(compilerExe: i64, targetTriple: i64, outBin: i64, rootDir: i64) -> i64 {
+    let av: i64 = mem_alloc(8 * 8)
+    set64(av + 0, compilerExe)
+    set64(av + 8, "compile")
+    set64(av + 16, makeTargetFlag(targetTriple))
+    set64(av + 24, outBin)
+    set64(av + 32, join_path(rootDir, "main.rx"))
+    set64(av + 40, 0)
+    return os_spawn_wait(compilerExe, av)
+}
+
+share fn spawnBootstrapBuild(compilerExe: i64, outBin: i64, rootDir: i64) -> i64 {
+    return spawnBootstrapBuildTarget(compilerExe, "x86_64-linux-none", outBin, rootDir)
+}
+
+share fn verifySelfhost3gen(c1Exe: i64, rootDir: i64, c2Out: i64, c3Out: i64, outHex65: i64) -> i64 {
+    if spawnBootstrapBuild(c1Exe, c2Out, rootDir) != 0 { return SH_ERR_C2_BUILD }
+
+    let scratch: i64 = extent_new(33554432)
+    if scratch == 0 { return SH_ERR_W128_C2 }
+    let prev: i64 = extent_push_active(scratch)
+    after {
+        extent_pop_active(prev)
+        extent_free(scratch)
+    }
+
+    let img2: i64 = read_whole_file(c2Out)
+    let len2: i64 = io_last_len
+    if img2 == 0 or w128VerifyElfBuf(img2, len2) != W128_OK { return SH_ERR_W128_C2 }
+    if eiaVerifyContainer(img2, len2) != EIA_OK { return SH_ERR_W128_C2 }
+    let h2: i64 = mem_alloc(65)
+    blake3_hex(img2, len2, h2)
+
+    if spawnBootstrapBuild(c2Out, c3Out, rootDir) != 0 { return SH_ERR_C3_BUILD }
+
+    let img3: i64 = read_whole_file(c3Out)
+    let len3: i64 = io_last_len
+    if img3 == 0 or w128VerifyElfBuf(img3, len3) != W128_OK { return SH_ERR_W128_C3 }
+    if eiaVerifyContainer(img3, len3) != EIA_OK { return SH_ERR_W128_C3 }
+    let h3: i64 = mem_alloc(65)
+    blake3_hex(img3, len3, h3)
+
+    if len2 != len3 or not str_eq(h2, h3) {
+        let rep: i64 = mem_alloc(BISECT_REPORT_BYTES)
+        bisectElf64Diff(img2, len2, img3, len3, rep)
+        bisectPrintReport(rep)
+        return SH_ERR_FIXED_POINT
+    }
+    mem_copy(outHex65, h2, 65)
+    return SH_OK
+}
+
+share fn lineageInitHex(seedHex65: i64, c0Hex65: i64, outHex65: i64) -> i64 {
+    let buf: i64 = mem_alloc(10 + 64 + 64)
+    mem_copy(buf + 0, "CRUXBOOT00", 10)
+    mem_copy(buf + 10, seedHex65, 64)
+    mem_copy(buf + 74, c0Hex65, 64)
+    blake3_hex(buf, 138, outHex65)
+    return 0
+}
+
+share fn lineageStepHex(prevHex65: i64, stageTag: i64, binHex65: i64, outHex65: i64) -> i64 {
+    let tlen: i64 = str_len(stageTag)
+    let buf: i64 = mem_alloc(64 + tlen + 64)
+    mem_copy(buf + 0, prevHex65, 64)
+    mem_copy(buf + 64, stageTag, tlen)
+    mem_copy(buf + 64 + tlen, binHex65, 64)
+    blake3_hex(buf, 128 + tlen, outHex65)
+    return 0
+}
+
+share fn ddcPutJsonEscaped(fd: i64, s: i64) -> i64 {
+    if s == 0 { return 0 }
+    let n: i64 = str_len(s)
+    let ch: i64 = mem_alloc(2)
+    for i of 0..n {
+        let c: i64 = get8(s + i)
+        if c == '"' { os_write(fd, "\\\"", 2) }
+        else if c == '\\' { os_write(fd, "\\\\", 2) }
+        else if c == '\n' { os_write(fd, "\\n", 2) }
+        else if c == '\r' { os_write(fd, "\\r", 2) }
+        else if c == '\t' { os_write(fd, "\\t", 2) }
+        else if c >= 32 and c <= 126 {
+            set8(ch, c)
+            os_write(fd, ch, 1)
+        }
+    }
+    return 0
+}
+
+share fn jsonDiagEmit(ok: bool, stage: i64, code: i64, msg: i64, digestHex: i64) -> i64 {
+    let br: i64 = mem_alloc(4)
+    set8(br + 0, '{')
+    set8(br + 1, '}')
+    set8(br + 2, '\n')
+    os_write(1, br + 0, 1)
+    put_str("\"ok\":")
+    if ok { put_str("true") } else { put_str("false") }
+    put_str(",\"stage\":\"")
+    ddcPutJsonEscaped(1, stage)
+    put_str("\",\"code\":")
+    put_int(code)
+    put_str(",\"msg\":\"")
+    ddcPutJsonEscaped(1, msg)
+    put_str("\"")
+    if digestHex != 0 {
+        put_str(",\"blake3\":\"")
+        ddcPutJsonEscaped(1, digestHex)
+        put_str("\"")
+    }
+    os_write(1, br + 1, 2)
+    return 0
+}
+
+share fn verifyFastFdAndExec(binPath: i64, expectedB3Hex65: i64, argv: i64) -> i64 {
+    let scratch: i64 = extent_new(33554432)
+    if scratch == 0 { return -10 }
+    let prev: i64 = extent_push_active(scratch)
+    after {
+        extent_pop_active(prev)
+        extent_free(scratch)
+    }
+
+    let buf: i64 = read_whole_file(binPath)
+    let len: i64 = io_last_len
+    if buf == 0 or len <= 0 { return -11 }
+
+    let actualHex: i64 = mem_alloc(65)
+    blake3_hex(buf, len, actualHex)
+    if expectedB3Hex65 != 0 and not str_eq(actualHex, expectedB3Hex65) {
+        return -12
+    }
+    if w128VerifyElfBuf(buf, len) != W128_OK { return -13 }
+    if eiaVerifyContainer(buf, len) != EIA_OK { return -14 }
+
+    let mfd: i64 = os_memfd_create("crux_fast")
+    if mfd < 0 { return -15 }
+    after { os_close(mfd) }
+    if os_write(mfd, buf, len) != len { return -16 }
+    os_memfd_seal(mfd)
+    os_membarrier_sync_core()
+    return os_fexec_wait(mfd, argv)
+}

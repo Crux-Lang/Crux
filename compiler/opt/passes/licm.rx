@@ -1,0 +1,201 @@
+summon {
+    opt/analysis {
+        loops
+        liveness
+        aliasing
+    }
+    opt {
+        cost
+        stats
+    }
+}
+
+const LicmRegBudget: i64 = 11
+
+fn isHoistablePure(op: i64, sec: i64) -> bool {
+    if (sec & (SecFlagTrap | SecFlagVolatile)) != 0 {
+        return false
+    }
+    if op == OpIConst or op == OpFConst or op == OpAdd or op == OpSub or op == OpMul {
+        return true
+    }
+    if op == OpAnd or op == OpOr or op == OpXor or op == OpShl or op == OpAShr or op == OpLShr {
+        return true
+    }
+    return op == OpNeg or op == OpBNot or op == OpLNot or op == OpFAdd or op == OpFSub or op == OpFMul
+}
+
+fn refOutsideLoop(ref: SsaRef, loopId: i64) -> bool {
+    let tag: i64 = refTag(ref)
+    if tag == RefTagNone or tag == RefTagConst or tag == RefTagParam {
+        return true
+    }
+    if tag == RefTagInst {
+        let id: InstId = refIdx(ref)
+        if id <= 0 or id >= irInstCount {
+            return true
+        }
+        return not loopContains(loopId, instBlock(id))
+    }
+    return false
+}
+
+// Check whether a stack slot is never stored to or aliased inside a loop.
+fn allocaUnmodifiedInLoop(loopId: i64, slot: SsaRef) -> bool {
+    let memberCount: i64 = loopBlockCount(loopId)
+    for idx of 0..memberCount {
+        let blk: BlockId = loopBlockAt(loopId, idx)
+        mut cur: InstId = blockHead(blk)
+        while cur != 0 {
+            let op: i64 = instOp(cur)
+            if op == OpCall or op == OpICall or op == OpSyscall or isSpawnOp(op) or op == OpWipe {
+                return false
+            }
+            if op == OpStore64 or op == OpStore32 or op == OpStore8 {
+                if aliasQueryRange(instA(cur), aliasOpWidth(op), slot, 8) != AliasNo {
+                    return false
+                }
+            }
+            if op != OpLoad64 and op != OpLoad32 and op != OpLoad8 {
+                if instA(cur) == slot or instB(cur) == slot or instC(cur) == slot {
+                    return false
+                }
+            }
+            cur = instNext(cur)
+        }
+    }
+    return true
+}
+
+// Unlink an instruction from its current block and insert it before the target terminator.
+fn moveBeforeTerminator(instId: InstId, prevInFrom: InstId, fromBlk: BlockId, toBlk: BlockId) -> bool {
+    let term: InstId = blockTail(toBlk)
+    if term == 0 {
+        return false
+    }
+    mut preTerm: InstId = 0
+    mut cur: InstId = blockHead(toBlk)
+    while cur != 0 and cur != term {
+        preTerm = cur
+        cur = instNext(cur)
+    }
+    if cur != term {
+        return false
+    }
+
+    let nextId: InstId = instNext(instId)
+    if prevInFrom == 0 {
+        setBlockHead(fromBlk, nextId)
+    } else {
+        setInstNext(prevInFrom, nextId)
+    }
+    if blockTail(fromBlk) == instId {
+        setBlockTail(fromBlk, prevInFrom)
+    }
+
+    setInstNext(instId, term)
+    setInstBlock(instId, toBlk)
+    if preTerm == 0 {
+        setBlockHead(toBlk, instId)
+    } else {
+        setInstNext(preTerm, instId)
+    }
+    return true
+}
+
+// Decide whether hoisting lowers total execution cost after spill pressure.
+fn shouldHoistInst(id: InstId, loopId: i64, curBlk: BlockId, preBlk: BlockId, extraPressure: i64) -> bool {
+    let op: i64 = instOp(id)
+    let curDepth: i64 = loopDepthOf(curBlk)
+    let preDepth: i64 = loopDepthOf(preBlk)
+    if preDepth >= curDepth {
+        return false
+    }
+    if op == OpIConst or op == OpFConst {
+        return true
+    }
+
+    mut spillSum: i64 = 0
+    let memberCount: i64 = loopBlockCount(loopId)
+    for idx of 0..memberCount {
+        let blk: BlockId = loopBlockAt(loopId, idx)
+        let weight: i64 = blockExecWeight(loopDepthOf(blk))
+        let pressure: i64 = blockPressure(blk) + extraPressure
+        spillSum += hoistSpillPenalty(weight, pressure, 1, LicmRegBudget)
+    }
+
+    let preCost: i64 = hoistNetCost(op, preDepth, spillSum, false)
+    let curCost: i64 = hoistNetCost(op, curDepth, 0, false)
+    return preCost < curCost
+}
+
+// Scan one natural loop and hoist profitable loop-invariant instructions to its preheader.
+fn hoistNaturalLoop(loopId: i64, mut stats: OptStats) {
+    let preBlk: BlockId = loopPreheader(loopId)
+    if preBlk < 0 {
+        return
+    }
+    let header: BlockId = loopHeader(loopId)
+    mut extraPressure: i64 = 0
+
+    let memberCount: i64 = loopBlockCount(loopId)
+    for idx of 0..memberCount {
+        let blk: BlockId = loopBlockAt(loopId, idx)
+        if blk == header {
+            continue
+        }
+
+        let alwaysExec: bool = blockDominates(blk, loopLatch(loopId))
+        let term: InstId = blockTail(blk)
+        mut prev: InstId = 0
+        mut cur: InstId = blockHead(blk)
+        while cur != 0 and cur != term {
+            let nextId: InstId = instNext(cur)
+            let op: i64 = instOp(cur)
+            let sec: i64 = instSec(cur)
+            mut canHoist: bool = false
+            mut isAlu: bool = false
+
+            if op == OpLoad64 and alwaysExec and (sec & (SecFlagTrap | SecFlagVolatile)) == 0 {
+                let slot: SsaRef = instA(cur)
+                if refTag(slot) == RefTagInst and instOp(refIdx(slot)) == OpAlloca and
+                   refOutsideLoop(slot, loopId) and allocaUnmodifiedInLoop(loopId, slot) {
+                    canHoist = true
+                }
+            } else if isHoistablePure(op, sec) {
+                if refOutsideLoop(instA(cur), loopId) and refOutsideLoop(instB(cur), loopId) {
+                    canHoist = true
+                    if op != OpIConst and op != OpFConst {
+                        isAlu = true
+                    }
+                }
+            }
+
+            if canHoist and shouldHoistInst(cur, loopId, blk, preBlk, extraPressure) {
+                if moveBeforeTerminator(cur, prev, blk, preBlk) {
+                    if op != OpIConst and op != OpFConst {
+                        extraPressure += 1
+                    }
+                    if isAlu {
+                        stats.hoisted += 1
+                    }
+                    cur = nextId
+                    continue
+                }
+            }
+            prev = cur
+            cur = nextId
+        }
+    }
+}
+
+// Run loop-invariant code motion across all natural loops in one function.
+share fn runLicmPass(fnId: FnId, mut stats: OptStats) {
+    if irFnBlockCount(fnId) < 3 {
+        return
+    }
+    analyzeLiveness(fnId)
+    for loopId of 0..loopCount {
+        hoistNaturalLoop(loopId, stats)
+    }
+}

@@ -1,0 +1,409 @@
+// WebAssembly 32-bit function body emitter for SSA IR.
+//
+// Because WebAssembly enforces structured control flow without arbitrary `goto`, basic
+// blocks are lowered into a `loop` + `br_table` state-machine dispatcher using a local
+// `$pc` variable. SSA values live in coalesced typed Wasm locals indexed after params.
+
+summon ./leb128
+
+const WasiFnFdWrite: i64  = 0
+const WasiUserFnBase: i64 = 3
+
+fn wmI64BinopCode(op: i64) -> i64 {
+    when op {
+        OpAdd  => { return WasmI64Add }
+        OpSub  => { return WasmI64Sub }
+        OpMul  => { return WasmI64Mul }
+        OpSDiv => { return WasmI64DivS }
+        OpUDiv => { return WasmI64DivU }
+        OpSRem => { return WasmI64RemS }
+        OpURem => { return WasmI64RemU }
+        OpAnd  => { return WasmI64And }
+        OpOr   => { return WasmI64Or }
+        OpXor  => { return WasmI64Xor }
+        OpShl  => { return WasmI64Shl }
+        OpAShr => { return WasmI64ShrS }
+        _      => { return WasmI64ShrU }
+    }
+}
+
+fn wmI64CmpCode(op: i64) -> i64 {
+    when op {
+        OpEq  => { return WasmI64Eq }
+        OpNe  => { return WasmI64Ne }
+        OpSLt => { return WasmI64LtS }
+        OpULt => { return WasmI64LtU }
+        OpSGt => { return WasmI64GtS }
+        OpSLe => { return WasmI64LeS }
+        OpULe => { return WasmI64LeU }
+        OpSGe => { return WasmI64GeS }
+        _     => { return WasmI64Eq }
+    }
+}
+
+// Lower constants, loads, stores, integer ALU, comparisons, select, and wipes to Wasm bytecode.
+mut fn WasmEmitter.emitAluMem(
+    id: InstId, op: i64, a: SsaRef, b: SsaRef, c: SsaRef, imm: i64, paramCount: i64, instStart: InstId, locFp: i64
+) -> bool {
+    when op {
+        OpNop => { return true }
+        OpWipe => {
+            .emitWipeLoop(a, b, paramCount, instStart, locFp + 1, locFp + 2)
+            return true
+        }
+        OpIConst | OpFConst => {
+            .emitI64Const(imm)
+            .emitSetInst(id, paramCount, instStart)
+            return true
+        }
+        OpSConst => {
+            .emitI64Const(WmRodataBase + imm)
+            .emitSetInst(id, paramCount, instStart)
+            return true
+        }
+        OpGAddr => {
+            .emitI64Const(WmDataBase + imm * 8)
+            .emitSetInst(id, paramCount, instStart)
+            return true
+        }
+        OpFAddr => {
+            .emitI64Const(imm)
+            .emitSetInst(id, paramCount, instStart)
+            return true
+        }
+        OpAlloca => {
+            .sb(WasmLocalGet)
+            .suleb(locFp)
+            .emitI32Const(get64(.allocaOff + id * 8))
+            .sb(WasmI32Sub)
+            .sb(WasmI64ExtendI32U)
+            .emitSetInst(id, paramCount, instStart)
+            return true
+        }
+        OpCopy => {
+            .emitGetRef(a, paramCount, instStart)
+            .emitSetInst(id, paramCount, instStart)
+            return true
+        }
+        OpLoad64 | OpLoad32 | OpLoad8 => {
+            .emitGetRef(a, paramCount, instStart)
+            .sb(WasmI32WrapI64)
+            mut loadOp: i64 = WasmI64Load8U
+            mut align: i64 = 0
+            if op == OpLoad64 {
+                loadOp = WasmI64Load
+                align = 3
+            } else if op == OpLoad32 {
+                loadOp = WasmI64Load32U
+                align = 2
+            }
+            .sb(loadOp)
+            .suleb(align)
+            .suleb(0)
+            .emitSetInst(id, paramCount, instStart)
+            return true
+        }
+        OpStore64 | OpStore32 | OpStore8 => {
+            .emitGetRef(a, paramCount, instStart)
+            .sb(WasmI32WrapI64)
+            .emitGetRef(b, paramCount, instStart)
+            mut storeOp: i64 = WasmI64Store8
+            mut align: i64 = 0
+            if op == OpStore64 {
+                storeOp = WasmI64Store
+                align = 3
+            } else if op == OpStore32 {
+                storeOp = WasmI64Store32
+                align = 2
+            }
+            .sb(storeOp)
+            .suleb(align)
+            .suleb(0)
+            return true
+        }
+        OpAdd | OpSub | OpMul | OpSDiv | OpUDiv | OpSRem | OpURem |
+        OpAnd | OpOr | OpXor | OpShl | OpAShr | OpLShr => {
+            .emitGetRef(a, paramCount, instStart)
+            .emitGetRef(b, paramCount, instStart)
+            .sb(wmI64BinopCode(op))
+            .emitSetInst(id, paramCount, instStart)
+            return true
+        }
+        OpNeg => {
+            .emitI64Const(0)
+            .emitGetRef(a, paramCount, instStart)
+            .sb(WasmI64Sub)
+            .emitSetInst(id, paramCount, instStart)
+            return true
+        }
+        OpBNot => {
+            .emitGetRef(a, paramCount, instStart)
+            .emitI64Const(-1)
+            .sb(WasmI64Xor)
+            .emitSetInst(id, paramCount, instStart)
+            return true
+        }
+        OpLNot => {
+            .emitGetRef(a, paramCount, instStart)
+            .sb(WasmI64Eqz)
+            .sb(WasmI64ExtendI32U)
+            .emitSetInst(id, paramCount, instStart)
+            return true
+        }
+        OpEq | OpNe | OpSLt | OpSLe | OpSGt | OpSGe | OpULt | OpULe => {
+            .emitGetRef(a, paramCount, instStart)
+            .emitGetRef(b, paramCount, instStart)
+            .sb(wmI64CmpCode(op))
+            .sb(WasmI64ExtendI32U)
+            .emitSetInst(id, paramCount, instStart)
+            return true
+        }
+        OpCtSelect => {
+            .emitGetRef(a, paramCount, instStart)
+            .emitGetRef(b, paramCount, instStart)
+            .emitGetRef(c, paramCount, instStart)
+            .emitI64Const(0)
+            .sb(WasmI64Ne)
+            .sb(WasmSelect)
+            .emitSetInst(id, paramCount, instStart)
+            return true
+        }
+        _ => { return false }
+    }
+}
+
+// Lower a write syscall into a WASI preview1 fd_write call using linear memory iovec scratch.
+mut fn WasmEmitter.emitWasiWrite(id: InstId, argsOff: SsaRef, paramCount: i64, instStart: InstId) {
+    .emitI32Const(WmIovecAddr)
+    .emitGetRef(irArgAt(argsOff, 2), paramCount, instStart)
+    .sb(WasmI32WrapI64)
+    .sb(WasmI32Store)
+    .suleb(2)
+    .suleb(0)
+
+    .emitI32Const(WmIovecAddr + 4)
+    .emitGetRef(irArgAt(argsOff, 3), paramCount, instStart)
+    .sb(WasmI32WrapI64)
+    .sb(WasmI32Store)
+    .suleb(2)
+    .suleb(0)
+
+    .emitGetRef(irArgAt(argsOff, 1), paramCount, instStart)
+    .sb(WasmI32WrapI64)
+    .emitI32Const(WmIovecAddr)
+    .emitI32Const(1)
+    .emitI32Const(WmIovecAddr + 8)
+    .sb(WasmCall)
+    .suleb(WasiFnFdWrite)
+    .sb(WasmI64ExtendI32U)
+    .emitSetInst(id, paramCount, instStart)
+}
+
+mut fn WasmEmitter.emitInst(
+    id: InstId, paramCount: i64, instStart: InstId, blockStart: BlockId, locBlk: i64, locRet: i64, locFp: i64
+) {
+    let op: i64   = instOp(id)
+    let a: SsaRef = instA(id)
+    let b: SsaRef = instB(id)
+    let c: SsaRef = instC(id)
+    let imm: i64  = instImm(id)
+
+    if .emitAluMem(id, op, a, b, c, imm, paramCount, instStart, locFp) { return }
+
+    when op {
+        OpFAdd | OpFSub | OpFMul | OpFDiv => {
+            .emitGetRef(a, paramCount, instStart)
+            .sb(WasmF64ReinterpretI64)
+            .emitGetRef(b, paramCount, instStart)
+            .sb(WasmF64ReinterpretI64)
+            mut fop: i64 = WasmF64Div
+            if op == OpFAdd { fop = WasmF64Add }
+            else if op == OpFSub { fop = WasmF64Sub }
+            else if op == OpFMul { fop = WasmF64Mul }
+            .sb(fop)
+            .sb(WasmI64ReinterpretF64)
+            .emitSetInst(id, paramCount, instStart)
+        }
+        OpFNeg => {
+            .emitGetRef(a, paramCount, instStart)
+            .sb(WasmF64ReinterpretI64)
+            .sb(WasmF64Neg)
+            .sb(WasmI64ReinterpretF64)
+            .emitSetInst(id, paramCount, instStart)
+        }
+        OpFEq | OpFLt | OpFLe => {
+            .emitGetRef(a, paramCount, instStart)
+            .sb(WasmF64ReinterpretI64)
+            .emitGetRef(b, paramCount, instStart)
+            .sb(WasmF64ReinterpretI64)
+            mut fop: i64 = WasmF64Le
+            if op == OpFEq { fop = WasmF64Eq }
+            else if op == OpFLt { fop = WasmF64Lt }
+            .sb(fop)
+            .sb(WasmI64ExtendI32U)
+            .emitSetInst(id, paramCount, instStart)
+        }
+        OpI64ToF64 => {
+            .emitGetRef(a, paramCount, instStart)
+            .sb(WasmF64ConvertI64S)
+            .sb(WasmI64ReinterpretF64)
+            .emitSetInst(id, paramCount, instStart)
+        }
+        OpF64ToI64 => {
+            .emitGetRef(a, paramCount, instStart)
+            .sb(WasmF64ReinterpretI64)
+            .sb(WasmI64TruncF64S)
+            .emitSetInst(id, paramCount, instStart)
+        }
+        OpCall => {
+            for argIdx of 0..b {
+                .emitGetRef(irArgAt(a, argIdx), paramCount, instStart)
+            }
+            .sb(WasmCall)
+            .suleb(WasiUserFnBase + imm)
+            .emitSetInst(id, paramCount, instStart)
+        }
+        OpICall => {
+            for argIdx of 0..b {
+                .emitGetRef(irArgAt(a, argIdx), paramCount, instStart)
+            }
+            .emitGetRef(c, paramCount, instStart)
+            .sb(WasmI32WrapI64)
+            .sb(WasmCallIndirect)
+            let arity: i64 = if b <= WasmMaxIcallArity { b } else { WasmMaxIcallArity }
+            .suleb(WasiUserFnBase + irFnCount + arity)
+            .suleb(0)
+            .emitSetInst(id, paramCount, instStart)
+        }
+        OpSyscall => {
+            if b >= 4 {
+                .emitWasiWrite(id, a, paramCount, instStart)
+            }
+        }
+        OpSpawnFork => {
+            .emitI64Const(-1)
+            .emitSetInst(id, paramCount, instStart)
+        }
+        OpSpawnExit => { .sb(WasmUnreachable) }
+        OpSpawnWait => {
+            .emitI64Const(0)
+            .emitSetInst(id, paramCount, instStart)
+        }
+        OpJmp => {
+            .emitI32Const(imm - blockStart)
+            .sb(WasmLocalSet)
+            .suleb(locBlk)
+            .sb(WasmBr)
+            .suleb(1)
+        }
+        OpBr => {
+            .emitI32Const(b - blockStart)
+            .emitI32Const(c - blockStart)
+            .emitGetRef(a, paramCount, instStart)
+            .emitI64Const(0)
+            .sb(WasmI64Ne)
+            .sb(WasmSelect)
+            .sb(WasmLocalSet)
+            .suleb(locBlk)
+            .sb(WasmBr)
+            .suleb(1)
+        }
+        OpRet | OpRetErr => {
+            let errFlag: i64 = if op == OpRetErr { 1 } else { 0 }
+            .emitI64Const(errFlag)
+            .sb(WasmGlobalSet)
+            .suleb(1)
+            .emitGetRef(a, paramCount, instStart)
+            .sb(WasmLocalSet)
+            .suleb(locRet)
+            .sb(WasmBr)
+            .suleb(2)
+        }
+        OpErrFlag => {
+            .sb(WasmGlobalGet)
+            .suleb(1)
+            .emitSetInst(id, paramCount, instStart)
+        }
+        OpTrap => { .sb(WasmUnreachable) }
+        _ => {}
+    }
+}
+
+share mut fn WasmEmitter.emitFnBody(fnId: FnId, outBody: Ptr) -> i64 {
+    let savedSpos: i64 = .spos
+    .spos = 0
+
+    let blockStart: BlockId = irFnBlockStart(fnId)
+    let blockEnd: BlockId = blockStart + irFnBlockCount(fnId)
+    let instStart: InstId = irFnInstStart(fnId)
+    let paramCount: i64 = irFnParamCount(fnId)
+
+    let numI64Locs: i64 = .coal.coalesceFn(fnId)
+    let locRet: i64 = paramCount + numI64Locs
+    let locBlk: i64 = paramCount + numI64Locs + 1
+    let locFp: i64  = paramCount + numI64Locs + 2
+
+    mut frameSize: i64 = 0
+    for blockId of blockStart..blockEnd {
+        mut id: InstId = blockHead(blockId)
+        while id != 0 {
+            if instOp(id) == OpAlloca {
+                mut size: i64 = (instImm(id) + 7) & (-8)
+                if size < 8 { size = 8 }
+                frameSize += size
+                set64(.allocaOff + id * 8, frameSize)
+            }
+            id = instNext(id)
+        }
+    }
+
+    .suleb(2)
+    .suleb(numI64Locs + 1)
+    .sb(WasmTypeI64)
+    .suleb(4)
+    .sb(WasmTypeI32)
+
+    .emitOpU(WasmGlobalGet, 0)
+    .emitOpU(WasmLocalTee, locFp)
+    if frameSize > 0 {
+        .emitI32Const(frameSize)
+        .sb(WasmI32Sub)
+        .emitOpU(WasmGlobalSet, 0)
+    } else {
+        .sb(WasmDrop)
+    }
+
+    .emitI32Const(0)
+    .emitOpU(WasmLocalSet, locBlk)
+    .sb(WasmBlock)
+    .sb(WasmTypeVoid)
+    .sb(WasmLoop)
+    .sb(WasmTypeVoid)
+
+    for blockId of blockStart..blockEnd {
+        .emitOpU(WasmLocalGet, locBlk)
+        .emitI32Const(blockId - blockStart)
+        .sb(WasmI32Eq)
+        .sb(WasmIf)
+        .sb(WasmTypeVoid)
+
+        mut id: InstId = blockHead(blockId)
+        while id != 0 {
+            .emitInst(id, paramCount, instStart, blockStart, locBlk, locRet, locFp)
+            id = instNext(id)
+        }
+        .sb(WasmEnd)
+    }
+
+    .sb(WasmEnd)
+    .sb(WasmEnd)
+    .emitOpU(WasmLocalGet, locFp)
+    .emitOpU(WasmGlobalSet, 0)
+    .emitOpU(WasmLocalGet, locRet)
+    .sb(WasmEnd)
+
+    let bodyLen: i64 = .spos
+    mem_copy(outBody, .sec, bodyLen)
+    .spos = savedSpos
+    return bodyLen
+}

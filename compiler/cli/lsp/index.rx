@@ -1,0 +1,855 @@
+// Compiler-backed LSP document analyzer: CST symbol indexing, sema type inference,
+// transitive `summon` resolution, and token-stream OS capability auditing.
+//
+// Extent lifetime invariant:
+//   - Permanent pools (`symTab`, `localTab`, `extTab`, and compiler global pools) are allocated
+//     in `root_ext_desc` so they survive `extent_reset(lspAnalysisExt)` between analyses.
+//   - String payloads pointed to by entries in those tables live inside `lspAnalysisExt` and
+//     remain valid until the next `ensureDocAnalyzed()` reset.
+
+summon {
+    ./json
+    common
+    check
+    lex/lexer
+    parse/module
+}
+
+// LSP SymbolKind values.
+share const SymKindFn: i64     = 12
+share const SymKindStruct: i64 = 23
+share const SymKindEnum: i64   = 10
+share const SymKindConst: i64  = 14
+share const SymKindVar: i64    = 13
+share const SymKindSpec: i64   = 11
+
+// LSP CompletionItemKind values.
+share const CompKindFn: i64      = 3
+share const CompKindVar: i64     = 6
+share const CompKindSpec: i64    = 8
+share const CompKindEnum: i64    = 13
+share const CompKindKeyword: i64 = 14
+share const CompKindConst: i64   = 21
+share const CompKindStruct: i64  = 22
+
+// Capability bit flags reported via `crux/osCapabilities`.
+share const CapBitCore: i64  = 1
+share const CapBitStdio: i64 = 2
+share const CapBitFs: i64    = 4
+share const CapBitMem: i64   = 8
+share const CapBitProc: i64  = 128
+
+share struct LspSym {
+    name:     Ptr,
+    kind:     i64,
+    line:     i64,
+    col:      i64,
+    sig:      Ptr,
+    compKind: i64
+}
+
+share struct LspLocal {
+    name:       Ptr,
+    line:       i64,
+    col:        i64,
+    sig:        Ptr,
+    scopeStart: i64,
+    scopeEnd:   i64
+}
+
+share struct LspExtSym {
+    name:     Ptr,
+    uri:      Ptr,
+    line:     i64,
+    col:      i64,
+    sig:      Ptr,
+    compKind: i64
+}
+
+const InitSymCap: i64   = 256
+const InitLocalCap: i64 = 1024
+const InitExtCap: i64   = 1024
+
+mut symNames: Ptr     = 0
+mut symKinds: Ptr     = 0
+mut symLines: Ptr     = 0
+mut symCols: Ptr      = 0
+mut symSigs: Ptr      = 0
+mut symCompKinds: Ptr = 0
+mut symCap: i64       = 0
+mut symCount: i64     = 0
+
+mut locNames: Ptr      = 0
+mut locLines: Ptr      = 0
+mut locCols: Ptr       = 0
+mut locSigs: Ptr       = 0
+mut locStarts: Ptr     = 0
+mut locEnds: Ptr       = 0
+mut localCap: i64      = 0
+mut localCount: i64    = 0
+
+mut extNames: Ptr      = 0
+mut extUris: Ptr       = 0
+mut extLines: Ptr      = 0
+mut extCols: Ptr       = 0
+mut extSigs: Ptr       = 0
+mut extCompKinds: Ptr  = 0
+mut extCap: i64        = 0
+mut extCount: i64      = 0
+
+share mut capMask: i64        = CapBitCore
+share mut capOsCalls: i64     = 0
+share mut capRawSyscalls: i64 = 0
+share mut capWxChecks: i64    = 0
+share mut capZeroAbiErr: bool = false
+share mut capZeroAbiLine: i64 = 0
+
+share fn lspSymCount() -> i64   { return symCount }
+share fn lspLocalCount() -> i64 { return localCount }
+share fn lspExtCount() -> i64   { return extCount }
+
+share fn lspSymAt(idx: i64) -> LspSym {
+    return LspSym {
+        name:     get64(symNames + idx * 8),
+        kind:     get64(symKinds + idx * 8),
+        line:     get64(symLines + idx * 8),
+        col:      get64(symCols + idx * 8),
+        sig:      get64(symSigs + idx * 8),
+        compKind: get64(symCompKinds + idx * 8)
+    }
+}
+
+share fn lspLocalAt(idx: i64) -> LspLocal {
+    return LspLocal {
+        name:       get64(locNames + idx * 8),
+        line:       get64(locLines + idx * 8),
+        col:        get64(locCols + idx * 8),
+        sig:        get64(locSigs + idx * 8),
+        scopeStart: get64(locStarts + idx * 8),
+        scopeEnd:   get64(locEnds + idx * 8)
+    }
+}
+
+share fn lspExtAt(idx: i64) -> LspExtSym {
+    return LspExtSym {
+        name:     get64(extNames + idx * 8),
+        uri:      get64(extUris + idx * 8),
+        line:     get64(extLines + idx * 8),
+        col:      get64(extCols + idx * 8),
+        sig:      get64(extSigs + idx * 8),
+        compKind: get64(extCompKinds + idx * 8)
+    }
+}
+
+fn lspGrowRootCol(oldBuf: Ptr, count: i64, nextCap: i64) -> Ptr {
+    let nextBuf: Ptr = mem_alloc(nextCap * 8)
+    if oldBuf != 0 and count > 0 { mem_copy(nextBuf, oldBuf, count * 8) }
+    return nextBuf
+}
+
+fn ensureSymCap(needed: i64) {
+    if symNames != 0 and needed < symCap { return }
+    let prevExt: Extent = extent_push_active(root_ext_desc)
+    mut nextCap: i64 = if symCap > 0 { symCap } else { InitSymCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    symNames     = lspGrowRootCol(symNames, symCount, nextCap)
+    symKinds     = lspGrowRootCol(symKinds, symCount, nextCap)
+    symLines     = lspGrowRootCol(symLines, symCount, nextCap)
+    symCols      = lspGrowRootCol(symCols, symCount, nextCap)
+    symSigs      = lspGrowRootCol(symSigs, symCount, nextCap)
+    symCompKinds = lspGrowRootCol(symCompKinds, symCount, nextCap)
+    symCap = nextCap
+    extent_pop_active(prevExt)
+}
+
+fn ensureLocalCap(needed: i64) {
+    if locNames != 0 and needed < localCap { return }
+    let prevExt: Extent = extent_push_active(root_ext_desc)
+    mut nextCap: i64 = if localCap > 0 { localCap } else { InitLocalCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    locNames  = lspGrowRootCol(locNames, localCount, nextCap)
+    locLines  = lspGrowRootCol(locLines, localCount, nextCap)
+    locCols   = lspGrowRootCol(locCols, localCount, nextCap)
+    locSigs   = lspGrowRootCol(locSigs, localCount, nextCap)
+    locStarts = lspGrowRootCol(locStarts, localCount, nextCap)
+    locEnds   = lspGrowRootCol(locEnds, localCount, nextCap)
+    localCap = nextCap
+    extent_pop_active(prevExt)
+}
+
+fn ensureExtCap(needed: i64) {
+    if extNames != 0 and needed < extCap { return }
+    let prevExt: Extent = extent_push_active(root_ext_desc)
+    mut nextCap: i64 = if extCap > 0 { extCap } else { InitExtCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    extNames     = lspGrowRootCol(extNames, extCount, nextCap)
+    extUris      = lspGrowRootCol(extUris, extCount, nextCap)
+    extLines     = lspGrowRootCol(extLines, extCount, nextCap)
+    extCols      = lspGrowRootCol(extCols, extCount, nextCap)
+    extSigs      = lspGrowRootCol(extSigs, extCount, nextCap)
+    extCompKinds = lspGrowRootCol(extCompKinds, extCount, nextCap)
+    extCap = nextCap
+    extent_pop_active(prevExt)
+}
+
+// Warm reusable compiler & LSP pools inside `root_ext_desc` before switching to scratch extents.
+share fn lspInitPermanentPools() {
+    resetIntern()
+    resetSkeleton()
+    resetVisibility()
+    resetCapGraph()
+    resetScopes()
+    resetGenerics()
+    resetResolvedEdges()
+    buildImportReachability(0)
+    resetDiags()
+    registerDiagFile(0, "init.rx", "0x1000000000000000000", 21)
+    lexSource(0, "0x1000000000000000000", 21, false)
+    diagBeginBuf(64)
+    diagPutInt(0)
+    let warmSb: Ptr = sbNew(64)
+    sbPushInt(warmSb, 0)
+    detachDiags()
+    resetStreamPool()
+    resetCstPool()
+    ensureSymCap(0)
+    ensureLocalCap(0)
+    ensureExtCap(0)
+}
+
+share fn formatLspCaps(mask: i64) -> Ptr {
+    let sb: Ptr = sbNew(64)
+    mut count: i64 = 0
+    if (mask & CapBitCore) != 0 {
+        sbPushCstr(sb, "core")
+        count += 1
+    }
+    if (mask & CapBitStdio) != 0 {
+        if count > 0 { sbPushByte(sb, '+') }
+        sbPushCstr(sb, "stdio")
+        count += 1
+    }
+    if (mask & CapBitFs) != 0 {
+        if count > 0 { sbPushByte(sb, '+') }
+        sbPushCstr(sb, "fs")
+        count += 1
+    }
+    if (mask & CapBitMem) != 0 {
+        if count > 0 { sbPushByte(sb, '+') }
+        sbPushCstr(sb, "mem")
+        count += 1
+    }
+    if (mask & CapBitProc) != 0 {
+        if count > 0 { sbPushByte(sb, '+') }
+        sbPushCstr(sb, "proc")
+        count += 1
+    }
+    if count == 0 { return "core" }
+    return sbFinish(sb)
+}
+
+share fn dupSlice(src: Ptr, len: ByteLen) -> Ptr {
+    let out: Ptr = mem_alloc(len + 1)
+    if len > 0 { mem_copy(out, src, len) }
+    set8(out + len, 0)
+    return out
+}
+
+fn pushSym(name: Ptr, kind: i64, compKind: i64, line: i64, col: i64, sig: Ptr) {
+    ensureSymCap(symCount)
+    let idx: i64 = symCount
+    set64(symNames + idx * 8, name)
+    set64(symKinds + idx * 8, kind)
+    set64(symLines + idx * 8, line)
+    set64(symCols + idx * 8, col)
+    set64(symSigs + idx * 8, sig)
+    set64(symCompKinds + idx * 8, compKind)
+    symCount = idx + 1
+}
+
+fn pushLocal(name: Ptr, line: i64, col: i64, sig: Ptr, scopeStart: i64, scopeEnd: i64) {
+    ensureLocalCap(localCount)
+    let idx: i64 = localCount
+    set64(locNames + idx * 8, name)
+    set64(locLines + idx * 8, line)
+    set64(locCols + idx * 8, col)
+    set64(locSigs + idx * 8, sig)
+    set64(locStarts + idx * 8, scopeStart)
+    set64(locEnds + idx * 8, scopeEnd)
+    localCount = idx + 1
+}
+
+fn pushExtSym(name: Ptr, uri: Ptr, line: i64, col: i64, sig: Ptr, compKind: i64) {
+    ensureExtCap(extCount)
+    let idx: i64 = extCount
+    set64(extNames + idx * 8, name)
+    set64(extUris + idx * 8, uri)
+    set64(extLines + idx * 8, line)
+    set64(extCols + idx * 8, col)
+    set64(extSigs + idx * 8, sig)
+    set64(extCompKinds + idx * 8, compKind)
+    extCount = idx + 1
+}
+
+fn sliceLineAt(src: Ptr, len: ByteLen, offset: i64) -> Ptr {
+    mut lineStart: i64 = offset
+    while lineStart > 0 and get8(src + lineStart - 1) != '\n' { lineStart -= 1 }
+    while lineStart < len and (get8(src + lineStart) == ' ' or get8(src + lineStart) == '\t') {
+        lineStart += 1
+    }
+    mut lineEnd: i64 = offset
+    while lineEnd < len and get8(src + lineEnd) != '\n' { lineEnd += 1 }
+    while lineEnd > lineStart {
+        let ch: i64 = get8(src + lineEnd - 1)
+        if ch == ' ' or ch == '\t' or ch == '\r' or ch == '{' {
+            lineEnd -= 1
+        } else {
+            break
+        }
+    }
+    return dupSlice(src + lineStart, lineEnd - lineStart)
+}
+
+fn findIdentChild(tree: Ptr, decl: CstNode) -> CstNode {
+    mut child: CstNode = cstFirst(tree, decl)
+    while child != 0 {
+        if cstKind(tree, child) == NodeIdent { return child }
+        child = cstNext(tree, child)
+    }
+    return 0
+}
+
+fn findMaxLineInSubtree(tree: Ptr, ts: Ptr, node: CstNode, curMax: i64) -> i64 {
+    mut best: i64 = curMax
+    let tok: TokenId = cstTok(tree, node)
+    if tok >= 0 and tok < streamCount(ts) {
+        let loc: DiagLoc = resolveDiagLoc(0, spanOffset(streamSpan(ts, tok)))
+        let line0: i64 = if loc.line > 0 { loc.line - 1 } else { 0 }
+        if line0 > best { best = line0 }
+    }
+    mut ch: CstNode = cstFirst(tree, node)
+    while ch != 0 {
+        best = findMaxLineInSubtree(tree, ts, ch, best)
+        ch = cstNext(tree, ch)
+    }
+    return best
+}
+
+fn formatTypeInto(ty: TypeId, outSb: Ptr, depth: i64) {
+    if depth > 8 or ty == TyError {
+        sbPushCstr(outSb, "<unknown>")
+        return
+    }
+    let sec: i64 = typeSec(ty)
+    if (sec & SecSecret) != 0 { sbPushCstr(outSb, "secret ") }
+    if (sec & SecTaint) != 0  { sbPushCstr(outSb, "taint ") }
+
+    let base: TypeId = stripSecType(ty)
+    let kind: i64 = typeKind(base)
+    if kind == KindVoid {
+        sbPushCstr(outSb, "void")
+        return
+    }
+    if kind == KindNever {
+        sbPushCstr(outSb, "never")
+        return
+    }
+    if kind == KindBool {
+        sbPushCstr(outSb, "bool")
+        return
+    }
+    if kind == KindStr {
+        sbPushCstr(outSb, "str")
+        return
+    }
+    if kind == KindF32 {
+        sbPushCstr(outSb, "f32")
+        return
+    }
+    if kind == KindF64 {
+        sbPushCstr(outSb, "f64")
+        return
+    }
+    if kind == KindIntLit {
+        sbPushCstr(outSb, "i64")
+        return
+    }
+    if kind == KindNoneLit {
+        sbPushCstr(outSb, "none")
+        return
+    }
+    if kind == KindExtent {
+        sbPushCstr(outSb, "extent")
+        return
+    }
+    if kind == KindInt {
+        sbPushByte(outSb, if typeP2(base) != 0 { 'i' } else { 'u' })
+        sbPushInt(outSb, typeP1(base))
+        return
+    }
+    if kind == KindStruct {
+        let nm: Ptr = internPtr(structName(typeP1(base)))
+        sbPushCstr(outSb, if nm != 0 { nm } else { "struct" })
+        return
+    }
+    if kind == KindEnum {
+        let nm: Ptr = internPtr(enumName(typeP1(base)))
+        sbPushCstr(outSb, if nm != 0 { nm } else { "enum" })
+        return
+    }
+    if kind == KindOpt {
+        formatTypeInto(typeP1(base), outSb, depth + 1)
+        sbPushByte(outSb, '?')
+        return
+    }
+    if kind == KindFallible {
+        formatTypeInto(typeP1(base), outSb, depth + 1)
+        sbPushCstr(outSb, " ! ")
+        formatTypeInto(typeP2(base), outSb, depth + 1)
+        return
+    }
+    if kind == KindSlice {
+        sbPushByte(outSb, '[')
+        formatTypeInto(typeP1(base), outSb, depth + 1)
+        sbPushByte(outSb, ']')
+        return
+    }
+    if kind == KindArray {
+        sbPushByte(outSb, '[')
+        formatTypeInto(typeP1(base), outSb, depth + 1)
+        sbPushCstr(outSb, "; ")
+        sbPushInt(outSb, typeP2(base))
+        sbPushByte(outSb, ']')
+        return
+    }
+    if kind == KindPtr {
+        sbPushCstr(outSb, if typeP2(base) != 0 { "*mut " } else { "*" })
+        formatTypeInto(typeP1(base), outSb, depth + 1)
+        return
+    }
+    if kind == KindTuple {
+        sbPushByte(outSb, '(')
+        let n: i64 = typeExtraLen(base)
+        for ti of 0..n {
+            if ti > 0 { sbPushCstr(outSb, ", ") }
+            formatTypeInto(typeExtraAt(base, ti), outSb, depth + 1)
+        }
+        sbPushByte(outSb, ')')
+        return
+    }
+    if kind == KindGenParam {
+        let nm: Ptr = internPtr(typeP1(base))
+        sbPushCstr(outSb, if nm != 0 { nm } else { "T" })
+        return
+    }
+    sbPushCstr(outSb, "i64")
+}
+
+fn collectLocals(
+    tree: Ptr, ts: Ptr, src: Ptr, len: ByteLen,
+    node: CstNode, scopeStart: i64, scopeEnd: i64
+) {
+    let kind: i64 = cstKind(tree, node)
+    mut tok: TokenId = -1
+    mut identNode: CstNode = 0
+    if kind == NodeParam {
+        tok = cstTok(tree, node)
+    } else if kind == NodeStmtLet or kind == NodeStmtMut {
+        identNode = findIdentChild(tree, node)
+        if identNode != 0 { tok = cstTok(tree, identNode) }
+    }
+    if tok >= 0 and tok < streamCount(ts) and streamKind(ts, tok) == TokIdent {
+        let name: Ptr = internPtr(streamVal(ts, tok))
+        if name != 0 {
+            let off: i64 = spanOffset(streamSpan(ts, tok))
+            let loc: DiagLoc = resolveDiagLoc(0, off)
+            let line0: i64 = if loc.line > 0 { loc.line - 1 } else { 0 }
+            let col0: i64  = if loc.col > 0 { loc.col - 1 } else { 0 }
+            mut sig: Ptr = sliceLineAt(src, len, off)
+            if (kind == NodeStmtLet or kind == NodeStmtMut) and
+               identNode != 0 and cstChildCount(tree, node) < 3 {
+                let infTy: TypeId = getFile0NodeType(identNode)
+                if infTy != TyError and infTy != TyVoid {
+                    let sb: Ptr = sbNew(96)
+                    sbPushCstr(sb, if kind == NodeStmtMut { "mut " } else { "let " })
+                    sbPushCstr(sb, name)
+                    sbPushCstr(sb, ": ")
+                    formatTypeInto(infTy, sb, 0)
+                    sig = sbFinish(sb)
+                }
+            }
+            pushLocal(name, line0, col0, sig, scopeStart, scopeEnd)
+        }
+    }
+    mut ch: CstNode = cstFirst(tree, node)
+    while ch != 0 {
+        collectLocals(tree, ts, src, len, ch, scopeStart, scopeEnd)
+        ch = cstNext(tree, ch)
+    }
+}
+
+fn indexOneDepFile(depSlot: i64, depPath: Ptr, depSrc: Ptr, depLen: ByteLen) -> Ptr {
+    let depUri: Ptr = makeFileUri(depPath)
+    registerDiagFile(depSlot, depPath, depSrc, depLen)
+    let depTs: Ptr = lexSource(depSlot, depSrc, depLen, false)
+    let depTree: Ptr = parseModule(depTs)
+    if depTree == 0 { return 0 }
+
+    mut decl: CstNode = cstFirst(depTree, 1)
+    while decl != 0 {
+        let declKind: i64 = cstKind(depTree, decl)
+        mut compKind: i64 = 0
+        if declKind == NodeFnDecl           { compKind = CompKindFn }
+        else if declKind == NodeStructDecl  { compKind = CompKindStruct }
+        else if declKind == NodeEnumDecl    { compKind = CompKindEnum }
+        else if declKind == NodeSpecDecl    { compKind = CompKindSpec }
+        else if declKind == NodeConstDecl   { compKind = CompKindConst }
+        else if declKind == NodeGlobalMut   { compKind = CompKindVar }
+        else if declKind == NodeAliasDecl   { compKind = CompKindStruct }
+
+        if compKind != 0 {
+            let idNode: CstNode = findIdentChild(depTree, decl)
+            if idNode != 0 {
+                let tok: TokenId = cstTok(depTree, idNode)
+                let name: Ptr = internPtr(streamVal(depTs, tok))
+                if name != 0 {
+                    let off: i64 = spanOffset(streamSpan(depTs, tok))
+                    let loc: DiagLoc = resolveDiagLoc(depSlot, off)
+                    let line0: i64 = if loc.line > 0 { loc.line - 1 } else { 0 }
+                    let col0: i64  = if loc.col > 0 { loc.col - 1 } else { 0 }
+                    pushExtSym(name, depUri, line0, col0, sliceLineAt(depSrc, depLen, off), compKind)
+                }
+            }
+        }
+        decl = cstNext(depTree, decl)
+    }
+    return depTree
+}
+
+struct DepQueue {
+    paths:   Ptr,
+    trees:   Ptr,
+    fids:    Ptr,
+    tail:    i64,
+    maxDeps: i64
+}
+
+fn findSeenIndex(paths: Ptr, count: i64, target: Ptr) -> i64 {
+    for i of 0..count {
+        if str_eq(get64(paths + i * 8), target) { return i }
+    }
+    return -1
+}
+
+fn indexSummonEntryLsp(
+    ownerFid: i64, curPath: Ptr, curTree: Ptr, entry: CstNode,
+    prefix: Ptr, prefixFlags: i64, mut q: DepQueue
+) {
+    if q.tail >= q.maxDeps { return }
+    mut pathNode: CstNode = 0
+    mut subGroup: CstNode = 0
+    mut child: CstNode = cstFirst(curTree, entry)
+    while child != 0 {
+        let kind: i64 = cstKind(curTree, child)
+        if kind == NodeModPath { pathNode = child }
+        else if kind == NodeSummonGroup { subGroup = child }
+        child = cstNext(curTree, child)
+    }
+    if pathNode == 0 { return }
+
+    let formatted: FormattedPath = formatModPathNode(curTree, pathNode, prefix, prefixFlags)
+    let fullPath: Ptr = formatted.path
+    let effFlags: i64 = formatted.flags
+
+    if subGroup != 0 {
+        mut sub: CstNode = cstFirst(curTree, subGroup)
+        while sub != 0 and q.tail < q.maxDeps {
+            if cstKind(curTree, sub) == NodeSummonEntry {
+                indexSummonEntryLsp(ownerFid, curPath, curTree, sub, fullPath, effFlags, q)
+            }
+            sub = cstNext(curTree, sub)
+        }
+        return
+    }
+
+    mut curDir: Ptr = dirOf(curPath)
+    let steps: i64 = if (effFlags & (PathFlagRelCur | PathFlagRelParent)) != 0 { 1 } else { 6 }
+    let isStdRt: bool = str_starts_with(fullPath, "std/") or str_starts_with(fullPath, "rt/")
+    for step of 0..steps {
+        let cand: Ptr = if (effFlags & PathFlagSlash) != 0 {
+            canonicalizePath(concatStr(concatStr(curDir, "/"), concatStr(fullPath, ".rx")))
+        } else {
+            joinModPath(curDir, fullPath)
+        }
+        let prevIdx: i64 = findSeenIndex(q.paths, q.tail, cand)
+        if prevIdx >= 0 {
+            registerResolvedModEdge(ownerFid, entry, prevIdx, fullPath, effFlags, true)
+            return
+        }
+        mut depSrc: Ptr = read_whole_file(cand)
+        mut resolvedPath: Ptr = cand
+        if depSrc == 0 and isStdRt {
+            let libCand: Ptr = canonicalizePath(
+                concatStr(concatStr(curDir, "/lib/"), concatStr(fullPath, ".rx"))
+            )
+            let prevLib: i64 = findSeenIndex(q.paths, q.tail, libCand)
+            if prevLib >= 0 {
+                registerResolvedModEdge(ownerFid, entry, prevLib, fullPath, effFlags, true)
+                return
+            }
+            depSrc = read_whole_file(libCand)
+            resolvedPath = libCand
+        }
+        if depSrc != 0 {
+            let slot: i64 = q.tail
+            let depTree: Ptr = indexOneDepFile(slot, resolvedPath, depSrc, io_last_len)
+            set64(q.paths + slot * 8, resolvedPath)
+            set64(q.trees + slot * 8, depTree)
+            set64(q.fids + slot * 8, slot)
+            registerModuleName(slot, resolvedPath)
+            registerResolvedModEdge(ownerFid, entry, slot, fullPath, effFlags, true)
+            q.tail = slot + 1
+            return
+        }
+        let up: Ptr = dirOf(curDir)
+        if str_eq(up, curDir) { break }
+        curDir = up
+    }
+}
+
+// Resolve `summon` imports transitively (BFS, cycle-safe) for cross-file navigation.
+fn indexSummonedDeps(uri: Ptr, rootTree: Ptr, outTrees: Ptr, outFids: Ptr, maxDeps: i64) -> i64 {
+    extCount = 0
+    resetResolvedEdges()
+    if rootTree == 0 { return 0 }
+    set64(outTrees, rootTree)
+    set64(outFids, 0)
+    if uri == 0 { return 1 }
+    let rootPath: Ptr = decodeFileUri(uri)
+    if rootPath == 0 { return 1 }
+
+    let savedDiag: i64 = diagCount()
+    mut q: DepQueue = DepQueue {
+        paths:   mem_alloc(maxDeps * 8),
+        trees:   outTrees,
+        fids:    outFids,
+        tail:    1,
+        maxDeps: maxDeps
+    }
+    let canonRoot: Ptr = canonicalizePath(rootPath)
+    set64(q.paths, canonRoot)
+    registerModuleName(0, canonRoot)
+    mut head: i64 = 0
+
+    while head < q.tail and q.tail < maxDeps {
+        let curFid: i64  = head
+        let curPath: Ptr = get64(q.paths + head * 8)
+        let curTree: Ptr = get64(q.trees + head * 8)
+        head += 1
+        if curTree == 0 { continue }
+
+        mut item: CstNode = cstFirst(curTree, 1)
+        while item != 0 and q.tail < maxDeps {
+            if cstKind(curTree, item) == NodeSummon {
+                mut active: bool = true
+                mut child: CstNode = cstFirst(curTree, item)
+                while child != 0 {
+                    if cstKind(curTree, child) == NodeSummonCond {
+                        active = evalSummonCond(curTree, child)
+                    }
+                    child = cstNext(curTree, child)
+                }
+                if not active {
+                    item = cstNext(curTree, item)
+                    continue
+                }
+                child = cstFirst(curTree, item)
+                while child != 0 and q.tail < maxDeps {
+                    let kind: i64 = cstKind(curTree, child)
+                    if kind == NodeSummonGroup {
+                        mut entry: CstNode = cstFirst(curTree, child)
+                        while entry != 0 and q.tail < maxDeps {
+                            if cstKind(curTree, entry) == NodeSummonEntry {
+                                indexSummonEntryLsp(curFid, curPath, curTree, entry, 0, 0, q)
+                            }
+                            entry = cstNext(curTree, entry)
+                        }
+                    } else if kind == NodeSummonEntry {
+                        indexSummonEntryLsp(curFid, curPath, curTree, child, 0, 0, q)
+                    } else if kind == NodeModPath {
+                        let mod: Ptr = readModPath(curTree, child)
+                        mut curDir: Ptr = dirOf(curPath)
+                        for step of 0..5 {
+                            let cand: Ptr = joinModPath(curDir, mod)
+                            let prevIdx: i64 = findSeenIndex(q.paths, q.tail, cand)
+                            if prevIdx >= 0 {
+                                registerResolvedModEdge(curFid, item, prevIdx, mod, 0, true)
+                                break
+                            }
+                            let depSrc: Ptr = read_whole_file(cand)
+                            if depSrc != 0 {
+                                let slot: i64 = q.tail
+                                let depTree: Ptr = indexOneDepFile(slot, cand, depSrc, io_last_len)
+                                set64(q.paths + slot * 8, cand)
+                                set64(q.trees + slot * 8, depTree)
+                                set64(q.fids + slot * 8, slot)
+                                registerModuleName(slot, cand)
+                                registerResolvedModEdge(curFid, item, slot, mod, 0, true)
+                                q.tail = slot + 1
+                                break
+                            }
+                            let up: Ptr = dirOf(curDir)
+                            if str_eq(up, curDir) { break }
+                            curDir = up
+                        }
+                    }
+                    child = cstNext(curTree, child)
+                }
+            }
+            item = cstNext(curTree, item)
+        }
+    }
+    diagTruncate(savedDiag)
+    return q.tail
+}
+
+fn isSemaDiagCodeForLsp(code: Ptr) -> bool {
+    if code == 0 or str_len(code) < 6 { return false }
+    if mem_eq(code, "E-TYP-", 6) or mem_eq(code, "E-SEC-", 6) { return true }
+    if mem_eq(code, "E-EOP-", 6) or mem_eq(code, "E-EXT-", 6) or mem_eq(code, "E-EXH-", 6) { return true }
+    if mem_eq(code, "E-MOD-", 6) { return true }
+    return false
+}
+
+fn filterLspSemaDiags(startIdx: i64) -> i64 {
+    mut dst: i64 = startIdx
+    let total: i64 = diagCount()
+    for i of startIdx..total {
+        let rec: DiagRecord = diagAt(i)
+        if spanFile(rec.span) == 0 and isSemaDiagCodeForLsp(rec.code) {
+            diagCopySlot(dst, i)
+            dst += 1
+        }
+    }
+    diagTruncate(dst)
+    return dst
+}
+
+// Lex, parse, and type-check via the compiler frontend, then extract CST top-level symbols,
+// type-inferred locals/params, cross-file summoned symbols, and OS capability tokens.
+share fn lspAnalyzeDoc(uri: Ptr, src: Ptr, len: ByteLen) -> i64 {
+    symCount = 0
+    localCount = 0
+    extCount = 0
+    capMask = CapBitCore
+    capOsCalls = 0
+    capRawSyscalls = 0
+    capWxChecks = 0
+    capZeroAbiErr = false
+    capZeroAbiLine = 0
+
+    resetDiags()
+    resetStreamPool()
+    resetCstPool()
+    registerDiagFile(0, uri, src, len)
+    let ts: Ptr = lexSource(0, src, len, false)
+    let tree: Ptr = parseModule(ts)
+
+    if tree != 0 {
+        let maxDeps: i64  = 256
+        let qTrees: Ptr   = mem_alloc(maxDeps * 8)
+        let qFids: Ptr    = mem_alloc(maxDeps * 8)
+        let modCount: i64 = indexSummonedDeps(uri, tree, qTrees, qFids, maxDeps)
+
+        if diagCount() == 0 and modCount > 0 {
+            let beforeSema: i64 = diagCount()
+            typeCheckProgram(qTrees, qFids, modCount)
+            filterLspSemaDiags(beforeSema)
+        }
+
+        mut decl: CstNode = cstFirst(tree, 1)
+        while decl != 0 {
+            let declKind: i64 = cstKind(tree, decl)
+            mut skind: i64 = 0
+            mut compKind: i64 = 0
+            if declKind == NodeFnDecl {
+                skind = SymKindFn
+                compKind = CompKindFn
+            } else if declKind == NodeStructDecl {
+                skind = SymKindStruct
+                compKind = CompKindStruct
+            } else if declKind == NodeEnumDecl {
+                skind = SymKindEnum
+                compKind = CompKindEnum
+            } else if declKind == NodeSpecDecl {
+                skind = SymKindSpec
+                compKind = CompKindSpec
+            } else if declKind == NodeConstDecl {
+                skind = SymKindConst
+                compKind = CompKindConst
+            } else if declKind == NodeGlobalMut {
+                skind = SymKindVar
+                compKind = CompKindVar
+            } else if declKind == NodeAliasDecl {
+                skind = SymKindStruct
+                compKind = CompKindStruct
+            }
+
+            if skind != 0 {
+                let idNode: CstNode = findIdentChild(tree, decl)
+                if idNode != 0 {
+                    let tok: TokenId = cstTok(tree, idNode)
+                    let name: Ptr = internPtr(streamVal(ts, tok))
+                    if name != 0 {
+                        let off: i64 = spanOffset(streamSpan(ts, tok))
+                        let loc: DiagLoc = resolveDiagLoc(0, off)
+                        let line0: i64 = if loc.line > 0 { loc.line - 1 } else { 0 }
+                        let col0: i64  = if loc.col > 0 { loc.col - 1 } else { 0 }
+                        let sig: Ptr   = sliceLineAt(src, len, off)
+                        pushSym(name, skind, compKind, line0, col0, sig)
+                        if declKind == NodeFnDecl {
+                            let scopeEnd: i64 = findMaxLineInSubtree(tree, ts, decl, line0) + 1
+                            collectLocals(tree, ts, src, len, decl, line0, scopeEnd)
+                        }
+                    }
+                }
+            }
+            decl = cstNext(tree, decl)
+        }
+    }
+
+    let nToks: i64 = streamCount(ts)
+    mut inZeroAbi: bool = false
+    for ti of 0..nToks {
+        if streamKind(ts, ti) != TokIdent { continue }
+        let name: Ptr = internPtr(streamVal(ts, ti))
+        if name == 0 { continue }
+        if str_eq(name, "os_zero_abi_scope_begin") {
+            inZeroAbi = true
+        } else if str_eq(name, "os_zero_abi_scope_end") {
+            inZeroAbi = false
+        } else if str_eq(name, "syscall") {
+            capRawSyscalls += 1
+            if inZeroAbi and not capZeroAbiErr {
+                capZeroAbiErr = true
+                let loc: DiagLoc = resolveDiagLoc(0, spanOffset(streamSpan(ts, ti)))
+                capZeroAbiLine = if loc.line > 0 { loc.line - 1 } else { 0 }
+            }
+        } else if str_eq(name, "os_open") or str_eq(name, "os_open_write") or str_eq(name, "os_unlink") or
+                  str_eq(name, "os_stat_size") or str_eq(name, "read_whole_file") or str_eq(name, "write_whole_file") {
+            capMask |= CapBitFs
+            capOsCalls += 1
+        } else if str_eq(name, "os_write") or str_eq(name, "os_read") or
+                  str_eq(name, "put_str") or str_eq(name, "say") {
+            capMask |= CapBitStdio
+            capOsCalls += 1
+        } else if str_eq(name, "os_mmap") or str_eq(name, "os_munmap") {
+            capMask |= CapBitMem
+            capOsCalls += 1
+        } else if str_eq(name, "os_fork") or str_eq(name, "os_spawn_wait") or str_eq(name, "os_exit") {
+            capMask |= CapBitProc
+            capOsCalls += 1
+        }
+    }
+    return symCount
+}

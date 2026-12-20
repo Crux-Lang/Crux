@@ -1,0 +1,216 @@
+summon {
+    link {
+        elf64
+        elf32
+        pe32
+        pe32x86
+        macho
+        boot
+    }
+    codegen/targets {
+        aarch64
+        riscv64
+        wasm32/emit => wasm32
+        c99
+        i386
+        arm32
+        riscv32
+        thumb2
+    }
+    security
+}
+
+fn failCodegen(label: Ptr) -> ExitCode {
+    put_err("FAIL: ")
+    put_err(label)
+    put_err(" codegen error\n")
+    return ExitCodegen
+}
+
+fn writeOutBuf(out: Ptr, image: Ptr, len: ByteLen, mode: i64, label: Ptr) -> ExitCode {
+    if image == 0 or not write_whole_file(out, image, len, mode) {
+        put_err("FAIL: cannot write ")
+        put_err(label)
+        put_err(" output\n")
+        return ExitIo
+    }
+    return ExitOk
+}
+
+// Verify W^X, witness, and EIA seals on an ELF64 image before writing it to disk.
+share fn writeElf64(out: Ptr, image: Ptr, len: ByteLen, label: Ptr) -> ExitCode {
+    if image == 0 {
+        return ExitCodegen
+    }
+    if certifyElf64(image, len) != CertOk {
+        put_err("FAIL: ELF64 W^X security check failed\n")
+        return ExitSec
+    }
+    let w128: i64 = w128VerifyElfBuf(image, len)
+    if w128 != W128_OK {
+        put_err("FAIL: W128 ELF64/ISA verification failed: ")
+        put_err_int(w128)
+        put_err("\n")
+        return ExitSec
+    }
+    let eia: i64 = eiaVerifyContainer(image, len)
+    if eia != EIA_OK {
+        put_err("FAIL: UEIA v1 container verification failed: ")
+        put_err_int(eia)
+        put_err("\n")
+        return ExitEia
+    }
+    return writeOutBuf(out, image, len, FileModeExec, label)
+}
+
+share fn compileX64(release: bool) -> bool {
+    if release {
+        return compileReleaseX64Module()
+    }
+    return compileDevX64Module()
+}
+
+// Compile, verify, and link a 64-bit x86-64 ELF64 binary for `osKind`.
+fn buildX64Elf(out: Ptr, release: bool, wipesOk: bool, osKind: i64, label: Ptr) -> ExitCode {
+    if not compileX64(release) {
+        return failCodegen("x86-64")
+    }
+    let sec: i64 = certifyIr(release, wipesOk)
+    if sec != CertOk {
+        put_err("FAIL: constant-time security check failed (code ")
+        put_err_int(sec)
+        put_err(")\n")
+        return ExitSec
+    }
+    let image: Ptr = linkElf64Os(ElfArchX64, osKind)
+    return writeElf64(out, image, elfOutLen, label)
+}
+
+// Dispatch 64-bit OS, Wasm, C99, and bare-metal boot targets.
+fn dispatch64Target(target: Ptr, out: Ptr, release: bool, wipesOk: bool) -> ExitCode {
+    if str_eq(target, "x86_64-linux-none") or str_eq(target, "x86_64-linux-s0") {
+        return buildX64Elf(out, release, wipesOk, ElfOsLinux, "ELF64")
+    }
+    if str_eq(target, "x86_64-freebsd-none") {
+        return buildX64Elf(out, release, wipesOk, ElfOsFreebsd, "FreeBSD ELF64")
+    }
+    if str_eq(target, "x86_64-openbsd-none") {
+        return buildX64Elf(out, release, wipesOk, ElfOsOpenbsd, "OpenBSD ELF64")
+    }
+    if str_eq(target, "aarch64-linux-none") or str_eq(target, "aarch64-android-none") {
+        if not compileA64Module() {
+            return failCodegen("AArch64")
+        }
+        let osKind: i64 = if str_eq(target, "aarch64-android-none") { ElfOsAndroid } else { ElfOsLinux }
+        return writeElf64(out, linkElf64Os(ElfArchArm64, osKind), elfOutLen, "AArch64 ELF64")
+    }
+    if str_eq(target, "riscv64-linux-none") {
+        if not compileRv64Module() {
+            return failCodegen("RISC-V 64")
+        }
+        return writeElf64(out, linkElf64(ElfArchRv64), elfOutLen, "RISC-V 64 ELF64")
+    }
+    if str_eq(target, "x86_64-windows-none") {
+        if not compileX64(release) {
+            return failCodegen("x86-64")
+        }
+        return writeOutBuf(out, linkPe32X64(), peOutLen, FileModeData, "PE32+ x86-64")
+    }
+    if str_eq(target, "aarch64-windows-none") {
+        if not compileA64Module() {
+            return failCodegen("AArch64")
+        }
+        return writeOutBuf(out, linkPe32Arm64(), peOutLen, FileModeData, "PE32+ ARM64")
+    }
+    if str_eq(target, "x86_64-uefi-none") or str_eq(target, "uefi-x64") {
+        if not compileX64(release) {
+            return failCodegen("x86-64")
+        }
+        return writeOutBuf(out, linkUefiX64(), peOutLen, FileModeData, "UEFI PE32+")
+    }
+    if str_eq(target, "x86_64-darwin-none") or str_eq(target, "x86_64-macos-none") or
+       str_eq(target, "aarch64-darwin-none") or str_eq(target, "aarch64-macos-none") {
+        let arm64: bool = str_eq(target, "aarch64-darwin-none") or str_eq(target, "aarch64-macos-none")
+        if not (if arm64 { compileA64Module() } else { compileX64(release) }) {
+            return failCodegen("macOS")
+        }
+        return writeOutBuf(out, linkMacho64(arm64), machoOutLen, FileModeExec, "Mach-O 64")
+    }
+    if str_eq(target, "aarch64-image-none") or str_eq(target, "arm64-image") {
+        if not compileA64Module() {
+            return failCodegen("AArch64")
+        }
+        return writeOutBuf(out, linkArm64Image(), bootOutLen, FileModeData, "ARM64 Image")
+    }
+    if str_eq(target, "riscv64-opensbi-none") or str_eq(target, "rv64-opensbi") {
+        if not compileRv64Module() {
+            return failCodegen("RISC-V 64")
+        }
+        return writeOutBuf(out, linkRv64Opensbi(), bootOutLen, FileModeData, "RV64 OpenSBI")
+    }
+    if str_eq(target, "wasm32-wasi") or str_eq(target, "wasm32-wasi-none") {
+        let wm: WasmOutput = emitWasmModule()
+        return writeOutBuf(out, wm.data, wm.len, FileModeData, "Wasm32 WASI")
+    }
+    if str_eq(target, "c99") or str_eq(target, "c99-posix-none") {
+        let c99: C99Output = emitC99Module()
+        return writeOutBuf(out, c99.data, c99.len, FileModeData, "C99")
+    }
+    return -1
+}
+
+fn dispatch32AndMcuTarget(target: Ptr, out: Ptr) -> ExitCode {
+    if str_eq(target, "i386-linux-none") {
+        if not compileI386Module() {
+            return failCodegen("i386")
+        }
+        return writeOutBuf(out, linkElf32(Elf32ArchI386), elf32OutLen, FileModeExec, "i386 ELF32")
+    }
+    if str_eq(target, "i386-multiboot-none") or str_eq(target, "multiboot-i386") {
+        if not compileI386Module() {
+            return failCodegen("i386")
+        }
+        return writeOutBuf(out, linkElf32(Elf32ArchMultiboot), elf32OutLen, FileModeData, "Multiboot1 ELF32")
+    }
+    if str_eq(target, "i386-windows-none") {
+        if not compileI386Module() {
+            return failCodegen("i386")
+        }
+        return writeOutBuf(out, linkPe32I386(), pe32OutLen, FileModeData, "PE32 i386")
+    }
+    if str_eq(target, "armv7-linux-none") {
+        if not compileArm32Module() {
+            return failCodegen("ARMv7")
+        }
+        return writeOutBuf(out, linkElf32(Elf32ArchArm32), elf32OutLen, FileModeExec, "ARMv7 ELF32")
+    }
+    if str_eq(target, "riscv32-linux-none") {
+        if not compileRv32Module() {
+            return failCodegen("RV32")
+        }
+        return writeOutBuf(out, linkElf32(Elf32ArchRv32), elf32OutLen, FileModeExec, "RV32 ELF32")
+    }
+    if str_eq(target, "thumbv7m-none-eabi") {
+        if not compileThumb2Module() {
+            return failCodegen("Thumb-2")
+        }
+        return writeOutBuf(out, linkElf32(Elf32ArchThumb2), elf32OutLen, FileModeData, "Thumb-2 ELF32")
+    }
+    return -1
+}
+
+share fn dispatchTargetBuild(target: Ptr, out: Ptr, release: bool, wipesOk: bool) -> ExitCode {
+    let rc64: ExitCode = dispatch64Target(target, out, release, wipesOk)
+    if rc64 >= 0 {
+        return rc64
+    }
+    let rc32: ExitCode = dispatch32AndMcuTarget(target, out)
+    if rc32 >= 0 {
+        return rc32
+    }
+    put_err("unsupported target: ")
+    put_err(target)
+    put_err(" (20 core targets: linux/android/macos/windows/bsd/uefi/")
+    put_err("multiboot/arm64-image/opensbi/thumbv7m/wasm32-wasi/c99)\n")
+    return ExitUsage
+}

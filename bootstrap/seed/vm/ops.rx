@@ -1,0 +1,161 @@
+summon {
+    core/bytes
+    seed {
+        lex/loader
+        parse/program
+        emit/common
+    }
+}
+
+// Stack VM bytecode instruction opcodes
+share enum VmOp {
+    Halt,
+    Push,
+    PushBig,
+    Pop,
+    Load,
+    Store,
+    GLoad,
+    GStore,
+    Neg,
+    Not,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Band,
+    Bor,
+    Bxor,
+    Shl,
+    Shr,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Jmp,
+    Jz,
+    Jnz,
+    Call,
+    Ret,
+    Load8,
+    Store8,
+    Load16,
+    Store16,
+    Load32,
+    Store32,
+    Load64,
+    Store64,
+    LoadWide,
+    StoreWide,
+    SayInt,
+    SayStr,
+    Syscall,
+    Norm,
+    CtSelect,
+}
+
+// VM execution and compiler capacity bounds
+share const VmMaxFuel: i64  = 40000000
+share const VmMemCap: i64   = 262144
+share const VmInsCap: i64   = 32768
+share const VmGlobCap: i64  = 512
+share const VmFnCap: i64    = 512
+share const VmLocCap: i64   = 256
+share const VmPatchCap: i64 = 4096
+share const VmStackCap: i64 = 8192
+share const VmLoopCap: i64  = 64
+share const VmBreakCap: i64 = 64
+
+// VM bytecode stream, linear memory, and compiler tables
+share mut vmCode: Ptr         = 0
+share mut vmCodeLen: i64      = 0
+share mut vmMem: Ptr          = 0
+share mut vmMemUsed: i64      = 4096
+share mut vmGlobs: Ptr        = 0
+share mut vmGlobVals: Ptr     = 0
+share mut vmGlobCount: i64    = 0
+share mut vmFns: Ptr          = 0
+share mut vmFnCount: i64      = 0
+share mut vmLocs: Ptr         = 0
+share mut vmLocCount: i64     = 0
+share mut vmLocMax: i64       = 0
+share mut vmRetTy: i64        = 0
+share mut vmLoopTop: Ptr      = 0
+share mut vmLoopBrk: Ptr      = 0
+share mut vmLoopBrkCount: Ptr = 0
+share mut vmLoopDepth: i64    = 0
+share mut vmPatches: Ptr      = 0
+share mut vmPatchCount: i64   = 0
+share mut vmErr: i64          = 0
+
+share fn vmEmit2(op: i64, lo: i64, hi: i64) -> i64 {
+    if vmCodeLen >= VmInsCap {
+        vmErr = 70
+        return 0
+    }
+    let at: i64 = vmCodeLen
+    let dst: Ptr = vmCode + at * 24
+    set64(dst + 0, op)
+    set64(dst + 8, lo)
+    set64(dst + 16, hi)
+    vmCodeLen += 1
+    return at
+}
+
+share fn vmEmit(op: i64, imm: i64) -> i64 {
+    return vmEmit2(op, imm, 0)
+}
+
+share fn vmPatch(at: i64, imm: i64) -> i64 {
+    if at < 0 or at >= vmCodeLen {
+        vmErr = 70
+        return 0
+    }
+    set64(vmCode + at * 24 + 8, imm)
+    return 0
+}
+
+// Bump-allocate 8-byte aligned slice in VM linear memory
+share fn vmAllocMem(bytes: ByteLen) -> i64 {
+    if bytes < 0 or bytes > VmMemCap {
+        vmErr = 70
+        return 0
+    }
+    let sz: i64 = alignUp(bytes, 8)
+    if sz < 0 or sz > VmMemCap - vmMemUsed {
+        vmErr = 70
+        return 0
+    }
+    let addr: i64 = vmMemUsed
+    vmMemUsed += sz
+    return addr
+}
+
+share fn vmFindLocal(name: Ptr, len: ByteLen) -> i64 {
+    mut idx: i64 = vmLocCount - 1
+    while idx >= 0 {
+        let slot: Ptr = vmLocs + idx * 40
+        if sameIdent(get64(slot), get64(slot + 8), name, len) { return idx }
+        idx -= 1
+    }
+    return -1
+}
+
+share fn vmFindGlobal(name: Ptr, len: ByteLen) -> i64 {
+    for i of 0..vmGlobCount {
+        let slot: Ptr = vmGlobs + i * 48
+        if sameIdent(get64(slot), get64(slot + 8), name, len) { return i }
+    }
+    return -1
+}
+
+share fn vmFindFn(name: Ptr, len: ByteLen) -> i64 {
+    for i of 0..vmFnCount {
+        let slot: Ptr = vmFns + i * 48
+        if sameIdent(get64(slot), get64(slot + 8), name, len) { return i }
+    }
+    return -1
+}

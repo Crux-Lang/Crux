@@ -1,0 +1,99 @@
+summon ./profile
+summon opt/analysis/liveness
+
+fn fuseNextReal(afterId: InstId) -> InstId {
+    mut cur: InstId = instNext(afterId)
+    while cur != 0 {
+        let op: i64 = instOp(cur)
+        if op != OpNop and op != OpIConst and op != OpFConst {
+            return cur
+        }
+        cur = instNext(cur)
+    }
+    return 0
+}
+
+// Alias a Load64 directly to a promoted alloca register when no store intervenes.
+share fn relTryAliasLoad(id: InstId, blk: BlockId, blockStart: BlockId) -> bool {
+    let addr: SsaRef = instA(id)
+    if refTag(addr) != RefTagInst {
+        return false
+    }
+    let allocaId: InstId = refIdx(addr)
+    let slotReg: i64 = get8(relSlotReg + allocaId)
+    let slotXmm: i64 = get8(relSlotXmm + allocaId)
+    if slotReg == RelNoReg and slotXmm == RelNoReg {
+        return false
+    }
+    let lastUse: i64 = get32(liveLastUse + id * 4)
+    if lastUse > get32(liveBlkEnd + (blk - blockStart) * 4) {
+        return false
+    }
+    mut scan: InstId = instNext(id)
+    mut scanPos: i64 = get32(liveDefPos + id * 4) + 1
+    while scan != 0 and scanPos <= lastUse {
+        if instOp(scan) == OpStore64 and refTag(instA(scan)) == RefTagInst and
+           refIdx(instA(scan)) == allocaId and scanPos < lastUse {
+            return false
+        }
+        scan = instNext(scan)
+        scanPos += 1
+    }
+    if slotReg != RelNoReg {
+        set8(relAliasReg + id, slotReg)
+    } else {
+        set8(relAliasXmm + id, slotXmm)
+    }
+    return true
+}
+
+share fn relTryFuseInst(id: InstId, op: i64, blk: BlockId, blockStart: BlockId, pinnedMask: i64) -> bool {
+    if op == OpLoad64 and relTryAliasLoad(id, blk, blockStart) {
+        return true
+    }
+    let nextReal: InstId = fuseNextReal(id)
+
+    if relIsCmpOp(op) and nextReal != 0 and instOp(nextReal) == OpBr and
+       instA(nextReal) == makeInstRef(id) and instUseCount(id) == 1 {
+        set8(relFusedSkip + id, 2)
+        return true
+    }
+
+    if op == OpMul and nextReal != 0 and instOp(nextReal) == OpAdd and
+       instA(nextReal) == makeInstRef(id) and instUseCount(id) == 1 and
+       relIsSmallImm(instB(id)) and relIsSmallImm(instB(nextReal)) {
+        let mulVal: i64 = instImm(refIdx(instB(id)))
+        if mulVal == 3 or mulVal == 5 or mulVal == 9 {
+            set8(relFusedSkip + id, 3)
+            return true
+        }
+    }
+
+    mut andReg: RegId = -1
+    if op == OpAnd {
+        andReg = relRefReg(instA(id))
+    }
+    if op == OpAnd and instUseCount(id) == 1 and relIsSmallImm(instB(id)) and
+       andReg >= 0 and (pinnedMask & (1 << andReg)) != 0 and nextReal != 0 and
+       (instOp(nextReal) == OpEq or instOp(nextReal) == OpNe) and
+       instA(nextReal) == makeInstRef(id) and relIsSmallImm(instB(nextReal)) and
+       instImm(refIdx(instB(nextReal))) == 0 and instUseCount(nextReal) == 1 {
+        mut scan: InstId = instNext(nextReal)
+        while scan != 0 {
+            if instOp(scan) == OpCtSelect and instC(scan) == makeInstRef(nextReal) {
+                set8(relFusedSkip + id, 4)
+                set8(relFusedSkip + nextReal, 4)
+                break
+            }
+            if instOp(scan) == OpStore64 {
+                break
+            }
+            scan = instNext(scan)
+        }
+        if get8(relFusedSkip + id) == 4 {
+            return true
+        }
+    }
+
+    return get8(relFusedSkip + id) == 4
+}

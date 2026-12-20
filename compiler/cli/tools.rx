@@ -1,0 +1,111 @@
+summon {
+    ./common
+    core/softfloat
+    bootstrap/rxd/selfcheck
+    bootstrap/verify/w128/attacks
+    diag/json
+    ./loader
+}
+
+share fn printUsage() {
+    put_str("usage:\n")
+    put_str("  crux version | selfcheck | --explain <CODE|category>\n")
+    put_str("  crux check [--json | --parallel <files...> | --save-cache <out.rxdb> <src.rx>] <file.rx>\n")
+    put_str("  crux build [--dev|--release|-O0|-O2] [--target=<t>] [--feature=<f>] [--json] -o <out> <src.rx>\n")
+    put_str("  crux compile --target=<target> <out> <src.rx>\n")
+    put_str("  crux summon <tree|why|audit|unused|conflicts|graph> [--format svg|dot] <entry.rx> [module]\n")
+    put_str("  crux boot --mode=full <compiler_dir> | --mode=fast (--lock=<lock.rxd> <bin> | <bin> <b3>)\n")
+    put_str("  crux selfhost <compiler_dir> | verify [--require-signed <pub> <sig>] <bin> | sign | keygen\n")
+    put_str("  crux verify-seal <bin> | relink <client> <prov> <out> | seal-cache <dir> <bin> | blake3 <file>\n")
+    put_str("  crux dwo <src.rx> <out.dwo> | lsp | check-rxd | rxd-compile | rxd-inspect\n")
+}
+
+share fn cmdSelfcheck() -> ExitCode {
+    if not rxdSelfcheck() {
+        put_err("FAIL: bootstrap rxdSelfcheck\n")
+        return ExitInternal
+    }
+    if w128Run12Attacks() != 12 {
+        put_err("FAIL: bootstrap w128 12-attack gate\n")
+        return ExitInternal
+    }
+    if w64Run10Attacks() != 10 {
+        put_err("FAIL: bootstrap w64 10-attack gate\n")
+        return ExitInternal
+    }
+
+    let val: Float64Bits = f64ParseDec("1.5", 3)
+    if f64Mul(val, val) != 0x4002000000000000 {
+        put_err("FAIL: softfloat mul\n")
+        return ExitInternal
+    }
+    if f64Div(F64One, f64FromI64(3)) != 0x3FD5555555555555 {
+        put_err("FAIL: softfloat div\n")
+        return ExitInternal
+    }
+
+    let text: Ptr = "        hello\nworld"
+    if skipSpacesWord(text, 0, 19) != 8 or findNewlineWord(text, 0, 19) != 13 {
+        put_err("FAIL: swar simd_scan\n")
+        return ExitInternal
+    }
+
+    resetDiags()
+    let sample: Ptr = "let x: i64 = 1\n"
+    registerDiagFile(0, "selfcheck.rx", sample, str_len(sample))
+    emitDiag("E-TYP-001", ExitSema, packSpan(0, 13, 1), "type mismatch", "expected i64", "x", 1)
+    let json: Ptr = formatDiags(true)
+    if json == 0 or diagOutLen <= 0 or not hasDiagErrors() {
+        put_err("FAIL: diag json\n")
+        return ExitInternal
+    }
+    detachDiags()
+
+    put_str("crux selfcheck ok (bootstrap=linked rxd=v1 w128=12/12 w64=10/10 softfloat=ieee754 swar=ok)\n")
+    return ExitOk
+}
+
+share fn cmdExplain(code: Ptr) -> ExitCode {
+    let text: Ptr = explainDiagText(code)
+    if text == 0 {
+        put_err("unknown diagnostic code: ")
+        put_err(code)
+        put_err("\n")
+        return ExitFail
+    }
+    os_write(1, text, diagOutLen)
+    return ExitOk
+}
+
+// Lex and parse a single source file and print token/CST counts
+share fn cmdParseCheck(path: Ptr, interp: bool) -> ExitCode {
+    resetDiags()
+    resetLoader(dirOf(path))
+
+    let id: FileId = loadSource(path)
+    if id < 0 {
+        put_err("FAIL: cannot read source file: ")
+        put_err(path)
+        put_err("\n")
+        return ExitIo
+    }
+
+    let tokens: Ptr = lexSource(id, sourceBuf(id), sourceLen(id), interp)
+    let tree: Ptr   = parseModule(tokens)
+    if hasDiagErrors() {
+        let report: Ptr = formatDiags(false)
+        os_write(2, report, diagOutLen)
+        return ExitParse
+    }
+
+    put_str("parse ok: ")
+    put_str(path)
+    put_str(" tokens=")
+    put_int(streamCount(tokens))
+    put_str(" cst_nodes=")
+    put_int(cstCount(tree))
+    put_str(" items=")
+    put_int(cstChildCount(tree, 1))
+    put_str("\n")
+    return ExitOk
+}

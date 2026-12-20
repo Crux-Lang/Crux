@@ -1,0 +1,49 @@
+// Build driver (`dev`, `release`, `build`, `compile`) from source to any of the 22 targets
+
+summon {
+    ./check
+    ssa/lower/module
+    ssa/verify
+    ./targets
+}
+
+share fn lowerToIr(src: Ptr, json: bool) -> ExitCode {
+    let status: ExitCode = checkProgram(src, json)
+    if status != ExitOk {
+        return status
+    }
+
+    lowerProgram()
+
+    let err: i64 = verifyIrModule()
+    if err != 0 {
+        put_err("FAIL: IR verification error: ")
+        put_err_int(err)
+        put_err("\n")
+        return ExitInternal
+    }
+    if irEntryFn < 0 {
+        emitDiag(
+            "E-LNK-001", ExitCodegen, packSpan(0, 0, 1), "missing entry point 'main'", "define 'fn main() -> i64'", 0, 0
+        )
+        let report: Ptr = formatDiags(json)
+        os_write(2, report, diagOutLen)
+        return ExitCodegen
+    }
+    return ExitOk
+}
+
+share fn cmdBuild(target: Ptr, out: Ptr, src: Ptr, json: bool, release: bool) -> ExitCode {
+    setCompileTarget(target)
+    let status: ExitCode = lowerToIr(src, json)
+    if status != ExitOk {
+        return status
+    }
+
+    mut wipesOk: bool = true
+    if release {
+        let stats: OptStats = runReleaseOptPipeline()
+        wipesOk = stats.wipesAfter == stats.wipesBefore
+    }
+    return dispatchTargetBuild(target, out, release, wipesOk)
+}

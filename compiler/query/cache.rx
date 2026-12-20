@@ -1,0 +1,47 @@
+summon ./db
+summon bootstrap/rxd/compile
+
+fn setRec(recs: Ptr, idx: i64, key: Ptr, kind: i64, val: i64, len: ByteLen) {
+    let base: Ptr = recs + idx * 32
+    set64(base + 0, key)
+    set64(base + 8, kind)
+    set64(base + 16, val)
+    set64(base + 24, len)
+}
+
+share fn exportCachePlate() -> RxdPlate {
+    mut live: i64 = 0
+    for id of 0..queryFiles {
+        if filePresent(id) { live += 1 }
+    }
+    let blobLen: ByteLen = live * 64
+    let blob: Ptr = if blobLen > 0 { mem_alloc(blobLen) } else { "" }
+    mut off: i64 = 0
+    for id of 0..queryFiles {
+        if not filePresent(id) { continue }
+        mem_copy(blob + off, fileSrcHash(id), 32)
+        mem_copy(blob + off + 32, fileSkelHash(id), 32)
+        off += 64
+    }
+
+    let recs: Ptr = mem_alloc(4 * 32)
+    setRec(recs, 0, "schema",     RxdKind.Str,  "crux.qdb.v1", 11)
+    setRec(recs, 1, "rev",        RxdKind.I64,  queryRev,      0)
+    setRec(recs, 2, "file_count", RxdKind.I64,  live,          0)
+    setRec(recs, 3, "digests",    RxdKind.Blob, blob,          blobLen)
+    let plate: RxdPlate = buildFlatPlate(recs, 4, 0)
+    if plate == 0 or verifyPlate(plate, rxdOutLen) != RxdOk { return 0 }
+    return plate
+}
+
+share fn verifyCachePlate(plate: RxdPlate, len: ByteLen) -> i64 {
+    if plate == 0 or verifyPlate(plate, len) != RxdOk { return -1 }
+    let schema: Ptr = plateFindRoot(plate, "schema")
+    if schema == 0 or slotKind(schema) != RxdKind.Str { return -1 }
+    if slotLen(schema) != 11 or not mem_eq(slotPtr(plate, schema), "crux.qdb.v1", 11) {
+        return -1
+    }
+    let files: Ptr = plateFindRoot(plate, "file_count")
+    if files == 0 or slotKind(files) != RxdKind.I64 { return -1 }
+    return slotInt(files)
+}

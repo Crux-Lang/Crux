@@ -1,0 +1,223 @@
+summon ./ops
+
+share fn vmSetInt(dst: Ptr, val: i64, signExt: i64) -> i64 {
+    set64(dst, val)
+    let fill: i64 = if signExt != 0 and val < 0 { -1 } else { 0 }
+    for i of 1..16 { set64(dst + i * 8, fill) }
+    return 0
+}
+
+share fn vmIsZero1024(ptr: Ptr) -> bool {
+    for i of 0..16 {
+        if get64(ptr + i * 8) != 0 { return false }
+    }
+    return true
+}
+
+share fn vmAdd1024(a: Ptr, b: Ptr) -> i64 {
+    mut carry: i64 = 0
+    for i of 0..16 {
+        let av: i64 = get64(a + i * 8)
+        let bv: i64 = get64(b + i * 8)
+        let s1: i64 = av + bv
+        let c1: i64 = if ult64(s1, av) { 1 } else { 0 }
+        let s2: i64 = s1 + carry
+        let c2: i64 = if ult64(s2, s1) { 1 } else { 0 }
+        set64(a + i * 8, s2)
+        carry = c1 + c2
+    }
+    return 0
+}
+
+share fn vmSub1024(a: Ptr, b: Ptr) -> i64 {
+    mut borrow: i64 = 0
+    for i of 0..16 {
+        let av: i64 = get64(a + i * 8)
+        let bv: i64 = get64(b + i * 8)
+        let d1: i64 = av - bv
+        let b1: i64 = if ult64(av, bv) { 1 } else { 0 }
+        let d2: i64 = d1 - borrow
+        let b2: i64 = if ult64(d1, borrow) { 1 } else { 0 }
+        set64(a + i * 8, d2)
+        borrow = b1 + b2
+    }
+    return 0
+}
+
+fn vmUmulHi(a: i64, b: i64) -> i64 {
+    let mask: i64 = 0xFFFFFFFF
+    let a0: i64 = a & mask
+    let a1: i64 = ushr64(a, 32)
+    let b0: i64 = b & mask
+    let b1: i64 = ushr64(b, 32)
+    let p00: i64 = a0 * b0
+    let p01: i64 = a0 * b1
+    let p10: i64 = a1 * b0
+    let p11: i64 = a1 * b1
+    let mid: i64 = ushr64(p00, 32) + (p01 & mask) + (p10 & mask)
+    return p11 + ushr64(p01, 32) + ushr64(p10, 32) + ushr64(mid, 32)
+}
+
+share fn vmMul1024(a: Ptr, b: Ptr, res: Ptr) -> i64 {
+    mem_zero(res, 128)
+    for i of 0..16 {
+        let ai: i64 = get64(a + i * 8)
+        if ai == 0 { continue }
+        mut j: i64 = 0
+        while i + j < 16 {
+            let bj: i64 = get64(b + j * 8)
+            if bj != 0 {
+                let plo: i64 = ai * bj
+                let phi: i64 = vmUmulHi(ai, bj)
+                mut k: i64 = i + j
+                let old: i64 = get64(res + k * 8)
+                let sum: i64 = old + plo
+                set64(res + k * 8, sum)
+                mut carry: i64 = if ult64(sum, old) { phi + 1 } else { phi }
+                k += 1
+                while carry != 0 and k < 16 {
+                    let prev: i64 = get64(res + k * 8)
+                    let next: i64 = prev + carry
+                    set64(res + k * 8, next)
+                    carry = if ult64(next, prev) { 1 } else { 0 }
+                    k += 1
+                }
+            }
+            j += 1
+        }
+    }
+    mem_copy(a, res, 128)
+    return 0
+}
+
+share fn vmCmp1024(a: Ptr, b: Ptr, signed: i64) -> i64 {
+    let ahi: i64 = get64(a + 120)
+    let bhi: i64 = get64(b + 120)
+    if ahi != bhi {
+        if signed == 1 { return if ahi < bhi { -1 } else { 1 } }
+        return if ult64(ahi, bhi) { -1 } else { 1 }
+    }
+    mut idx: i64 = 14
+    while idx >= 0 {
+        let av: i64 = get64(a + idx * 8)
+        let bv: i64 = get64(b + idx * 8)
+        if av != bv { return if ult64(av, bv) { -1 } else { 1 } }
+        idx -= 1
+    }
+    return 0
+}
+
+fn vmTopBit(ptr: Ptr) -> i64 {
+    mut idx: i64 = 15
+    while idx >= 0 {
+        let word: i64 = get64(ptr + idx * 8)
+        if word != 0 {
+            mut bit: i64 = 63
+            while bit > 0 {
+                if (ushr64(word, bit) & 1) != 0 { break }
+                bit -= 1
+            }
+            return idx * 64 + bit
+        }
+        idx -= 1
+    }
+    return -1
+}
+
+// Unsigned 1024-bit restoring division a / b -> (q, r)
+share fn vmUdivMod1024(a: Ptr, b: Ptr, q: Ptr, r: Ptr) -> bool {
+    if vmIsZero1024(b) { return false }
+    mem_zero(q, 128)
+    mem_zero(r, 128)
+    let top: i64 = vmTopBit(a)
+    if top < 0 { return true }
+
+    mut bit: i64 = top
+    while bit >= 0 {
+        let cout: i64 = ushr64(get64(r + 120), 63)
+        let abit: i64 = ushr64(get64(a + (bit >> 6) * 8), bit & 63) & 1
+        limbsShlIn(r, 1, abit)
+        if cout != 0 or vmCmp1024(r, b, 0) >= 0 {
+            vmSub1024(r, b)
+            let qi: i64 = bit >> 6
+            set64(q + qi * 8, get64(q + qi * 8) | (1 << (bit & 63)))
+        }
+        bit -= 1
+    }
+    return true
+}
+
+share fn vmShl1024(a: Ptr, cnt: i64) -> i64 {
+    let sh: i64 = cnt & 1023
+    if sh == 0 { return 0 }
+    let words: i64 = sh >> 6
+    let bits: i64 = sh & 63
+    mut idx: i64 = 15
+    while idx >= 0 {
+        let src: i64 = idx - words
+        if src < 0 {
+            set64(a + idx * 8, 0)
+        } else {
+            let lo: i64 = get64(a + src * 8)
+            if bits == 0 {
+                set64(a + idx * 8, lo)
+            } else {
+                let prev: i64 = if src > 0 { get64(a + (src - 1) * 8) } else { 0 }
+                set64(a + idx * 8, (lo << bits) | ushr64(prev, 64 - bits))
+            }
+        }
+        idx -= 1
+    }
+    return 0
+}
+
+share fn vmShr1024(a: Ptr, cnt: i64, signed: i64) -> i64 {
+    let sh: i64 = cnt & 1023
+    if sh == 0 { return 0 }
+    let words: i64 = sh >> 6
+    let bits: i64 = sh & 63
+    let fill: i64 = if signed == 1 and get64(a + 120) < 0 { -1 } else { 0 }
+
+    for idx of 0..16 {
+        let src: i64 = idx + words
+        if src > 15 {
+            set64(a + idx * 8, fill)
+        } else {
+            let lo: i64 = get64(a + src * 8)
+            if bits == 0 {
+                set64(a + idx * 8, lo)
+            } else {
+                let next: i64 = if src < 15 { get64(a + (src + 1) * 8) } else { fill }
+                set64(a + idx * 8, ushr64(lo, bits) | (next << (64 - bits)))
+            }
+        }
+    }
+    return 0
+}
+
+share fn vmPrintInt1024(ptr: Ptr, signed: bool, pbuf: Ptr, cur: Ptr, ten: Ptr, q: Ptr, rem: Ptr) -> i64 {
+    mem_copy(cur, ptr, 128)
+    mem_zero(ten, 128)
+    set64(ten, 10)
+    mut neg: bool = false
+    if signed and get64(cur + 120) < 0 {
+        neg = true
+        limbsNeg(cur)
+    }
+
+    mut idx: i64 = 383
+    set8(pbuf + idx, 10)
+    idx -= 1
+    while true {
+        vmUdivMod1024(cur, ten, q, rem)
+        set8(pbuf + idx, '0' + get64(rem))
+        idx -= 1
+        mem_copy(cur, q, 128)
+        if vmIsZero1024(cur) { break }
+    }
+    if neg {
+        set8(pbuf + idx, '-')
+        idx -= 1
+    }
+    return os_write(1, pbuf + idx + 1, 383 - idx)
+}

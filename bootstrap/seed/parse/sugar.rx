@@ -1,0 +1,191 @@
+summon ./match
+
+fn buildExclLoopStep(vn: Ptr, vl: ByteLen, sn: Ptr, sl: ByteLen, en: Ptr, el: ByteLen, body: AstNode) -> AstNode {
+    let incStmt: AstNode = makeAssign(vn, vl, makeBin(Tok.Plus, makeVar(vn, vl), makeInt(1)))
+    let ifInc: AstNode = makeIf(makeBin(Tok.Ne, makeVar(sn, sl), makeInt(0)), makeBlock(incStmt), 0)
+    let setStep: AstNode = makeAssign(sn, sl, makeInt(1))
+    let ifBrk: AstNode = makeIf(makeBin(Tok.Ge, makeVar(vn, vl), makeVar(en, el)), makeBlock(astNew(Ast.Break)), 0)
+    astSet(ifInc, AstNext, setStep)
+    astSet(setStep, AstNext, ifBrk)
+    astSet(ifBrk, AstNext, body)
+    return ifInc
+}
+
+fn buildInclLoopStep(vn: Ptr, vl: ByteLen, sn: Ptr, sl: ByteLen, en: Ptr, el: ByteLen, body: AstNode) -> AstNode {
+    let ifGe: AstNode = makeIf(makeBin(Tok.Ge, makeVar(vn, vl), makeVar(en, el)), makeBlock(astNew(Ast.Break)), 0)
+    let incStmt: AstNode = makeAssign(vn, vl, makeBin(Tok.Plus, makeVar(vn, vl), makeInt(1)))
+    astSet(ifGe, AstNext, incStmt)
+
+    let ifGt: AstNode = makeIf(makeBin(Tok.Gt, makeVar(vn, vl), makeVar(en, el)), makeBlock(astNew(Ast.Break)), 0)
+    let setStep: AstNode = makeAssign(sn, sl, makeInt(1))
+    astSet(ifGt, AstNext, setStep)
+
+    let ifStep: AstNode = makeIf(makeBin(Tok.Ne, makeVar(sn, sl), makeInt(0)), makeBlock(ifGe), makeBlock(ifGt))
+    astSet(ifStep, AstNext, body)
+    return ifStep
+}
+
+share fn parseForStmt() -> AstNode {
+    let vid: i64 = expectTok(Tok.Id)
+    let vn: Ptr = lexText(vid)
+    let vl: ByteLen = lexLen(vid)
+    expectTok(Tok.Of)
+    let startExpr: AstNode = parseExpr()
+    mut excl: bool = true
+    if matchTok(Tok.DotDotEq) { excl = false } else { expectTok(Tok.DotDot) }
+    let endExpr: AstNode = parseExpr()
+    let pre: AstNode = wrapPre(0)
+
+    if parseLoopDepth >= 64 {
+        parseFail("E-CAP-001", 70, curSpan(), 1, "loop nesting exceeds 64 levels", 0, 0, 0)
+        return 0
+    }
+    set64(parseLoopAfter + parseLoopDepth * 8, parseAfterCount)
+    parseLoopDepth += 1
+    let body: AstNode = parseBlock()
+    parseLoopDepth -= 1
+
+    let sn: Ptr = freshTempName()
+    let sl: ByteLen = freshLen
+    let en: Ptr = freshTempName()
+    let el: ByteLen = freshLen
+
+    let varLet: AstNode = makeLetMut(vn, vl, TyI64, startExpr, 1)
+    let endLet: AstNode = makeLet(en, el, TyI64, endExpr)
+    let stepLet: AstNode = makeLetMut(sn, sl, TyI64, makeInt(0), 1)
+
+    let whead: AstNode = if excl { buildExclLoopStep(vn, vl, sn, sl, en, el, body) } else { buildInclLoopStep(vn, vl, sn, sl, en, el, body) }
+    let lp: AstNode = astNew(Ast.While)
+    astSet(lp, AstA, makeInt(1))
+    astSet(lp, AstB, makeBlock(whead))
+
+    astSet(varLet, AstNext, endLet)
+    astSet(endLet, AstNext, stepLet)
+    astSet(stepLet, AstNext, lp)
+    return makeBlock(appendStmt(pre, varLet))
+}
+
+// Build constant-time byte-zeroing loop block
+share fn makeZeroLoop(ptrExpr: AstNode, lenExpr: AstNode) -> AstNode {
+    let pn: Ptr = freshTempName()
+    let pl: ByteLen = freshLen
+    let nn: Ptr = freshTempName()
+    let nl: ByteLen = freshLen
+    let idx: Ptr = freshTempName()
+    let il: ByteLen = freshLen
+
+    let s1: AstNode = makeLet(pn, pl, TyI64, ptrExpr)
+    let s2: AstNode = makeLet(nn, nl, TyI64, lenExpr)
+    let s3: AstNode = makeLetMut(idx, il, TyI64, makeInt(0), 1)
+
+    let addr: AstNode = makeBin(Tok.Plus, makeVar(pn, pl), makeVar(idx, il))
+    astSet(addr, AstNext, makeInt(0))
+    let store: AstNode = makeExprStmt(makeCall("store8", addr, 2))
+    let inc: AstNode = makeAssign(idx, il, makeBin(Tok.Plus, makeVar(idx, il), makeInt(1)))
+    astSet(store, AstNext, inc)
+
+    let lp: AstNode = astNew(Ast.While)
+    astSet(lp, AstA, makeBin(Tok.Lt, makeVar(idx, il), makeVar(nn, nl)))
+    astSet(lp, AstB, makeBlock(store))
+
+    astSet(s1, AstNext, s2)
+    astSet(s2, AstNext, s3)
+    astSet(s3, AstNext, lp)
+    return makeBlock(s1)
+}
+
+fn makeStoreField(pn: Ptr, pl: ByteLen, off: i64, val: AstNode) -> AstNode {
+    let dst: AstNode = if off == 0 { makeVar(pn, pl) } else { makeBin(Tok.Plus, makeVar(pn, pl), makeInt(off)) }
+    astSet(dst, AstNext, val)
+    return makeExprStmt(makeCall("store64", dst, 2))
+}
+
+// Build extent header initialization guard (if ptr != 0)
+fn buildExtentHeader(pn: Ptr, pl: ByteLen, cn: Ptr, cl: ByteLen, isSec: bool) -> AstNode {
+    let h0: AstNode = makeStoreField(pn, pl, 0, makeBin(Tok.Plus, makeVar(pn, pl), makeInt(64)))
+    let h1: AstNode = makeStoreField(pn, pl, 8, makeInt(0))
+    let h2: AstNode = makeStoreField(pn, pl, 16, makeVar(cn, cl))
+    let h3: AstNode = makeStoreField(pn, pl, 24, makeInt(if isSec { 1 } else { 0 }))
+    let h4: AstNode = makeStoreField(pn, pl, 32, makeBin(Tok.Plus, makeVar(cn, cl), makeInt(64)))
+    astSet(h0, AstNext, h1)
+    astSet(h1, AstNext, h2)
+    astSet(h2, AstNext, h3)
+    astSet(h3, AstNext, h4)
+    return makeIf(makeBin(Tok.Ne, makeVar(pn, pl), makeInt(0)), makeBlock(h0), 0)
+}
+
+fn buildExtentCleanup(pn: Ptr, pl: ByteLen, cn: Ptr, cl: ByteLen, isSec: bool) -> AstNode {
+    let total: AstNode = makeBin(Tok.Plus, makeVar(cn, cl), makeInt(64))
+    let arg0: AstNode = makeVar(pn, pl)
+    astSet(arg0, AstNext, total)
+    let unmap: AstNode = makeExprStmt(makeCall("os_mem_free", arg0, 2))
+
+    mut inner: AstNode = unmap
+    if isSec {
+        let wipe: AstNode = makeZeroLoop(makeVar(pn, pl), makeBin(Tok.Plus, makeVar(cn, cl), makeInt(64)))
+        astSet(wipe, AstNext, unmap)
+        inner = makeBlock(wipe)
+    }
+    return makeIf(makeBin(Tok.Ne, makeVar(pn, pl), makeInt(0)), inner, 0)
+}
+
+fn parseWithExtent(isSec: bool) -> AstNode {
+    let eid: i64 = expectTok(Tok.Id)
+    let en: Ptr = lexText(eid)
+    let el: ByteLen = lexLen(eid)
+
+    mut capExpr: AstNode = makeInt(65536)
+    if matchTok(Tok.LParen) {
+        if peekTok() == Tok.Id and word_eq(lexText(parsePos), 0, lexLen(parsePos), "cap") and lexKind(parsePos + 1) == Tok.Colon {
+            parsePos += 2
+        }
+        capExpr = parseExpr()
+        expectTok(Tok.RParen)
+    }
+
+    let cn: Ptr = freshTempName()
+    let cl: ByteLen = freshLen
+    let sCap: AstNode = makeLet(cn, cl, TyI64, capExpr)
+
+    let pn: Ptr = freshTempName()
+    let pl: ByteLen = freshLen
+    let mapSize: AstNode = makeBin(Tok.Plus, makeVar(cn, cl), makeInt(64))
+    let sRaw: AstNode = makeLet(pn, pl, TyI64, makeCall("os_mem_alloc_rw", mapSize, 1))
+    let extTy: i64 = if isSec { TyI64 | TySecretBit } else { TyI64 }
+    let sExt: AstNode = makeLet(en, el, extTy, makeVar(pn, pl))
+    let sHdr: AstNode = buildExtentHeader(pn, pl, cn, cl, isSec)
+    let clean: AstNode = buildExtentCleanup(pn, pl, cn, cl, isSec)
+
+    if parseAfterCount >= 64 {
+        parseFail("E-CAP-001", 70, curSpan(), 1, "active 'after'/'with extent' cleanup stack overflow (max 64)", 0, 0, 0)
+        return 0
+    }
+    set64(parseAfterBuf + parseAfterCount * 8, clean)
+    parseAfterCount += 1
+    let body: AstNode = parseBlock()
+    parseAfterCount -= 1
+
+    astSet(sCap, AstNext, sRaw)
+    astSet(sRaw, AstNext, sExt)
+    astSet(sExt, AstNext, sHdr)
+    astSet(sHdr, AstNext, body)
+    astSet(body, AstNext, cloneNode(clean))
+    return makeBlock(sCap)
+}
+
+share fn parseWithStmt() -> AstNode {
+    mut isSec: bool = false
+    if peekTok() == Tok.Secret and lexKind(parsePos + 1) == Tok.Extent {
+        parsePos += 1
+        isSec = true
+    }
+    if matchTok(Tok.Extent) { return parseWithExtent(isSec) }
+
+    let id: i64 = expectTok(Tok.Id)
+    expectTok(Tok.Assign)
+    let val: AstNode = parseExpr()
+    let body: AstNode = parseBlock()
+    let bind: AstNode = makeLet(lexText(id), lexLen(id), TyI64, val)
+    astSet(bind, AstNext, body)
+    return makeBlock(bind)
+}

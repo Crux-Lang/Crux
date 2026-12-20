@@ -1,0 +1,93 @@
+summon ./dom
+
+fn refIsSecret(ref: SsaRef) -> bool {
+    return refTag(ref) == RefTagInst and (instSec(refIdx(ref)) & SecFlagSecret) != 0
+}
+
+fn checkRefDom(ref: SsaRef, useBlk: BlockId, fnStart: BlockId, fnEnd: BlockId) -> bool {
+    if refTag(ref) != RefTagInst { return true }
+    let id: InstId = refIdx(ref)
+    if id <= 0 or id >= irInstCount { return false }
+    if instOp(id) == OpNop { return false }
+    let defBlk: BlockId = instBlock(id)
+    if defBlk < fnStart or defBlk >= fnEnd { return false }
+    return blockDominates(defBlk, useBlk)
+}
+
+fn verifyBlock(blkId: BlockId, fnStart: BlockId, fnEnd: BlockId) -> i64 {
+    let head: InstId = blockHead(blkId)
+    let tail: InstId = blockTail(blkId)
+    if head == 0 or tail == 0 { return 3 }
+    if not isTermOp(instOp(tail)) { return 4 }
+    let reach: bool = isBlockReachable(blkId)
+
+    mut cur: InstId = head
+    while cur != 0 {
+        let op: i64 = instOp(cur)
+        let nextId: InstId = instNext(cur)
+        if isTermOp(op) and nextId != 0 { return 5 }
+
+        if op == OpJmp {
+            let tgt: BlockId = instImm(cur)
+            if tgt < fnStart or tgt >= fnEnd { return 6 }
+        } else if op == OpBr {
+            let tb: BlockId = instB(cur)
+            let eb: BlockId = instC(cur)
+            if tb < fnStart or tb >= fnEnd or eb < fnStart or eb >= fnEnd { return 7 }
+            if refIsSecret(instA(cur)) { return 8 }
+            if reach and not checkRefDom(instA(cur), blkId, fnStart, fnEnd) { return 10 }
+        } else if op == OpPhi {
+            if reach {
+                let off: i64 = instA(cur)
+                let count: i64 = instB(cur)
+                for k of 0..count {
+                    let pblk: BlockId = irArgAt(off, k * 2)
+                    let pval: SsaRef = irArgAt(off, k * 2 + 1)
+                    if pblk < fnStart or pblk >= fnEnd { return 11 }
+                    if isBlockReachable(pblk) and not checkRefDom(pval, pblk, fnStart, fnEnd) { return 11 }
+                }
+            }
+        } else if op == OpCall or op == OpICall or op == OpSyscall {
+            if reach {
+                let off: i64 = instA(cur)
+                let count: i64 = instB(cur)
+                for k of 0..count {
+                    if not checkRefDom(irArgAt(off, k), blkId, fnStart, fnEnd) { return 10 }
+                }
+                if op == OpICall and not checkRefDom(instC(cur), blkId, fnStart, fnEnd) { return 10 }
+            }
+        } else if op == OpSDiv or op == OpSRem or op == OpUDiv or op == OpURem {
+            if refIsSecret(instA(cur)) or refIsSecret(instB(cur)) { return 9 }
+            if reach {
+                if not checkRefDom(instA(cur), blkId, fnStart, fnEnd) { return 10 }
+                if not checkRefDom(instB(cur), blkId, fnStart, fnEnd) { return 10 }
+            }
+        } else if op != OpNop and op != OpIConst and op != OpFConst and op != OpSConst and
+                  op != OpGAddr and op != OpFAddr and op != OpAlloca and op != OpTrap and op != OpErrFlag {
+            if reach {
+                if not checkRefDom(instA(cur), blkId, fnStart, fnEnd) { return 10 }
+                if not checkRefDom(instB(cur), blkId, fnStart, fnEnd) { return 10 }
+                if not checkRefDom(instC(cur), blkId, fnStart, fnEnd) { return 10 }
+            }
+        }
+        cur = nextId
+    }
+    return 0
+}
+
+// Verify every function and basic block in the lowered SSA module (0 == ok)
+share fn verifyIrModule() -> i64 {
+    if irFnCount <= 0 { return 1 }
+    for fnId of 0..irFnCount {
+        let start: BlockId = irFnBlockStart(fnId)
+        let count: i64 = irFnBlockCount(fnId)
+        if count <= 0 { return 2 }
+        let end: BlockId = start + count
+        buildDomTree(fnId)
+        for blkId of start..end {
+            let err: i64 = verifyBlock(blkId, start, end)
+            if err != 0 { return err }
+        }
+    }
+    return 0
+}

@@ -1,0 +1,95 @@
+summon ./relinksolve
+
+share mut relinkOutLen: i64 = 0
+
+share fn eiaRelinkFiles(clientPath: i64, provPath: i64, outPath: i64) -> i64 {
+    let cbuf: i64 = read_whole_file(clientPath)
+    let csz: i64 = io_last_len
+    let pbuf: i64 = read_whole_file(provPath)
+    let psz: i64 = io_last_len
+    if cbuf == 0 or pbuf == 0 { return EIA_ERR_IO }
+    let rc: i64 = eiaRelinkBuffers(cbuf, csz, pbuf, psz)
+    if rc != EIA_OK { return rc }
+    if not write_whole_file(outPath, eiaRelinkBuf, csz, 493) { return EIA_ERR_IO }
+    return EIA_OK
+}
+
+fn arWriteHdr(dst: i64, name: i64, msz: i64) -> i64 {
+    for i of 0..58 { set8(dst + i, ' ') }
+    mem_copy(dst + 0, name, str_len(name))
+    mem_copy(dst + 16, "0", 1)
+    mem_copy(dst + 28, "0", 1)
+    mem_copy(dst + 34, "0", 1)
+    mem_copy(dst + 40, "100644", 6)
+    let tmp: i64 = mem_alloc(16)
+    mut v: i64 = msz
+    mut d: i64 = 0
+    if v == 0 { set8(tmp, '0') d = 1 }
+    while v > 0 {
+        set8(tmp + d, '0' + (v % 10))
+        v = v / 10
+        d += 1
+    }
+    for k of 0..d { set8(dst + 48 + k, get8(tmp + d - 1 - k)) }
+    set8(dst + 58, 0x60)
+    set8(dst + 59, 0x0A)
+    return 0
+}
+
+share fn arBuildArchive(code: i64, clen: i64, eiaBuf: i64, elen: i64) -> i64 {
+    let cpad: i64 = clen + (clen & 1)
+    let epad: i64 = elen + (elen & 1)
+    let total: i64 = 8 + 60 + cpad + 60 + epad
+    let out: i64 = mem_alloc(total)
+    mem_zero(out, total)
+    mem_copy(out, "!<arch>\n", 8)
+    arWriteHdr(out + 8, "code/", clen)
+    mem_copy(out + 68, code, clen)
+    if (clen & 1) != 0 { set8(out + 68 + clen, 10) }
+    let epos: i64 = 68 + cpad
+    arWriteHdr(out + epos, ".eia/", elen)
+    mem_copy(out + epos + 60, eiaBuf, elen)
+    if (elen & 1) != 0 { set8(out + epos + 60 + elen, 10) }
+    if eiaSealContainer(out, total) != EIA_OK {
+        relinkOutLen = 0
+        return 0
+    }
+    relinkOutLen = total
+    return out
+}
+
+share fn eiaRunElfFile(path: i64) -> i64 {
+    let stBuf: i64 = mem_alloc(144)
+    mut fsz: i64 = os_stat_size(path, stBuf)
+    if fsz < 65536 { fsz = 65536 }
+    let scratch: i64 = extent_new(fsz * 2 + 262144)
+    if scratch == 0 { return EIA_ERR_IO }
+    let prev: i64 = extent_push_active(scratch)
+    after {
+        extent_pop_active(prev)
+        extent_free(scratch)
+    }
+
+    let buf: i64 = read_whole_file(path)
+    if buf == 0 { return EIA_ERR_IO }
+    let sz: i64 = io_last_len
+    if w128VerifyElfBuf(buf, sz) != W128_OK { return EIA_ERR_WX }
+    let vr: i64 = eiaVerifyContainer(buf, sz)
+    if vr != EIA_OK { return vr }
+
+    let fd: i64 = os_memfd_create("eia_run")
+    if fd < 0 { return EIA_ERR_IO }
+    after { os_close(fd) }
+    mut off: i64 = 0
+    while off < sz {
+        let w: i64 = os_write(fd, buf + off, sz - off)
+        if w <= 0 { return EIA_ERR_IO }
+        off += w
+    }
+    os_memfd_seal(fd)
+    os_membarrier_sync_core()
+    let av: i64 = mem_alloc(16)
+    set64(av + 0, path)
+    set64(av + 8, 0)
+    return os_fexec_wait(fd, av)
+}

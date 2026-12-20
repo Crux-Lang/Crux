@@ -1,0 +1,209 @@
+summon ./state
+summon ./wide
+
+const OptValueOffset: i64 = 8
+
+share fn lowerCoalesceExpr(tree: Ptr, node: CstNode) -> SsaRef {
+    let optPtr: SsaRef = lowerExpr(tree, cstNthChild(tree, node, 0))
+    let optTy: TypeId = stripSecType(lowerLastType)
+    let innerTy: TypeId = if typeKind(optTy) == KindOpt { typeP1(optTy) } else { TyI64 }
+
+    let resSlot: SsaRef = emitAlloca(8)
+    let tag: SsaRef = emitLoad64(optPtr)
+    let someBlk: BlockId = newIrBlock()
+    let noneBlk: BlockId = newIrBlock()
+    let doneBlk: BlockId = newIrBlock()
+    emitBranch(tag, someBlk, noneBlk)
+
+    setIrBlock(someBlk)
+    let payloadAddr: SsaRef = emitAddOffset(optPtr, OptValueOffset)
+    let payload: SsaRef = if isInlineAggregate(innerTy) or isWideType(innerTy) {
+        payloadAddr
+    } else {
+        emitLoad64Typed(payloadAddr, innerTy, SecFlagNone)
+    }
+    emitStore64(resSlot, payload)
+    emitJump(doneBlk)
+
+    setIrBlock(noneBlk)
+    let fallback: SsaRef = lowerExpr(tree, cstNthChild(tree, node, 1))
+    emitStore64(resSlot, fallback)
+    emitJump(doneBlk)
+
+    setIrBlock(doneBlk)
+    lowerLastType = innerTy
+    return emitLoad64Typed(resSlot, innerTy, SecFlagNone)
+}
+
+share fn lowerTryExpr(tree: Ptr, node: CstNode) -> SsaRef {
+    let val: SsaRef = lowerExpr(tree, cstFirst(tree, node))
+    let valTy: TypeId = lowerLastType
+    let errFlag: SsaRef = emitLoad64(lowerErrFlagSlot)
+
+    let failBlk: BlockId = newIrBlock()
+    let okBlk: BlockId = newIrBlock()
+    emitBranch(errFlag, failBlk, okBlk)
+
+    setIrBlock(failBlk)
+    let errVal: SsaRef = emitLoad64(lowerErrValSlot)
+    emitCleanupsDownTo(0, true)
+    emitIr(OpRetErr, SecFlagNone, TyVoid, errVal, RefNone, RefNone, 0)
+
+    setIrBlock(okBlk)
+    let base: TypeId = stripSecType(valTy)
+    lowerLastType = if typeKind(base) == KindFallible { typeP1(base) } else { valTy }
+    return val
+}
+
+share fn lowerCatchExpr(tree: Ptr, node: CstNode) -> SsaRef {
+    let tokens: Ptr = cstTokens(tree)
+    let resSlot: SsaRef = emitAlloca(8)
+    let okVal: SsaRef = lowerExpr(tree, cstNthChild(tree, node, 0))
+    let okTy: TypeId = lowerLastType
+    emitStore64(resSlot, okVal)
+
+    let errFlag: SsaRef = emitLoad64(lowerErrFlagSlot)
+    let catchBlk: BlockId = newIrBlock()
+    let doneBlk: BlockId = newIrBlock()
+    emitBranch(errFlag, catchBlk, doneBlk)
+
+    setIrBlock(catchBlk)
+    emitStore64(lowerErrFlagSlot, emitConstI64(0))
+
+    let count: i64 = cstChildCount(tree, node)
+    mut fbVal: SsaRef = RefNone
+    if count >= 3 {
+        let savedLocs: i64 = lowerLocalCount
+        let errVal: SsaRef = emitLoad64(lowerErrValSlot)
+        let errSlot: SsaRef = emitAlloca(8)
+        emitStore64(errSlot, errVal)
+        let errName: InternId = streamVal(tokens, cstTok(tree, cstNthChild(tree, node, 1)))
+        addLowerLocal(errName, errSlot, TyI64)
+        fbVal = lowerBlock(tree, cstNthChild(tree, node, 2))
+        lowerLocalCount = savedLocs
+    } else {
+        let fbNode: CstNode = cstNthChild(tree, node, 1)
+        if cstKind(tree, fbNode) == NodeBlock { fbVal = lowerBlock(tree, fbNode) }
+        else { fbVal = lowerExpr(tree, fbNode) }
+    }
+    emitStore64(resSlot, fbVal)
+    emitJump(doneBlk)
+
+    setIrBlock(doneBlk)
+    let base: TypeId = stripSecType(okTy)
+    lowerLastType = if typeKind(base) == KindFallible { typeP1(base) } else { okTy }
+    return emitLoad64Typed(resSlot, lowerLastType, SecFlagNone)
+}
+
+share fn lowerFailExpr(tree: Ptr, node: CstNode) -> SsaRef {
+    let errVal: SsaRef = lowerExpr(tree, cstFirst(tree, node))
+    emitCleanupsDownTo(0, true)
+    emitIr(OpRetErr, SecFlagNone, TyVoid, errVal, RefNone, RefNone, 0)
+    lowerLastType = TyNever
+    return RefNone
+}
+
+fn matchNoneCmpName(tree: Ptr, cond: CstNode, wantEq: bool) -> InternId {
+    if cstKind(tree, cond) != NodeBinary { return 0 }
+    let tokens: Ptr = cstTokens(tree)
+    let op: i64 = streamKind(tokens, cstTok(tree, cond))
+    if wantEq and op != TokEqEq { return 0 }
+    if not wantEq and op != TokBangEq { return 0 }
+    let lhs: CstNode = cstNthChild(tree, cond, 0)
+    let rhs: CstNode = cstNthChild(tree, cond, 1)
+    if cstKind(tree, lhs) == NodeIdent and cstKind(tree, rhs) == NodeLitNone {
+        return streamVal(tokens, cstTok(tree, lhs))
+    }
+    if cstKind(tree, rhs) == NodeIdent and cstKind(tree, lhs) == NodeLitNone {
+        return streamVal(tokens, cstTok(tree, rhs))
+    }
+    return 0
+}
+
+share fn collectLowerNonNoneNames(tree: Ptr, cond: CstNode, out: Ptr, maxOut: i64) -> i64 {
+    if cstKind(tree, cond) == NodeBinary and streamKind(cstTokens(tree), cstTok(tree, cond)) == TokAnd {
+        let n1: i64 = collectLowerNonNoneNames(tree, cstNthChild(tree, cond, 0), out, maxOut)
+        return n1 + collectLowerNonNoneNames(tree, cstNthChild(tree, cond, 1), out + n1 * 8, maxOut - n1)
+    }
+    let name: InternId = matchNoneCmpName(tree, cond, false)
+    if name != 0 and maxOut > 0 {
+        set64(out, name)
+        return 1
+    }
+    return 0
+}
+
+share fn unboxNarrowedOptLocal(name: InternId) {
+    if name == 0 { return }
+    let locId: LocalId = findLowerLocal(name)
+    if locId < 0 { return }
+    let locTy: TypeId = lowerLocalType(locId)
+    let base: TypeId = stripSecType(locTy)
+    if typeKind(base) != KindOpt { return }
+    let innerTy: TypeId = withSecType(typeP1(base), typeSec(locTy))
+    let optPtr: SsaRef = emitLoad64(lowerLocalAddr(locId))
+    let payloadAddr: SsaRef = emitAddOffset(optPtr, OptValueOffset)
+    let payload: SsaRef = if isInlineAggregate(innerTy) or isWideType(innerTy) {
+        payloadAddr
+    } else {
+        emitLoad64Typed(payloadAddr, innerTy, secFlagsFromType(innerTy))
+    }
+    let unboxed: SsaRef = emitAlloca(8)
+    emitStore64Sec(unboxed, payload, secFlagsFromType(innerTy))
+    addLowerLocal(name, unboxed, innerTy)
+}
+
+share fn lowerIfExpr(tree: Ptr, node: CstNode) -> SsaRef {
+    let condNode: CstNode = cstNthChild(tree, node, 0)
+    let condVal: SsaRef = lowerExpr(tree, condNode)
+    let resSlot: SsaRef = emitAlloca(8)
+    let elseNode: CstNode = cstNthChild(tree, node, 2)
+
+    let nonNoneNames: Ptr = mem_alloc(8 * 8)
+    let nonNoneCount: i64 = collectLowerNonNoneNames(tree, condNode, nonNoneNames, 8)
+    let eqNoneName: InternId = matchNoneCmpName(tree, condNode, true)
+
+    let thenBlk: BlockId = newIrBlock()
+    let elseBlk: BlockId = newIrBlock()
+    let doneBlk: BlockId = if elseNode != 0 { newIrBlock() } else { elseBlk }
+    emitBranch(condVal, thenBlk, elseBlk)
+
+    setIrBlock(thenBlk)
+    let savedThenLocs: i64 = lowerLocalCount
+    for ni of 0..nonNoneCount {
+        unboxNarrowedOptLocal(get64(nonNoneNames + ni * 8))
+    }
+    let thenVal: SsaRef = lowerBlock(tree, cstNthChild(tree, node, 1))
+    let thenTy: TypeId = lowerLastType
+    lowerLocalCount = savedThenLocs
+    let thenDiverged: bool = blockIsTerminated(irCurBlk)
+    if not thenDiverged {
+        if not isNoneRef(thenVal) { emitStore64(resSlot, thenVal) }
+        emitJump(doneBlk)
+    }
+
+    if elseNode != 0 {
+        setIrBlock(elseBlk)
+        let savedElseLocs: i64 = lowerLocalCount
+        if eqNoneName != 0 {
+            unboxNarrowedOptLocal(eqNoneName)
+        }
+        let elseVal: SsaRef = if cstKind(tree, elseNode) == NodeBlock {
+            lowerBlock(tree, elseNode)
+        } else {
+            lowerExpr(tree, elseNode)
+        }
+        lowerLocalCount = savedElseLocs
+        if not blockIsTerminated(irCurBlk) {
+            if not isNoneRef(elseVal) { emitStore64(resSlot, elseVal) }
+            emitJump(doneBlk)
+        }
+    }
+
+    setIrBlock(doneBlk)
+    if elseNode == 0 and thenDiverged and eqNoneName != 0 {
+        unboxNarrowedOptLocal(eqNoneName)
+    }
+    lowerLastType = thenTy
+    return emitLoad64Typed(resSlot, thenTy, SecFlagNone)
+}

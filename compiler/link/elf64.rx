@@ -1,0 +1,132 @@
+summon ./elfhdr
+
+share mut elfOutLen: ByteLen = 0
+share mut elfLastTextVa: i64 = 0x401000
+
+// Write an OpenBSD `.note.openbsd.ident` ELF note (24 bytes) at `dst`.
+fn writeOpenbsdNote(dst: Ptr) -> i64 {
+    set32(dst + 0, 8)
+    set32(dst + 4, 4)
+    set32(dst + 8, 1)
+    mem_copy(dst + 12, "OpenBSD", 7)
+    set8(dst + 19, 0)
+    set32(dst + 20, 0)
+    return 24
+}
+
+// Link the current machine-code buffers into an ELF64 executable for `arch` and `osKind`.
+share fn linkElf64Os(arch: i64, osKind: i64) -> Ptr {
+    let isObsd: bool = osKind == ElfOsOpenbsd
+    let page: i64 = if osKind == ElfOsAndroid { 16384 } else { PageSize }
+    let osAbi: i64 = if osKind == ElfOsFreebsd { 9 } else if isObsd { 12 } else { 0 }
+    let phCount: i64 = if isObsd { 4 } else { PhdrCount }
+    let shCount: i64 = if isObsd { 9 } else { ShdrCount }
+    let hdrSize: i64 = ElfHdrSize + phCount * PhdrSize
+    let noteOff: i64 = if isObsd { elfAlign(hdrSize, 4) } else { 0 }
+    let roOff: i64 = if isObsd { elfAlign(noteOff + 24, 16) } else { elfAlign(hdrSize, 16) }
+    mut roLen: i64 = 8
+    if irRodataLen > 0 { roLen = irRodataLen }
+    let seg1Size: i64 = roOff + roLen
+    let textOff: i64  = elfAlign(seg1Size, page)
+    let textVa: i64   = BaseVaddr + textOff
+    elfLastTextVa = textVa
+    let textLen: i64  = mcLen
+    let dataOff: i64  = elfAlign(textOff + textLen, page)
+    let dataVa: i64   = BaseVaddr + dataOff
+    mut dataLen: i64 = 16
+    if irGlobCount > 0 { dataLen = irGlobCount * 8 }
+    let roVa: i64 = BaseVaddr + roOff
+
+    patchRelocs(arch, roVa, textVa, dataVa)
+    sealW64Hashes(textLen)
+
+    let eiaBlob: Ptr = emitIrContract(isaForArch(arch), 1, 0)
+    let eiaLen: i64  = eiaOutLen
+    let w64Off: i64  = elfAlign(dataOff + dataLen, 64)
+    let w64Len: i64  = mcW64Cnt * 64
+    let eiaOff: i64  = elfAlign(w64Off + w64Len, 16)
+    let sfOff: i64   = elfAlign(eiaOff + eiaLen, 8)
+
+    mut sfAbi: i64 = 3
+    if arch == ElfArchArm64 { sfAbi = 2 }
+    else if arch == ElfArchRv64 { sfAbi = 4 }
+    let sfCodeLen: i64 = if textLen > 0 { textLen } else { 16 }
+    let sfMeta: Ptr = mem_alloc(24)
+    set64(sfMeta + 0, 0)
+    set64(sfMeta + 8, sfCodeLen)
+    set64(sfMeta + 16, 8)
+    let sfBuf: Ptr   = mem_alloc(64)
+    let sfLen: i64   = emitSFrameV2(sfAbi, sfMeta, 1, textVa, BaseVaddr + sfOff, sfBuf)
+    let strOff: i64  = elfAlign(sfOff + sfLen, 8)
+    let strLen: i64  = if isObsd { 74 } else { 54 }
+    let shdrOff: i64 = elfAlign(strOff + strLen, 8)
+    let w128Off: i64 = shdrOff + shCount * ShdrSize
+    let total: i64   = w128Off + W128Size
+
+    let img: Ptr = mem_alloc(total)
+    mem_zero(img, total)
+    let layout: ElfLayout = ElfLayout {
+        arch:     arch,
+        osAbi:    osAbi,
+        page:     page,
+        phCount:  phCount,
+        shCount:  shCount,
+        textVa:   textVa,
+        shdrOff:  shdrOff,
+        seg1Size: seg1Size,
+        textOff:  textOff,
+        textLen:  textLen,
+        dataOff:  dataOff,
+        dataVa:   dataVa,
+        dataLen:  dataLen,
+        noteOff:  noteOff
+    }
+    writeHeadersOs(img, layout)
+    if isObsd { writeOpenbsdNote(img + noteOff) }
+
+    if irRodataLen > 0 { mem_copy(img + roOff, irRodataBuf, irRodataLen) }
+    if textLen > 0     { mem_copy(img + textOff, mcText, textLen) }
+    for i of 0..irGlobCount {
+        mut val: i64 = irGlobInitVal(i)
+        if irGlobIsString(i) { val = roVa + val }
+        set64(img + dataOff + i * 8, val)
+    }
+    if w64Len > 0 { mem_copy(img + w64Off, mcW64Buf, w64Len) }
+    if eiaLen > 0 { mem_copy(img + eiaOff, eiaBlob, eiaLen) }
+    mem_copy(img + sfOff, sfBuf, sfLen)
+
+    set8(img + strOff + 0, 0)
+    mem_copy(img + strOff + 1,  ".rodata",   8)
+    mem_copy(img + strOff + 9,  ".text",     6)
+    mem_copy(img + strOff + 15, ".data",     6)
+    mem_copy(img + strOff + 21, ".crux_w64", 10)
+    mem_copy(img + strOff + 31, ".eia",      5)
+    mem_copy(img + strOff + 36, ".sframe",   8)
+    mem_copy(img + strOff + 44, ".shstrtab", 10)
+    if isObsd { mem_copy(img + strOff + 54, ".note.openbsd.ident", 20) }
+
+    writeShdr(img, shdrOff + 1 * ShdrSize, 1,  ShtProgbits,  ShfAlloc, roVa,   roOff,   roLen,   16)
+    writeShdr(img, shdrOff + 2 * ShdrSize, 9,  ShtProgbits,  ShfExec,  textVa, textOff, textLen, 16)
+    writeShdr(img, shdrOff + 3 * ShdrSize, 15, ShtProgbits,  ShfWrite, dataVa, dataOff, dataLen,  8)
+    writeShdr(img, shdrOff + 4 * ShdrSize, 21, SHT_CRUX_W64, 0,        0,      w64Off,  w64Len,  64)
+    writeShdr(img, shdrOff + 5 * ShdrSize, 31, ShtProgbits,  0,        0,      eiaOff,  eiaLen,  16)
+    writeShdr(img, shdrOff + 6 * ShdrSize, 36, ShtSframe,    0,        0,      sfOff,   sfLen,    8)
+    writeShdr(img, shdrOff + 7 * ShdrSize, 44, ShtStrtab,    0,        0,      strOff,  strLen,   1)
+    if isObsd {
+        writeShdr(img, shdrOff + 8 * ShdrSize, 54, ElfShtNote, ShfAlloc, BaseVaddr + noteOff, noteOff, 24, 4)
+    }
+
+    appendW128Footer(img, w128Off, hdrSize, seg1Size, textOff, textLen)
+    elfOutLen = total
+    return img
+}
+
+// Link a Linux ELF64 executable for `arch`.
+share fn linkElf64(arch: i64) -> Ptr {
+    return linkElf64Os(arch, ElfOsLinux)
+}
+
+// Link an x86-64 Linux ELF64 executable.
+share fn linkElf64X64() -> Ptr {
+    return linkElf64Os(ElfArchX64, ElfOsLinux)
+}

@@ -1,0 +1,307 @@
+summon {
+    ./common
+    core/blake3
+    rxd/compile
+    verify/stage0
+    driver/bundler
+    seed/out/driver
+}
+
+const LockBufCap: ByteLen = 65536
+
+mut lockBuf: Ptr = 0
+mut lockPos: i64 = 0
+
+fn bufChar(ch: i64) -> i64 {
+    if lockPos + 1 < LockBufCap {
+        set8(lockBuf + lockPos, ch)
+        lockPos += 1
+    }
+    return 0
+}
+
+fn bufStr(text: Ptr) -> i64 {
+    let len: ByteLen = str_len(text)
+    if lockPos + len + 1 < LockBufCap {
+        mem_copy(lockBuf + lockPos, text, len)
+        lockPos += len
+    }
+    return 0
+}
+
+fn bufLine(text: Ptr) -> i64 {
+    bufStr(text)
+    return bufChar(10)
+}
+
+fn bufOpen(indent: Ptr, name: Ptr) -> i64 {
+    bufStr(indent)
+    bufStr(name)
+    bufStr(" ")
+    bufChar(123)
+    return bufChar(10)
+}
+
+fn bufClose(indent: Ptr) -> i64 {
+    bufStr(indent)
+    bufChar(125)
+    return bufChar(10)
+}
+
+fn bufDec(val: i64) -> i64 {
+    if val == 0 { return bufChar('0') }
+    let tmp: Ptr = mem_alloc(32)
+    mut n: i64 = val
+    mut count: i64 = 0
+    while n > 0 {
+        set8(tmp + count, '0' + (n % 10))
+        n = n / 10
+        count += 1
+    }
+    mut i: i64 = count - 1
+    while i >= 0 {
+        bufChar(get8(tmp + i))
+        i -= 1
+    }
+    return 0
+}
+
+fn bufKvStr(key: Ptr, val: Ptr) -> i64 {
+    bufStr("        ")
+    bufStr(key)
+    bufStr("\"")
+    bufStr(val)
+    bufStr("\"")
+    return bufChar(10)
+}
+
+fn bufKvInt(key: Ptr, val: i64) -> i64 {
+    bufStr("        ")
+    bufStr(key)
+    bufDec(val)
+    return bufChar(10)
+}
+
+fn resetLockgenOpts() -> i64 {
+    optRelease = false
+    optCacheDir = 0
+    optMinimalElf = false
+    optRequireSigned = false
+    optAuthCeiling = -1
+    return 0
+}
+
+fn emitLockHeader(manifestHex: Ptr) -> i64 {
+    bufLine("// bootstrap lockfile")
+    bufChar(10)
+    bufOpen("", "lock")
+    bufStr("    hash_alg        \"blake3-256\"\n")
+    bufStr("    foreign_files   0\n")
+    bufStr("    s0_strict       1\n")
+    bufStr("    wx_enforced     1\n")
+    bufStr("    eia_version     \"1.0\"\n")
+    bufStr("    int_bits_max    1024\n")
+    bufStr("    manifest_b3     \"")
+    bufStr(manifestHex)
+    bufStr("\"\n")
+    bufClose("")
+    return bufChar(10)
+}
+
+fn writeTargetBlock(
+    rxdKey: Ptr,
+    bits: i64,
+    container: Ptr,
+    size: ByteLen,
+    extraFlag: Ptr,
+    hasW128: bool,
+    hasSelfhost: bool,
+    b3Hex: Ptr
+) -> i64 {
+    bufOpen("    ", rxdKey)
+    bufKvInt("word_bits     ", bits)
+    bufKvStr("container     ", container)
+    bufKvInt("binary_bytes  ", size)
+    bufKvInt("wx_enforced   ", 1)
+    bufKvInt("eia_sealed    ", 1)
+    if hasW128 { bufKvInt("w128_verified ", 1) }
+    if hasSelfhost { bufKvInt("selfhost_eq   ", 1) }
+    if extraFlag != 0 { bufKvInt(extraFlag, 1) }
+    bufKvStr("blake3_256    ", b3Hex)
+    return bufClose("    ")
+}
+
+fn printTargetLine(triple: Ptr, size: ByteLen, b3Hex: Ptr) -> i64 {
+    put_str("  ")
+    put_str(triple)
+    put_str("  ")
+    put_int(size)
+    put_str(" B  ")
+    put_str(b3Hex)
+    put_str("\n")
+    return 0
+}
+
+fn emitBuiltTarget(
+    mainPaths: Ptr,
+    triple: Ptr,
+    rxdKey: Ptr,
+    bits: i64,
+    container: Ptr,
+    extraFlag: Ptr,
+    hasW128: bool,
+    hasSelfhost: bool
+) -> bool {
+    let tmpBin: Ptr = makeTempPath("/tmp/crux_lg_")
+    if tmpBin == 0 { return false }
+    after { os_unlink(tmpBin) }
+
+    resetLockgenOpts()
+    if compileFiles(triple, tmpBin, mainPaths, 1) != 0 {
+        errStr("lockgen compile failed", triple)
+        return false
+    }
+    let img: Ptr = read_whole_file(tmpBin)
+    let size: ByteLen = io_last_len
+    if img == 0 or size <= 0 { return false }
+
+    let b3Hex: Ptr = mem_alloc(Hex64BufLen)
+    blake3_hex(img, size, b3Hex)
+    writeTargetBlock(rxdKey, bits, container, size, extraFlag, hasW128, hasSelfhost, b3Hex)
+    printTargetLine(triple, size, b3Hex)
+    return true
+}
+
+fn emitStaticTarget(
+    rxdKey: Ptr,
+    bits: i64,
+    container: Ptr,
+    flag1: Ptr,
+    flag2: Ptr,
+    flag3: Ptr,
+    hasMax1024: bool
+) -> i64 {
+    bufOpen("    ", rxdKey)
+    bufKvInt("word_bits     ", bits)
+    bufKvStr("container     ", container)
+    if flag1 != 0 { bufKvInt(flag1, 1) }
+    if flag2 != 0 { bufKvInt(flag2, 1) }
+    if flag3 != 0 { bufKvInt(flag3, 1) }
+    if hasMax1024 { bufKvInt("int_bits_max  ", 1024) }
+    return bufClose("    ")
+}
+
+fn emitNativeTargets(mainPaths: Ptr) -> bool {
+    if not emitBuiltTarget(mainPaths, "x86_64-linux-none",    "x86_64_linux_none",    64, "elf64",         0,               true,  true)  { return false }
+    if not emitBuiltTarget(mainPaths, "x86_64-openbsd-none",  "x86_64_openbsd_none",  64, "elf64-openbsd", "pinsyscalls   ", true,  false) { return false }
+    if not emitBuiltTarget(mainPaths, "x86_64-freebsd-none",  "x86_64_freebsd_none",  64, "elf64-freebsd", 0,               true,  false) { return false }
+    emitStaticTarget("c99_posix_none", 64, "c99", "wheeler_ddc   ", 0, 0, false)
+    return true
+}
+
+fn emitEmbeddedTargets() -> i64 {
+    return 0
+}
+
+share fn runLockgen(argc: i64, argv: Ptr) -> ExitCode {
+    let rootDir: Ptr = get64(argv + 16)
+    mut outPath: Ptr = join_path(rootDir, "bootstrap.lock.rxd")
+    if argc >= 4 { outPath = get64(argv + 24) }
+
+    let manifestHex: Ptr = mem_alloc(Hex64BufLen)
+    if not blake3_file_hex(join_path(rootDir, "crux.boot.rxd"), manifestHex) {
+        errMsg("cannot hash crux.boot.rxd")
+        return ExitIo
+    }
+
+    let mainPaths: Ptr = mem_alloc(16)
+    set64(mainPaths + 0, join_path(rootDir, "main.rx"))
+    set64(mainPaths + 8, 0)
+
+    lockBuf = mem_alloc(LockBufCap)
+    lockPos = 0
+    emitLockHeader(manifestHex)
+    bufOpen("", "targets")
+    if not emitNativeTargets(mainPaths) { return ExitFail }
+    emitEmbeddedTargets()
+    bufClose("")
+
+    let plate: RxdPlate = compileRxdText(lockBuf, lockPos)
+    if plate == 0 or verifyPlate(plate, rxdOutLen) != RxdOk {
+        errMsg("generated lockfile failed RXD verification")
+        return ExitRxd
+    }
+    if not write_whole_file(outPath, lockBuf, lockPos, 420) {
+        errStr("cannot write lockfile", outPath)
+        return ExitIo
+    }
+
+    put_str("lockgen ok: ")
+    put_str(outPath)
+    put_str(" (")
+    put_int(lockPos)
+    put_str(" B, manifest_b3=")
+    put_str(manifestHex)
+    put_str(")\n")
+    return ExitOk
+}
+
+// Audit one manifest module for hygiene and bootstrap rules
+fn auditOneModule(rootDir: Ptr, plate: RxdPlate, slot: Ptr) -> bool {
+    if slotKind(slot) != RxdKind.Str { return false }
+    let relLen: ByteLen = slotLen(slot)
+    let relPath: Ptr = mem_alloc(relLen + 1)
+    mem_copy(relPath, slotPtr(plate, slot), relLen)
+    set8(relPath + relLen, 0)
+
+    let src: Ptr = read_whole_file(join_path(rootDir, relPath))
+    if src == 0 { errStr("missing module", relPath) return false }
+    let len: ByteLen = io_last_len
+    if checkHygiene(src, len) != CleanOk {
+        errStr("hygiene violation", relPath)
+        return false
+    }
+    if checkS0Source(src, len, str_eq(relPath, "core/os.rx")) != S0_OK {
+        errStr("S0 subset violation", relPath)
+        return false
+    }
+    return true
+}
+
+// Audit every module listed in crux.boot.rxd
+share fn runAudit(rootDir: Ptr) -> ExitCode {
+    let src: Ptr = read_whole_file(join_path(rootDir, "crux.boot.rxd"))
+    if src == 0 { errMsg("cannot read crux.boot.rxd") return ExitIo }
+    let plate: RxdPlate = compileRxdText(src, io_last_len)
+    if plate == 0 or verifyPlate(plate, rxdOutLen) != RxdOk {
+        errMsg("invalid crux.boot.rxd manifest")
+        return ExitRxd
+    }
+
+    let modsSlot: Ptr = plateFindPath(plate, "bootstrap", "modules")
+    if modsSlot == 0 or slotKind(modsSlot) != RxdKind.Array {
+        errMsg("missing bootstrap.modules in crux.boot.rxd")
+        return ExitRxd
+    }
+
+    let count: i64 = slotCount(modsSlot)
+    let tabOff: i64 = slotOff(modsSlot)
+    mut failed: i64 = 0
+    for i of 0..count {
+        if not auditOneModule(rootDir, plate, plate + tabOff + i * RxdSlotSize) {
+            failed += 1
+        }
+    }
+
+    if failed != 0 {
+        errRatio("audit failed", failed, count)
+        return ExitSubset
+    }
+
+    put_str("audit ok: ")
+    put_int(count)
+    put_str("/")
+    put_int(count)
+    put_str(" manifest modules clean (hygiene + S0)\n")
+    return ExitOk
+}

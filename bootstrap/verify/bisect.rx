@@ -1,0 +1,165 @@
+summon core/bytes
+summon core/blake3
+
+// Diff classification codes
+share const BISECT_CLASS_SAME: i64    = 0
+share const BISECT_CLASS_SIZE: i64    = 1
+share const BISECT_CLASS_HEADER: i64  = 2
+share const BISECT_CLASS_TEXT: i64    = 3
+share const BISECT_CLASS_RODATA: i64  = 4
+share const BISECT_CLASS_DATA: i64    = 5
+share const BISECT_CLASS_WITNESS: i64 = 6
+share const BISECT_CLASS_EIA: i64     = 7
+share const BISECT_CLASS_OTHER: i64   = 8
+
+// Bisect report record offsets (64 bytes)
+share const BISECT_OFF_CLASS: i64   = 0
+share const BISECT_OFF_FOFF: i64    = 8
+share const BISECT_OFF_SOFF: i64    = 16
+share const BISECT_OFF_VADDR: i64   = 24
+share const BISECT_OFF_BYTE_A: i64  = 32
+share const BISECT_OFF_BYTE_B: i64  = 40
+share const BISECT_OFF_NAME: i64    = 48
+share const BISECT_OFF_NAMELEN: i64 = 56
+share const BISECT_REPORT_BYTES: i64 = 64
+
+// Classify an ELF64 section name into a semantic determinism bucket
+fn classifySectionName(name: Ptr) -> i64 {
+    if name == 0 { return BISECT_CLASS_OTHER }
+    if str_eq(name, ".text") { return BISECT_CLASS_TEXT }
+    if str_eq(name, ".rodata") { return BISECT_CLASS_RODATA }
+    if str_eq(name, ".data") or str_eq(name, ".bss") { return BISECT_CLASS_DATA }
+    if str_eq(name, ".crux.w128") or str_eq(name, ".crux.w64") { return BISECT_CLASS_WITNESS }
+    if str_eq(name, ".crux.eia") { return BISECT_CLASS_EIA }
+    return BISECT_CLASS_OTHER
+}
+
+fn fillBisectReport(rep: Ptr, cls: i64, foff: i64, soff: i64, vaddr: i64, ba: i64, bb: i64, name: Ptr) -> i64 {
+    if rep == 0 { return cls }
+    set64(rep + BISECT_OFF_CLASS, cls)
+    set64(rep + BISECT_OFF_FOFF, foff)
+    set64(rep + BISECT_OFF_SOFF, soff)
+    set64(rep + BISECT_OFF_VADDR, vaddr)
+    set64(rep + BISECT_OFF_BYTE_A, ba)
+    set64(rep + BISECT_OFF_BYTE_B, bb)
+    set64(rep + BISECT_OFF_NAME, name)
+    if name != 0 { set64(rep + BISECT_OFF_NAMELEN, str_len(name)) }
+    else { set64(rep + BISECT_OFF_NAMELEN, 0) }
+    return cls
+}
+
+fn findFirstDiff(bufA: Ptr, bufB: Ptr, lo: i64, hi: i64) -> i64 {
+    for off of lo..hi {
+        if get8(bufA + off) != get8(bufB + off) { return off }
+    }
+    return -1
+}
+
+// Step 2 & 3: Compare ELF64 sections by BLAKE3 hash and localize exact offset + vaddr
+fn bisectElf64Sections(imgA: Ptr, lenA: ByteLen, imgB: Ptr, lenB: ByteLen, rep: Ptr) -> i64 {
+    let shoffA: i64   = get64(imgA + 40)
+    let shentA: i64   = get16(imgA + 58)
+    let shnumA: i64   = get16(imgA + 60)
+    let shstrIdx: i64 = get16(imgA + 62)
+    let shoffB: i64   = get64(imgB + 40)
+    let shnumB: i64   = get16(imgB + 60)
+    if shoffA <= 0 or shentA < 64 or shnumA <= 0 or shnumA != shnumB { return -1 }
+    if shoffA + shnumA * shentA > lenA or shoffB + shnumB * shentA > lenB { return -1 }
+
+    mut strTabOff: i64 = 0
+    mut strTabLen: i64 = 0
+    if shstrIdx >= 0 and shstrIdx < shnumA {
+        let sHdr: Ptr = imgA + shoffA + shstrIdx * shentA
+        strTabOff = get64(sHdr + 24)
+        strTabLen = get64(sHdr + 32)
+    }
+
+    let hashA: Ptr = mem_alloc(32)
+    let hashB: Ptr = mem_alloc(32)
+    for si of 0..shnumA {
+        let hA: Ptr = imgA + shoffA + si * shentA
+        let hB: Ptr = imgB + shoffB + si * shentA
+        let typA: i64 = get32(hA + 4)
+        let offA: i64 = get64(hA + 24)
+        let szA: i64  = get64(hA + 32)
+        let offB: i64 = get64(hB + 24)
+        let szB: i64  = get64(hB + 32)
+        let vaddr: i64 = get64(hA + 16)
+        if typA == 0 or typA == 8 or szA <= 0 { continue }
+        if offA + szA > lenA or offB + szB > lenB { continue }
+
+        let nameOff: i64 = get32(hA + 0)
+        mut secName: Ptr = "<section>"
+        if strTabOff > 0 and nameOff >= 0 and nameOff < strTabLen and strTabOff + nameOff < lenA {
+            secName = imgA + strTabOff + nameOff
+        }
+        let cls: i64 = classifySectionName(secName)
+
+        if szA != szB {
+            let minSz: i64 = if szA < szB { szA } else { szB }
+            mut rel: i64 = findFirstDiff(imgA + offA, imgB + offB, 0, minSz)
+            if rel < 0 { rel = minSz }
+            let ba: i64 = if rel < szA { get8(imgA + offA + rel) } else { -1 }
+            let bb: i64 = if rel < szB { get8(imgB + offB + rel) } else { -1 }
+            return fillBisectReport(rep, cls, offA + rel, rel, vaddr + rel, ba, bb, secName)
+        }
+
+        blake3_hash(imgA + offA, szA, hashA)
+        blake3_hash(imgB + offB, szB, hashB)
+        if not mem_eq(hashA, hashB, 32) {
+            let rel: i64 = findFirstDiff(imgA + offA, imgB + offB, 0, szA)
+            let ba: i64 = get8(imgA + offA + rel)
+            let bb: i64 = get8(imgB + offB + rel)
+            return fillBisectReport(rep, cls, offA + rel, rel, vaddr + rel, ba, bb, secName)
+        }
+    }
+    return -1
+}
+
+// Run 4-step ELF64 determinism bisection between two compiled images A and B
+share fn bisectElf64Diff(imgA: Ptr, lenA: ByteLen, imgB: Ptr, lenB: ByteLen, rep: Ptr) -> i64 {
+    if rep != 0 { mem_zero(rep, BISECT_REPORT_BYTES) }
+    if lenA == lenB and mem_eq(imgA, imgB, lenA) {
+        return fillBisectReport(rep, BISECT_CLASS_SAME, -1, -1, 0, 0, 0, "identical")
+    }
+
+    // Step 1: Check ELF64 header bytes [0..64)
+    let minLen: i64 = if lenA < lenB { lenA } else { lenB }
+    let hdrCap: i64 = if minLen < 64 { minLen } else { 64 }
+    let hdrDiff: i64 = findFirstDiff(imgA, imgB, 0, hdrCap)
+    if hdrDiff >= 0 {
+        return fillBisectReport(rep, BISECT_CLASS_HEADER, hdrDiff, hdrDiff, 0, get8(imgA + hdrDiff), get8(imgB + hdrDiff), "<elf64-header>")
+    }
+
+    // Steps 2 & 3: Section-by-section BLAKE3 scan and exact byte + vaddr localization
+    if minLen >= 64 and get32(imgA) == 0x464C457F and get32(imgB) == 0x464C457F {
+        let secRc: i64 = bisectElf64Sections(imgA, lenA, imgB, lenB, rep)
+        if secRc >= 0 { return secRc }
+    }
+
+    // Fallback: first raw byte diff or trailing size mismatch
+    let rawDiff: i64 = findFirstDiff(imgA, imgB, 0, minLen)
+    if rawDiff >= 0 {
+        return fillBisectReport(rep, BISECT_CLASS_OTHER, rawDiff, rawDiff, 0, get8(imgA + rawDiff), get8(imgB + rawDiff), "<file-body>")
+    }
+    return fillBisectReport(rep, BISECT_CLASS_SIZE, minLen, minLen, 0, lenA, lenB, "<file-size>")
+}
+
+share fn bisectPrintReport(rep: Ptr) -> i64 {
+    if rep == 0 { return 0 }
+    put_err("bisect[C2!=C3]: class=")
+    put_int(get64(rep + BISECT_OFF_CLASS))
+    put_err(" section=")
+    let name: Ptr = get64(rep + BISECT_OFF_NAME)
+    if name != 0 { put_err(name) } else { put_err("<unknown>") }
+    put_err(" file_off=")
+    put_int(get64(rep + BISECT_OFF_FOFF))
+    put_err(" vaddr=")
+    put_int(get64(rep + BISECT_OFF_VADDR))
+    put_err(" byteA=")
+    put_int(get64(rep + BISECT_OFF_BYTE_A))
+    put_err(" byteB=")
+    put_int(get64(rep + BISECT_OFF_BYTE_B))
+    put_err("\n")
+    return 0
+}

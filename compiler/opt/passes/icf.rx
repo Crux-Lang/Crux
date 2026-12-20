@@ -1,0 +1,194 @@
+summon opt/analysis/calls
+summon opt/cost
+summon opt/stats
+
+const MaxIcfFns: i64 = 8192
+
+share mut icfFnLive: Ptr  = 0
+share mut icfFnCanon: Ptr = 0
+
+share fn icfFnIsLive(fnId: FnId) -> bool {
+    if icfFnLive == 0 or fnId < 0 or fnId >= MaxIcfFns { return true }
+    return get8(icfFnLive + fnId) != 0
+}
+
+share fn icfCanonOf(fnId: FnId) -> FnId {
+    if icfFnCanon == 0 or fnId < 0 or fnId >= MaxIcfFns { return fnId }
+    return get64(icfFnCanon + fnId * 8)
+}
+
+fn normRef(ref: SsaRef, instStart: InstId) -> i64 {
+    let tag: i64 = refTag(ref)
+    if tag == RefTagInst { return (tag << 28) | ((refIdx(ref) - instStart) & 0x0FFFFFFF) }
+    return (tag << 28) | (refIdx(ref) & 0x0FFFFFFF)
+}
+
+// Serialize one function's normalized IR into a 128-bit BLAKE3 structural digest
+fn hashFnInitial(fnId: FnId, out16: Ptr) {
+    let bStart: BlockId = irFnBlockStart(fnId)
+    let bCount: i64 = irFnBlockCount(fnId)
+    let iStart: InstId = irFnInstStart(fnId)
+    let cap: i64 = 256 + irFnInstCount(fnId) * 48 + bCount * 8
+    let buf: Ptr = mem_alloc(cap)
+    set64(buf + 0, irFnParamCount(fnId))
+    set64(buf + 8, bCount)
+    set64(buf + 16, if irFnIsSecret(fnId) { 1 } else { 0 })
+    set64(buf + 24, if irFnRetF64(fnId) { 1 } else { 0 })
+    mut pos: i64 = 32
+
+    for blk of bStart..(bStart + bCount) {
+        if pos + 8 <= cap {
+            set64(buf + pos, -1)
+            pos += 8
+        }
+        mut id: InstId = blockHead(blk)
+        while id != 0 {
+            let op: i64 = instOp(id)
+            if op != OpNop and pos + 32 <= cap {
+                set8(buf + pos, op & 255)
+                set8(buf + pos + 1, instSec(id) & 255)
+                set16(buf + pos + 2, instType(id) & 0xFFFF)
+                mut na: i64 = normRef(instA(id), iStart)
+                mut nb: i64 = normRef(instB(id), iStart)
+                mut nc: i64 = normRef(instC(id), iStart)
+                mut ni: i64 = instImm(id)
+                if op == OpJmp {
+                    ni = ni - bStart
+                } else if op == OpBr {
+                    nb = instB(id) - bStart
+                    nc = instC(id) - bStart
+                } else if op == OpCall or op == OpICall or op == OpSyscall {
+                    let off: i64 = instA(id)
+                    let argc: i64 = instB(id)
+                    na = argc
+                    if op == OpCall { ni = 0 }
+                    mut argHash: i64 = 2166136261
+                    for k of 0..argc { argHash = (argHash ^ normRef(irArgAt(off, k), iStart)) * 16777619 }
+                    nb = argHash
+                } else if op == OpSConst and ni >= 8 and ni < irRodataLen {
+                    let slen: i64 = get64(irRodataBuf + ni - 8)
+                    mut strHash: i64 = slen * 1099511628211
+                    for k of 0..slen {
+                        if ni + k < irRodataLen { strHash = (strHash ^ get8(irRodataBuf + ni + k)) * 1099511628211 }
+                    }
+                    ni = strHash
+                }
+                set32(buf + pos + 4, na)
+                set32(buf + pos + 8, nb)
+                set32(buf + pos + 12, nc)
+                set64(buf + pos + 16, ni)
+                set64(buf + pos + 24, id - iStart)
+                pos += 32
+            }
+            id = instNext(id)
+        }
+    }
+    let full32: Ptr = mem_alloc(32)
+    blake3_hash(buf, pos, full32)
+    mem_copy(out16, full32, 16)
+}
+
+fn fnsStructurallyEq(fnA: FnId, fnB: FnId, hashes: Ptr) -> bool {
+    if irFnParamCount(fnA) != irFnParamCount(fnB) or irFnRetF64(fnA) != irFnRetF64(fnB) { return false }
+    let blkCount: i64 = irFnBlockCount(fnA)
+    if blkCount != irFnBlockCount(fnB) { return false }
+    let blkStartA: BlockId = irFnBlockStart(fnA)
+    let blkStartB: BlockId = irFnBlockStart(fnB)
+    let instStartA: InstId = irFnInstStart(fnA)
+    let instStartB: InstId = irFnInstStart(fnB)
+
+    for bi of 0..blkCount {
+        mut curA: InstId = blockHead(blkStartA + bi)
+        mut curB: InstId = blockHead(blkStartB + bi)
+        while curA != 0 or curB != 0 {
+            while curA != 0 and instOp(curA) == OpNop { curA = instNext(curA) }
+            while curB != 0 and instOp(curB) == OpNop { curB = instNext(curB) }
+            if curA == 0 or curB == 0 { return curA == 0 and curB == 0 }
+            let op: i64 = instOp(curA)
+            if op != instOp(curB) or instSec(curA) != instSec(curB) or instType(curA) != instType(curB) {
+                return false
+            }
+            if (curA - instStartA) != (curB - instStartB) { return false }
+            if op == OpJmp {
+                if (instImm(curA) - blkStartA) != (instImm(curB) - blkStartB) { return false }
+            } else if op == OpBr {
+                if normRef(instA(curA), instStartA) != normRef(instA(curB), instStartB) { return false }
+                if (instB(curA) - blkStartA) != (instB(curB) - blkStartB) or
+                   (instC(curA) - blkStartA) != (instC(curB) - blkStartB) {
+                    return false
+                }
+            } else if op == OpCall or op == OpICall or op == OpSyscall {
+                let argc: i64 = instB(curA)
+                if argc != instB(curB) { return false }
+                for k of 0..argc {
+                    if normRef(irArgAt(instA(curA), k), instStartA) !=
+                       normRef(irArgAt(instA(curB), k), instStartB) {
+                        return false
+                    }
+                }
+                if op == OpICall and normRef(instC(curA), instStartA) != normRef(instC(curB), instStartB) {
+                    return false
+                }
+                if op == OpCall {
+                    let tgtA: FnId = instImm(curA)
+                    let tgtB: FnId = instImm(curB)
+                    if tgtA != tgtB and
+                        (tgtA < 0 or tgtB < 0 or tgtA >= irFnCount or tgtB >= irFnCount or
+                            not mem_eq(hashes + tgtA * 16, hashes + tgtB * 16, 16)) {
+                        return false
+                    }
+                }
+            } else {
+                if normRef(instA(curA), instStartA) != normRef(instA(curB), instStartB) { return false }
+                if normRef(instB(curA), instStartA) != normRef(instB(curB), instStartB) { return false }
+                if normRef(instC(curA), instStartA) != normRef(instC(curB), instStartB) { return false }
+                if op == OpSConst {
+                    let strOffA: i64 = instImm(curA)
+                    let strOffB: i64 = instImm(curB)
+                    let strLenA: i64 = get64(irRodataBuf + strOffA - 8)
+                    if strLenA != get64(irRodataBuf + strOffB - 8) or
+                       not mem_eq(irRodataBuf + strOffA, irRodataBuf + strOffB, strLenA) {
+                        return false
+                    }
+                } else if instImm(curA) != instImm(curB) { return false }
+            }
+            curA = instNext(curA)
+            curB = instNext(curB)
+        }
+    }
+    return true
+}
+
+share fn runIcfPass(mut stats: OptStats) -> i64 {
+    stats.gcFns = 0
+    stats.icfMerged = 0
+    if irFnCount <= 0 or irFnCount > MaxIcfFns { return 0 }
+    if icfFnLive == 0 {
+        icfFnLive = mem_alloc(MaxIcfFns)
+        icfFnCanon = mem_alloc(MaxIcfFns * 8)
+    }
+    buildCallGraph()
+    for fid of 0..irFnCount {
+        set64(icfFnCanon + fid * 8, fid)
+        let live: bool = fnIsLive(fid)
+        set8(icfFnLive + fid, if live { 1 } else { 0 })
+        if not live { stats.gcFns += 1 }
+    }
+
+    let hashes: Ptr = mem_alloc(irFnCount * 16)
+    for fid of 0..irFnCount { hashFnInitial(fid, hashes + fid * 16) }
+    runBisimHash(irFnCount, hashes, cgEdgeOff, cgEdgeCount, cgEdgeDst)
+
+    for fid of 0..irFnCount {
+        if fid == irEntryFn or not fnIsLive(fid) or irFnIsSecret(fid) or fnIsAddrTaken(fid) { continue }
+        for prev of 0..fid {
+            if prev == irEntryFn or not fnIsLive(prev) or irFnIsSecret(prev) or fnIsAddrTaken(prev) { continue }
+            if mem_eq(hashes + prev * 16, hashes + fid * 16, 16) and fnsStructurallyEq(prev, fid, hashes) {
+                set64(icfFnCanon + fid * 8, get64(icfFnCanon + prev * 8))
+                stats.icfMerged += 1
+                break
+            }
+        }
+    }
+    return stats.icfMerged
+}

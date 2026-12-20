@@ -1,0 +1,506 @@
+summon ssa/builders
+summon codegen/mc
+
+share const ArmR0: i64  = 0
+share const ArmR1: i64  = 1
+share const ArmR2: i64  = 2
+share const ArmR3: i64  = 3
+share const ArmR4: i64  = 4
+share const ArmR5: i64  = 5
+share const ArmR7: i64  = 7
+share const ArmFp: i64  = 11
+share const ArmIp: i64  = 12
+share const ArmSp: i64  = 13
+share const ArmLr: i64  = 14
+
+share const ArmCondEq: i64 = 0
+share const ArmCondNe: i64 = 1
+share const ArmCondCc: i64 = 3
+share const ArmCondLs: i64 = 9
+share const ArmCondGe: i64 = 10
+share const ArmCondLt: i64 = 11
+share const ArmCondGt: i64 = 12
+share const ArmCondLe: i64 = 13
+share const ArmCondAl: i64 = 14
+
+share fn armW(insn: i64) { mcEmit4(insn & 0xFFFFFFFF) }
+
+share fn armMovImm32(rd: i64, val: i64) {
+    let lo: i64 = val & 0xFFFF
+    let hi: i64 = (val >> 16) & 0xFFFF
+    armW(0xE3000000 | ((lo & 0xF000) << 4) | (rd << 12) | (lo & 0x0FFF))
+    if hi != 0 {
+        armW(0xE3400000 | ((hi & 0xF000) << 4) | (rd << 12) | (hi & 0x0FFF))
+    }
+}
+
+// Basic register ALU instructions.
+share fn armMov(rd: i64, rm: i64)         { armW(0xE1A00000 | (rd << 12) | rm) }
+share fn armAdd(rd: i64, rn: i64, rm: i64) { armW(0xE0800000 | (rn << 16) | (rd << 12) | rm) }
+share fn armSub(rd: i64, rn: i64, rm: i64) { armW(0xE0400000 | (rn << 16) | (rd << 12) | rm) }
+share fn armMul(rd: i64, rm: i64, rs: i64) { armW(0xE0000090 | (rd << 16) | (rs << 8) | rm) }
+share fn armAnd(rd: i64, rn: i64, rm: i64) { armW(0xE0000000 | (rn << 16) | (rd << 12) | rm) }
+share fn armOrr(rd: i64, rn: i64, rm: i64) { armW(0xE1800000 | (rn << 16) | (rd << 12) | rm) }
+share fn armEor(rd: i64, rn: i64, rm: i64) { armW(0xE0200000 | (rn << 16) | (rd << 12) | rm) }
+share fn armMvn(rd: i64, rm: i64)          { armW(0xE1E00000 | (rd << 12) | rm) }
+share fn armCmp(rn: i64, rm: i64)          { armW(0xE1500000 | (rn << 16) | rm) }
+
+share fn armLoadFp(rd: i64, off: i64) {
+    if off >= 0 and off <= 4095 {
+        armW(0xE59B0000 | (rd << 12) | off)
+        return
+    }
+    if off < 0 and (-off) <= 4095 {
+        armW(0xE51B0000 | (rd << 12) | (-off))
+        return
+    }
+    armMovImm32(ArmIp, off)
+    armAdd(ArmIp, ArmFp, ArmIp)
+    armW(0xE59C0000 | (rd << 12))
+}
+
+share fn armStoreFp(off: i64, rs: i64) {
+    if off >= 0 and off <= 4095 {
+        armW(0xE58B0000 | (rs << 12) | off)
+        return
+    }
+    if off < 0 and (-off) <= 4095 {
+        armW(0xE50B0000 | (rs << 12) | (-off))
+        return
+    }
+    armMovImm32(ArmIp, off)
+    armAdd(ArmIp, ArmFp, ArmIp)
+    armW(0xE58C0000 | (rs << 12))
+}
+
+share fn armLeaFp(rd: i64, off: i64) {
+    armMovImm32(rd, off)
+    armAdd(rd, ArmFp, rd)
+}
+
+share fn armLoadRef(rd: i64, ref: SsaRef) {
+    let tag: i64 = refTag(ref)
+    if tag == RefTagNone {
+        armMovImm32(rd, 0)
+        return
+    }
+    if tag == RefTagParam {
+        let pIdx: i64 = refIdx(ref)
+        if pIdx < 4 {
+            armLoadFp(rd, -((pIdx + 1) * 4))
+            return
+        }
+        armLoadFp(rd, 8 + (pIdx - 4) * 4)
+        return
+    }
+    if tag == RefTagInst {
+        let id: InstId = refIdx(ref)
+        if instOp(id) == OpIConst {
+            armMovImm32(rd, instImm(id))
+            return
+        }
+        let off: i64 = mcSlotOffAt(id)
+        if off > 0 {
+            armLoadFp(rd, -off)
+            return
+        }
+    }
+    armMovImm32(rd, 0)
+}
+
+share fn armStoreInst(id: InstId, rs: i64) {
+    let off: i64 = mcSlotOffAt(id)
+    if off > 0 {
+        armStoreFp(-off, rs)
+        return
+    }
+}
+
+share fn armEmitStart(entryFn: FnId) {
+    let callOff: i64 = mcLen
+    armW(0xEB000000)
+    mcAddRel(McRelCall, callOff, entryFn)
+    armMovImm32(ArmR7, 248)
+    armW(0xEF000000)
+    armW(0xE7F001F0)
+}
+
+share const ArmLinuxWrite: i64 = 4
+share const ArmLinuxFork: i64  = 2
+share const ArmLinuxWait4: i64 = 114
+share const ArmLinuxExit: i64  = 248
+
+share fn armEmitCmp(id: InstId, a: SsaRef, b: SsaRef, cond: i64) {
+    armLoadRef(ArmR0, a)
+    armLoadRef(ArmR1, b)
+    armCmp(ArmR0, ArmR1)
+    armW(0xE3A00000)
+    armW((cond << 28) | 0x03A00001)
+    armStoreInst(id, ArmR0)
+}
+
+share fn armEmitDiv(id: InstId, op: i64, a: SsaRef, b: SsaRef) {
+    armLoadRef(ArmR0, a)
+    armLoadRef(ArmR1, b)
+    armW(0xE3510000)
+    armW(0x1A000000)
+    armW(0xE7F001F0)
+    if op == OpSDiv or op == OpSRem {
+        armW(0xE712F110)
+    } else {
+        armW(0xE732F110)
+    }
+    if op == OpSRem or op == OpURem {
+        armW(0xE0600192)
+        armStoreInst(id, ArmR0)
+        return
+    }
+    armStoreInst(id, ArmR2)
+}
+
+// Emit AAPCS direct or indirect call (`r0..r3` + stack args aligned to 8 bytes).
+share fn armEmitCall(id: InstId, op: i64, argsOff: i64, argc: i64, fnPtr: SsaRef, targetFn: FnId) {
+    let stackArgs: i64 = if argc > 4 { argc - 4 } else { 0 }
+    let padBytes: i64 = ((stackArgs * 4) + 7) & (-8)
+    if padBytes > 0 {
+        armMovImm32(ArmIp, padBytes)
+        armSub(ArmSp, ArmSp, ArmIp)
+    }
+    for si of 4..argc {
+        armLoadRef(ArmR0, irArgAt(argsOff, si))
+        let spOff: i64 = (si - 4) * 4
+        if spOff <= 4095 {
+            armW(0xE58D0000 | spOff)
+        } else {
+            armMovImm32(ArmIp, spOff)
+            armAdd(ArmIp, ArmSp, ArmIp)
+            armW(0xE58C0000)
+        }
+    }
+    let regArgs: i64 = if argc > 4 { 4 } else { argc }
+    for ri of 0..regArgs {
+        armLoadRef(ri, irArgAt(argsOff, ri))
+    }
+    if op == OpCall {
+        let callOff: i64 = mcLen
+        armW(0xEB000000)
+        mcAddRel(McRelCall, callOff, targetFn)
+    } else {
+        armLoadRef(ArmIp, fnPtr)
+        armW(0xE12FFF3C)
+    }
+    if padBytes > 0 {
+        armMovImm32(ArmIp, padBytes)
+        armAdd(ArmSp, ArmSp, ArmIp)
+    }
+    armStoreInst(id, ArmR0)
+}
+
+// Emit Linux ARM EABI `svc #0` syscall (translating x86-64 write=1 to ARM write=4).
+share fn armEmitSyscall(id: InstId, argsOff: i64, argc: i64) {
+    armW(0xE92D00F0)
+    if argc > 0 {
+        let nrRef: SsaRef = irArgAt(argsOff, 0)
+        if refTag(nrRef) == RefTagInst and instOp(refIdx(nrRef)) == OpIConst and instImm(refIdx(nrRef)) == 1 {
+            armMovImm32(ArmR7, ArmLinuxWrite)
+        } else {
+            armLoadRef(ArmR7, nrRef)
+        }
+    }
+    for si of 1..argc {
+        if si <= 6 { armLoadRef(si - 1, irArgAt(argsOff, si)) }
+    }
+    armW(0xEF000000)
+    armW(0xE8BD00F0)
+    armStoreInst(id, ArmR0)
+}
+
+share fn armEmitInst(id: InstId) {
+    let op: i64 = instOp(id)
+    let a: SsaRef = instA(id)
+    let b: SsaRef = instB(id)
+    let c: SsaRef = instC(id)
+    let imm: i64 = instImm(id)
+
+    when op {
+        OpNop => { return }
+        OpIConst | OpFConst => {
+            armMovImm32(ArmR0, imm)
+            armStoreInst(id, ArmR0)
+            return
+        }
+        OpSConst | OpGAddr | OpFAddr => {
+            let pOff: i64 = mcLen
+            armW(0xE3000000)
+            armW(0xE3400000)
+            let kind: i64 = if op == OpSConst { McRelRodata } else if op == OpGAddr { McRelData } else { McRelFaddr }
+            mcAddRel(kind, pOff, imm)
+            armStoreInst(id, ArmR0)
+            return
+        }
+        OpAlloca => {
+            let ptrOff: i64 = mcSlotOffAt(id)
+            mut sz: i64 = (imm + 7) & (-8)
+            if sz < 8 { sz = 8 }
+            armLeaFp(ArmR0, -(ptrOff + sz))
+            armStoreInst(id, ArmR0)
+            return
+        }
+        OpCopy => {
+            armLoadRef(ArmR0, a)
+            armStoreInst(id, ArmR0)
+            return
+        }
+        OpLoad64 | OpLoad32 | OpLoad8 => {
+            armLoadRef(ArmR1, a)
+            if op == OpLoad8 { armW(0xE5D10000) } else { armW(0xE5910000) }
+            armStoreInst(id, ArmR0)
+            return
+        }
+        OpStore64 | OpStore32 | OpStore8 => {
+            armLoadRef(ArmR1, a)
+            armLoadRef(ArmR0, b)
+            if op == OpStore8 { armW(0xE5C10000) }
+            else {
+                armW(0xE5810000)
+                if op == OpStore64 {
+                    armW(0xE3A02000)
+                    armW(0xE5812004)
+                }
+            }
+            return
+        }
+        OpAdd | OpSub | OpMul | OpAnd | OpOr | OpXor | OpShl | OpAShr | OpLShr => {
+            armLoadRef(ArmR0, a)
+            armLoadRef(ArmR1, b)
+            when op {
+                OpAdd  => { armAdd(ArmR0, ArmR0, ArmR1) }
+                OpSub  => { armSub(ArmR0, ArmR0, ArmR1) }
+                OpMul  => { armMul(ArmR0, ArmR0, ArmR1) }
+                OpAnd  => { armAnd(ArmR0, ArmR0, ArmR1) }
+                OpOr   => { armOrr(ArmR0, ArmR0, ArmR1) }
+                OpXor  => { armEor(ArmR0, ArmR0, ArmR1) }
+                OpShl  => {
+                    armW(0xE201101F)
+                    armW(0xE1A00110)
+                }
+                OpAShr => {
+                    armW(0xE201101F)
+                    armW(0xE1A00150)
+                }
+                _      => {
+                    armW(0xE201101F)
+                    armW(0xE1A00130)
+                }
+            }
+            armStoreInst(id, ArmR0)
+            return
+        }
+        OpSDiv | OpSRem | OpUDiv | OpURem => {
+            armEmitDiv(id, op, a, b)
+            return
+        }
+        OpNeg | OpBNot | OpLNot => {
+            armLoadRef(ArmR0, a)
+            if op == OpNeg {
+                armW(0xE2600000)
+            } else if op == OpBNot {
+                armMvn(ArmR0, ArmR0)
+            } else {
+                armW(0xE3500000)
+                armW(0xE3A00000)
+                armW(0x03A00001)
+            }
+            armStoreInst(id, ArmR0)
+            return
+        }
+        OpEq  => {
+            armEmitCmp(id, a, b, ArmCondEq)
+            return
+        }
+        OpNe  => {
+            armEmitCmp(id, a, b, ArmCondNe)
+            return
+        }
+        OpSLt => {
+            armEmitCmp(id, a, b, ArmCondLt)
+            return
+        }
+        OpSLe => {
+            armEmitCmp(id, a, b, ArmCondLe)
+            return
+        }
+        OpSGt => {
+            armEmitCmp(id, a, b, ArmCondGt)
+            return
+        }
+        OpSGe => {
+            armEmitCmp(id, a, b, ArmCondGe)
+            return
+        }
+        OpULt => {
+            armEmitCmp(id, a, b, ArmCondCc)
+            return
+        }
+        OpULe => {
+            armEmitCmp(id, a, b, ArmCondLs)
+            return
+        }
+        OpCtSelect => {
+            armLoadRef(ArmR0, a)
+            armLoadRef(ArmR1, b)
+            armLoadRef(ArmR2, c)
+            armW(0xE3520000)
+            armW(0x01A00001)
+            armStoreInst(id, ArmR0)
+            return
+        }
+        OpWipe => {
+            armLoadRef(ArmR0, a)
+            armLoadRef(ArmR1, b)
+            armW(0xE3A02000)
+            armW(0xE3510000)
+            armW(0xDA000002)
+            armW(0xE4C02001)
+            armW(0xE2511001)
+            armW(0x1AFFFFFC)
+            return
+        }
+        OpCall | OpICall => {
+            armEmitCall(id, op, a, b, c, imm)
+            return
+        }
+        OpSyscall => {
+            armEmitSyscall(id, a, b)
+            return
+        }
+        OpSpawnFork => {
+            armW(0xE92D0080)
+            armMovImm32(ArmR7, ArmLinuxFork)
+            armW(0xEF000000)
+            armW(0xE8BD0080)
+            armStoreInst(id, ArmR0)
+            return
+        }
+        OpSpawnExit => {
+            armLoadRef(ArmR0, a)
+            armMovImm32(ArmR7, ArmLinuxExit)
+            armW(0xEF000000)
+            armW(0xE7F001F0)
+            return
+        }
+        OpSpawnWait => {
+            armW(0xE92D0080)
+            armLoadRef(ArmR0, a)
+            armW(0xE3A01000)
+            armW(0xE3A02000)
+            armW(0xE3A03000)
+            armMovImm32(ArmR7, ArmLinuxWait4)
+            armW(0xEF000000)
+            armW(0xE8BD0080)
+            armStoreInst(id, ArmR0)
+            return
+        }
+        OpJmp => {
+            let pOff: i64 = mcLen
+            armW(0xEA000000)
+            mcAddJumpPatch(pOff, imm, ArmCondAl)
+            return
+        }
+        OpBr => {
+            armLoadRef(ArmR0, a)
+            armW(0xE3500000)
+            let pElse: i64 = mcLen
+            armW(0x0A000000)
+            mcAddJumpPatch(pElse, c, ArmCondEq)
+            let pThen: i64 = mcLen
+            armW(0xEA000000)
+            mcAddJumpPatch(pThen, b, ArmCondAl)
+            return
+        }
+        OpRet | OpRetErr => {
+            if not isNoneRef(a) { armLoadRef(ArmR0, a) } else { armW(0xE3A00000) }
+            armMovImm32(ArmR1, if op == OpRetErr { 1 } else { 0 })
+            armMov(ArmSp, ArmFp)
+            armW(0xE8BD8800)
+            return
+        }
+        OpErrFlag => {
+            armStoreInst(id, ArmR1)
+            return
+        }
+        OpTrap => {
+            armW(0xE7F001F0)
+            return
+        }
+        _ => { return }
+    }
+}
+
+fn armAssignSlots(blockStart: BlockId, blockEnd: BlockId, regParams: i64) -> i64 {
+    mut curOff: i64 = regParams * 4
+    for blockId of blockStart..blockEnd {
+        mut id: InstId = blockHead(blockId)
+        while id != 0 {
+            let op: i64 = instOp(id)
+            if op == OpAlloca {
+                curOff += 4
+                mcSetSlotOff(id, curOff)
+                mut sz: i64 = (instImm(id) + 7) & (-8)
+                if sz < 8 { sz = 8 }
+                curOff += sz
+            } else if not isTermOp(op) and op != OpStore64 and op != OpStore32 and
+                      op != OpStore8 and op != OpWipe and op != OpNop {
+                curOff += 4
+                mcSetSlotOff(id, curOff)
+            } else {
+                mcSetSlotOff(id, 0)
+            }
+            id = instNext(id)
+        }
+    }
+    return (curOff + 7) & (-8)
+}
+
+fn armCompileFn(fnId: FnId) {
+    let blockStart: BlockId = irFnBlockStart(fnId)
+    let blockEnd: BlockId = blockStart + irFnBlockCount(fnId)
+    let paramCount: i64 = irFnParamCount(fnId)
+    let regParams: i64 = if paramCount > 4 { 4 } else { paramCount }
+    let frameSize: i64 = armAssignSlots(blockStart, blockEnd, regParams)
+
+    mcSetFnOff(fnId, mcLen)
+    mcFnPatchReset()
+    armW(0xE92D4800)
+    armMov(ArmFp, ArmSp)
+    if frameSize > 0 {
+        armMovImm32(ArmIp, frameSize)
+        armSub(ArmSp, ArmSp, ArmIp)
+    }
+    for pi of 0..regParams { armStoreFp(-((pi + 1) * 4), pi) }
+
+    for blockId of blockStart..blockEnd {
+        mcSetBlkOff(blockId, mcLen)
+        mut id: InstId = blockHead(blockId)
+        while id != 0 {
+            armEmitInst(id)
+            id = instNext(id)
+        }
+    }
+
+    for patchIdx of 0..mcJumpCount() {
+        let patch: McJumpPatch = mcJumpAt(patchIdx)
+        let tgtOff: i64 = mcBlkOffAt(patch.target)
+        let disp: i64 = ((tgtOff - (patch.off + 8)) >> 2) & 0x00FFFFFF
+        mcPatch4(patch.off, (patch.kind << 28) | 0x0A000000 | disp)
+    }
+}
+
+share fn compileArm32Module() -> bool {
+    mcReset()
+    mcFnPatchReset()
+    if irEntryFn < 0 { return false }
+    armEmitStart(irEntryFn)
+    for fnId of 0..irFnCount { armCompileFn(fnId) }
+    return true
+}

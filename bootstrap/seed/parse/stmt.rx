@@ -1,0 +1,200 @@
+summon ./blocks
+
+fn parseLetStmt() -> AstNode {
+    let mutable: i64 = if peekTok() == Tok.Mut { 1 } else { 0 }
+    parsePos += 1
+    let id: i64 = expectTok(Tok.Id)
+    let ty: i64 = parseOptType()
+    expectTok(Tok.Assign)
+    let rhs: AstNode = parseExpr()
+    let node: AstNode = makeLetMut(lexText(id), lexLen(id), ty, rhs, mutable)
+    astSetSpan(node, lexSpan(id))
+    matchTok(Tok.Semi)
+    return node
+}
+
+fn parseSayStmt() -> AstNode {
+    parsePos += 1
+    mut arg: AstNode = 0
+    if matchTok(Tok.LParen) {
+        arg = parseExpr()
+        expectTok(Tok.RParen)
+    } else {
+        arg = parseExpr()
+    }
+    matchTok(Tok.Semi)
+    return makeExprStmt(makeCall("say", arg, 1))
+}
+
+fn parseLoopJump(isBreak: bool) -> AstNode {
+    matchTok(Tok.Semi)
+    if parseLoopDepth <= 0 {
+        let msg: Ptr = if isBreak { "'break' used outside a loop" } else { "'continue' used outside a loop" }
+        let width: i64 = if isBreak { 5 } else { 8 }
+        parseFail("E-SYN-006", 25, curSpan(), width, msg, "place inside a 'while' or 'for' loop", 0, 0)
+        return 0
+    }
+    let baseAfter: i64 = get64(parseLoopAfter + (parseLoopDepth - 1) * 8)
+    let kind: i64 = if isBreak { Ast.Break } else { Ast.Cont }
+    return wrapAfterDownTo(baseAfter, astNew(kind))
+}
+
+fn parseFailStmt() -> AstNode {
+    if parseStrictS0 {
+        parseFail("E-SYN-002", 21, curSpan(), 4, "'fail' is not allowed in strict S0 target", 0, 0, 0)
+        return 0
+    }
+    parseNeedErr = true
+    let val: AstNode = parseExpr()
+    matchTok(Tok.Semi)
+    let setFlag: AstNode = makeAssign("__crux_err_flag", 15, makeInt(1))
+    let setCode: AstNode = makeAssign("__crux_err_code", 15, val)
+    let ret: AstNode = astNew(Ast.Ret)
+    astSet(ret, AstA, makeInt(0))
+    let tailRet: AstNode = wrapAfterDownTo(0, ret)
+    astSet(setFlag, AstNext, setCode)
+    astSet(setCode, AstNext, tailRet)
+    return makeBlock(setFlag)
+}
+
+fn parseEnsureStmt() -> AstNode {
+    parsePos += 1
+    let cond: AstNode = parseExpr()
+    let pre: AstNode = wrapPre(0)
+    expectTok(Tok.Else)
+    let body: AstNode = parseBlock()
+    return appendStmt(pre, makeIf(makeUnary(Tok.Not, cond), body, 0))
+}
+
+fn parseZeroStmt() -> AstNode {
+    parsePos += 2
+    let ptrExpr: AstNode = parseExpr()
+    expectTok(Tok.Comma)
+    let lenExpr: AstNode = parseExpr()
+    expectTok(Tok.RParen)
+    matchTok(Tok.Semi)
+    return makeZeroLoop(ptrExpr, lenExpr)
+}
+
+fn parseAssignOrExpr() -> AstNode {
+    let next: i64 = lexKind(parsePos + 1)
+    if peekTok() == Tok.Id and next == Tok.Assign {
+        let id: i64 = parsePos
+        parsePos += 2
+        let node: AstNode = makeAssign(lexText(id), lexLen(id), parseExpr())
+        astSetSpan(node, lexSpan(id))
+        matchTok(Tok.Semi)
+        return node
+    }
+    if peekTok() == Tok.Id and compoundOp(next) != 0 {
+        let id: i64 = parsePos
+        let op: i64 = compoundOp(next)
+        parsePos += 2
+        let rhs: AstNode = parseExpr()
+        matchTok(Tok.Semi)
+        let node: AstNode = makeAssign(lexText(id), lexLen(id), makeBin(op, makeVar(lexText(id), lexLen(id)), rhs))
+        astSetSpan(node, lexSpan(id))
+        return node
+    }
+    let node: AstNode = makeExprStmt(parseExpr())
+    matchTok(Tok.Semi)
+    return node
+}
+
+fn parseStmtInner() -> AstNode {
+    if parseErr != 0 { return 0 }
+    if peekTok() == Tok.Let or peekTok() == Tok.Mut { return parseLetStmt() }
+    if matchTok(Tok.Return)    { return parseReturnStmt() }
+    if matchTok(Tok.If)        { return parseIfStmt() }
+    if matchTok(Tok.When)      { return parseWhenStmt() }
+    if matchTok(Tok.For)       { return parseForStmt() }
+    if matchTok(Tok.With)      { return parseWithStmt() }
+    if matchTok(Tok.While)     { return parseWhileStmt() }
+    if matchTok(Tok.Panic)     { return parsePanicStmt() }
+    if matchTok(Tok.Break)     { return parseLoopJump(true) }
+    if matchTok(Tok.Continue)  { return parseLoopJump(false) }
+    if matchTok(Tok.Unchecked) { return parseBlock() }
+    if matchTok(Tok.Spawn) {
+        if parseStrictS0 {
+            parseFail("E-SYN-002", 21, curSpan(), 5, "'spawn' is not allowed in strict S0 target", 0, 0, 0)
+            return 0
+        }
+        return parseBlock()
+    }
+    if matchTok(Tok.Fail)      { return parseFailStmt() }
+    if peekTok() == Tok.LBrace { return parseBlock() }
+
+    if peekTok() == Tok.Id {
+        let text: Ptr = lexText(parsePos)
+        let len: ByteLen = lexLen(parsePos)
+        let next: i64 = lexKind(parsePos + 1)
+        if word_eq(text, 0, len, "say") and next != Tok.Assign and compoundOp(next) == 0 and next != Tok.Dot {
+            return parseSayStmt()
+        }
+        if word_eq(text, 0, len, "ensure") and next != Tok.Assign and compoundOp(next) == 0 and next != Tok.LParen and next != Tok.Dot {
+            return parseEnsureStmt()
+        }
+        if word_eq(text, 0, len, "ct_zero") and next == Tok.LParen {
+            return parseZeroStmt()
+        }
+    }
+    return parseAssignOrExpr()
+}
+
+share fn parseStmt() -> AstNode {
+    let savedHead: AstNode = parsePreHead
+    let savedTail: AstNode = parsePreTail
+    let savedOk: bool = parseHoistOk
+    parsePreHead = 0
+    parsePreTail = 0
+    parseHoistOk = true
+    let res: AstNode = wrapPre(parseStmtInner())
+    parsePreHead = savedHead
+    parsePreTail = savedTail
+    parseHoistOk = savedOk
+    return res
+}
+
+fn parseAfterClause() -> bool {
+    let cleanup: AstNode = if peekTok() == Tok.LBrace { parseBlock() } else { wrapStmtBlock(parseStmt()) }
+    if parseAfterCount >= 64 {
+        parseFail("E-CAP-001", 70, curSpan(), 1, "active 'after' cleanup stack overflow (max 64)", 0, 0, 0)
+        return false
+    }
+    set64(parseAfterBuf + parseAfterCount * 8, cleanup)
+    parseAfterCount += 1
+    return true
+}
+
+share fn parseBlock() -> AstNode {
+    expectTok(Tok.LBrace)
+    let savedAfter: i64 = parseAfterCount
+    mut head: AstNode = 0
+    mut tail: AstNode = 0
+
+    while parseErr == 0 and not matchTok(Tok.RBrace) {
+        if peekTok() == Tok.Eof {
+            parseErr = 20
+            addExpectedDiag(curSpan(), Tok.RBrace, Tok.Eof, 0, 0)
+            return 0
+        }
+        if matchTok(Tok.After) {
+            if not parseAfterClause() { return 0 }
+            continue
+        }
+        let stmt: AstNode = parseStmt()
+        if stmt != 0 {
+            if head == 0 { head = stmt } else { astSet(tail, AstNext, stmt) }
+            tail = stmt
+            while astGet(tail, AstNext) != 0 { tail = astGet(tail, AstNext) }
+        }
+    }
+
+    while parseAfterCount > savedAfter {
+        parseAfterCount -= 1
+        let copy: AstNode = cloneNode(get64(parseAfterBuf + parseAfterCount * 8))
+        if head == 0 { head = copy } else { astSet(tail, AstNext, copy) }
+        tail = copy
+    }
+    return makeBlock(head)
+}

@@ -1,0 +1,138 @@
+summon {
+    ./harness
+    ssa/lower/module
+    ssa/verify
+    link {
+        elf64
+        elf32
+        pe32
+        pe32x86
+        boot
+    }
+    codegen/targets {
+        aarch64
+        riscv64
+        i386
+        arm32
+        riscv32
+        thumb2
+    }
+}
+
+fn chipsLowerProgram() -> bool {
+    let buf: Ptr = mem_alloc(1024)
+    mut p: i64 = 0
+    p = appendText(buf, p, "mut gAcc: i64 = 10\n")
+    p = appendText(buf, p, "fn fib(n: i64) -> i64 $ if n <= 1 $ return n `\n return fib(n - 1) + fib(n - 2) `\n")
+    p = appendText(buf, p, "fn main() -> i64 $ mut s: i64 = 0\n for i of 1..=5 $ s += i `\n")
+    p = appendText(buf, p, "  let f: i64 = fib(9)\n  gAcc += 2\n  let t: i64 = f * 3 + s\n")
+    p = appendText(buf, p, "  return (t / 2) + (t % 2) + gAcc - 14 `\n")
+
+    resetDiags()
+    let src: Ptr = makeCode(buf)
+    registerDiagFile(0, "chips_test.rx", src, str_len(src))
+    let ts: Ptr = lexSource(0, src, str_len(src), true)
+    let tree: Ptr = parseModule(ts)
+    if hasDiagErrors() { return false }
+    let trees: Ptr = mem_alloc(8)
+    let fids: Ptr = mem_alloc(8)
+    set64(trees, tree)
+    set64(fids, 0)
+    if not typeCheckProgram(trees, fids, 1) { return false }
+    lowerProgram()
+    return verifyIrModule() == 0
+}
+
+fn verify64OsAndBoot() -> i64 {
+    compileDevX64Module()
+    let fbsd: Ptr = linkElf64Os(ElfArchX64, ElfOsFreebsd)
+    checkEq("FreeBSD ELF64 EI_OSABI == 9", get8(fbsd + 7), 9)
+    checkEq("FreeBSD ELF64 W128 verified", w128VerifyElfBuf(fbsd, elfOutLen), W128_OK)
+
+    compileDevX64Module()
+    let obsd: Ptr = linkElf64Os(ElfArchX64, ElfOsOpenbsd)
+    checkEq("OpenBSD ELF64 EI_OSABI == 12", get8(obsd + 7), 12)
+    checkTrue("OpenBSD ELF64 carries .note.openbsd.ident", bufContains(obsd, elfOutLen, "OpenBSD"))
+    checkEq("OpenBSD ELF64 W128 verified", w128VerifyElfBuf(obsd, elfOutLen), W128_OK)
+
+    compileDevX64Module()
+    let uefi: Ptr = linkUefiX64()
+    checkEq("UEFI PE32+ Subsystem == 10 (EFI_APPLICATION)", get16(uefi + 0x40 + 24 + 68), 10)
+    checkEq("UEFI PE32+ passes EIA seal", eiaVerifyContainer(uefi, peOutLen), EIA_OK)
+
+    compileA64Module()
+    let andr: Ptr = linkElf64Os(ElfArchArm64, ElfOsAndroid)
+    checkEq("Android ARM64 16 KiB p_align", get64(andr + 64 + 48), 16384)
+    checkEq("Android ARM64 W128 verified", w128VerifyElfBuf(andr, elfOutLen), W128_OK)
+
+    compileA64Module()
+    let wArm: Ptr = linkPe32Arm64()
+    checkEq("Windows ARM64 PE32+ machine == 0xAA64", get16(wArm + 0x44), 0xAA64)
+    checkEq("Windows ARM64 PE32+ passes EIA seal", eiaVerifyContainer(wArm, peOutLen), EIA_OK)
+
+    compileA64Module()
+    let aImg: Ptr = linkArm64Image()
+    checkEq("ARM64 Linux Image magic == ARM\\x64", get32(aImg + 56), 0x644D5241)
+    checkEq("ARM64 Linux Image passes EIA seal", eiaVerifyContainer(aImg, bootOutLen), EIA_OK)
+
+    compileRv64Module()
+    let rvImg: Ptr = linkRv64Opensbi()
+    checkEq("RV64 OpenSBI starts with JAL opcode 0x6F", get32(rvImg) & 0x7F, 0x6F)
+    checkEq("RV64 OpenSBI passes EIA seal", eiaVerifyContainer(rvImg, bootOutLen), EIA_OK)
+    return 0
+}
+
+fn verify32AndMcuChips() -> i64 {
+    checkTrue("i386 codegen succeeded", compileI386Module())
+    let i386Elf: Ptr = linkElf32(Elf32ArchI386)
+    checkEq("i386 ELF32 e_machine == 3", get16(i386Elf + 18), 3)
+    checkEq("i386 ELF32 passes EIA seal", eiaVerifyContainer(i386Elf, elf32OutLen - W128Size), EIA_OK)
+    write_whole_file("/tmp/chip_i386", i386Elf, elf32OutLen, 493)
+    let rc386: i64 = runWithTool("/usr/bin/qemu-i386", "/tmp/chip_i386")
+    os_unlink("/tmp/chip_i386")
+    checkEq("i386-linux-none live qemu-i386 == 57", rc386, 57)
+
+    compileI386Module()
+    let win32: Ptr = linkPe32I386()
+    checkTrue(
+        "Win32 PE32 i386 (0x014C / 0x010B) header", get16(win32 + 0x44) == 0x014C and get16(win32 + 0x58) == 0x010B
+    )
+    checkEq("Win32 PE32 passes EIA seal", eiaVerifyContainer(win32, pe32OutLen), EIA_OK)
+    write_whole_file("/tmp/chip_win32.exe", win32, pe32OutLen, 493)
+    let rcW32: i64 = runWithTool("/usr/bin/wine", "/tmp/chip_win32.exe")
+    os_unlink("/tmp/chip_win32.exe")
+    checkEq("i386-windows-none live Wine == 57", rcW32, 57)
+
+    compileI386Module()
+    let mb: Ptr = linkElf32(Elf32ArchMultiboot)
+    checkEq("Multiboot1 magic 0x1BADB002 present", get32(mb + 52 + 96), 0x1BADB002)
+
+    checkTrue("ARMv7 codegen succeeded", compileArm32Module())
+    let arm32Elf: Ptr = linkElf32(Elf32ArchArm32)
+    checkEq("ARMv7 ELF32 e_machine == 40", get16(arm32Elf + 18), 40)
+    write_whole_file("/tmp/chip_arm32", arm32Elf, elf32OutLen, 493)
+    let rcArm32: i64 = runWithTool("/usr/bin/qemu-arm", "/tmp/chip_arm32")
+    os_unlink("/tmp/chip_arm32")
+    checkEq("armv7-linux-none live qemu-arm == 57", rcArm32, 57)
+
+    checkTrue("RV32 codegen succeeded", compileRv32Module())
+    let rv32Elf: Ptr = linkElf32(Elf32ArchRv32)
+    checkEq("RV32 ELF32 e_machine == 243", get16(rv32Elf + 18), 243)
+    write_whole_file("/tmp/chip_rv32", rv32Elf, elf32OutLen, 493)
+    let rcRv32: i64 = runWithTool("/usr/bin/qemu-riscv32", "/tmp/chip_rv32")
+    os_unlink("/tmp/chip_rv32")
+    checkEq("riscv32-linux-none live qemu-riscv32 == 57", rcRv32, 57)
+
+    checkTrue("Thumb-2 Cortex-M codegen succeeded", compileThumb2Module())
+    let t2Elf: Ptr = linkElf32(Elf32ArchThumb2)
+    checkTrue("Thumb-2 ELF32 e_machine=40 + odd Thumb entry", get16(t2Elf + 18) == 40 and (get32(t2Elf + 24) & 1) == 1)
+    return 0
+}
+
+share fn runChipTests() -> i64 {
+    put_str("[Chips] 20 core target triples (64/32-bit OS, bare-metal, live QEMU/Wine, Cortex-M)\n")
+    checkTrue("20-target test IR lowered and verified", chipsLowerProgram())
+    verify64OsAndBoot()
+    verify32AndMcuChips()
+    return 0
+}

@@ -1,0 +1,350 @@
+// BLAKE3-256 hash and XOF using zero-on-exit secret extents
+
+summon core/bytes
+
+const B3Mask32: i64     = 0xFFFFFFFF
+const B3ChunkStart: i64 = 1
+const B3ChunkEnd: i64   = 2
+const B3Parent: i64     = 4
+const B3Root: i64       = 8
+
+const B3OffMsg: i64   = 0
+const B3OffTmp: i64   = 128
+const B3OffState: i64 = 256
+const B3OffBlk: i64   = 384
+const B3OffIv: i64    = 448
+const B3OffCv: i64    = 512
+
+// Return BLAKE3 IV word
+fn blakeIv(i: i64) -> i64 {
+    when i {
+        0 => { return 0x6A09E667 },
+        1 => { return 0xBB67AE85 },
+        2 => { return 0x3C6EF372 },
+        3 => { return 0xA54FF53A },
+        4 => { return 0x510E527F },
+        5 => { return 0x9B05688C },
+        6 => { return 0x1F83D9AB },
+        _ => { return 0x5BE0CD19 },
+    }
+    return 0
+}
+
+// Return BLAKE3 message permutation index
+fn blakePermIdx(i: i64) -> i64 {
+    when i {
+        0 => { return 2 },
+        1 => { return 6 },
+        2 => { return 3 },
+        3 => { return 10 },
+        4 => { return 7 },
+        5 => { return 0 },
+        6 => { return 4 },
+        7 => { return 13 },
+        8 => { return 1 },
+        9 => { return 11 },
+        10 => { return 12 },
+        11 => { return 5 },
+        12 => { return 9 },
+        13 => { return 14 },
+        14 => { return 15 },
+        _ => { return 8 },
+    }
+    return 0
+}
+
+fn blakeRotr(v: i64, n: i64) -> i64 {
+    let x: i64 = v & B3Mask32
+    return ((x >> n) | (x << (32 - n))) & B3Mask32
+}
+
+// Apply BLAKE3 G quarter-round mixer
+fn blakeQuarter(s: Ptr, a: i64, b: i64, c: i64, d: i64, mx: i64, my: i64) -> i64 {
+    mut va: i64 = get64(s + a * 8)
+    mut vb: i64 = get64(s + b * 8)
+    mut vc: i64 = get64(s + c * 8)
+    mut vd: i64 = get64(s + d * 8)
+
+    va = (va + vb + mx) & B3Mask32
+    vd = blakeRotr(vd ^ va, 16)
+    vc = (vc + vd) & B3Mask32
+    vb = blakeRotr(vb ^ vc, 12)
+    va = (va + vb + my) & B3Mask32
+    vd = blakeRotr(vd ^ va, 8)
+    vc = (vc + vd) & B3Mask32
+    vb = blakeRotr(vb ^ vc, 7)
+
+    set64(s + a * 8, va)
+    set64(s + b * 8, vb)
+    set64(s + c * 8, vc)
+    set64(s + d * 8, vd)
+    return 0
+}
+
+// Run one column + diagonal BLAKE3 round
+fn blakeRound(s: Ptr, m: Ptr) -> i64 {
+    blakeQuarter(s, 0, 4, 8, 12, get64(m + 0), get64(m + 8))
+    blakeQuarter(s, 1, 5, 9, 13, get64(m + 16), get64(m + 24))
+    blakeQuarter(s, 2, 6, 10, 14, get64(m + 32), get64(m + 40))
+    blakeQuarter(s, 3, 7, 11, 15, get64(m + 48), get64(m + 56))
+    blakeQuarter(s, 0, 5, 10, 15, get64(m + 64), get64(m + 72))
+    blakeQuarter(s, 1, 6, 11, 12, get64(m + 80), get64(m + 88))
+    blakeQuarter(s, 2, 7, 8, 13, get64(m + 96), get64(m + 104))
+    blakeQuarter(s, 3, 4, 9, 14, get64(m + 112), get64(m + 120))
+    return 0
+}
+
+fn blakeInitState(work: Ptr, cv: Ptr, blk: Ptr, ctr: i64, blen: i64, flags: i64) -> i64 {
+    let m: Ptr = work + B3OffMsg
+    let s: Ptr = work + B3OffState
+    for i of 0..16 {
+        set64(m + i * 8, get32(blk + i * 4))
+    }
+    for i of 0..8 {
+        set64(s + i * 8, get64(cv + i * 8))
+    }
+    set64(s + 64, blakeIv(0))
+    set64(s + 72, blakeIv(1))
+    set64(s + 80, blakeIv(2))
+    set64(s + 88, blakeIv(3))
+    set64(s + 96, ctr & B3Mask32)
+    set64(s + 104, (ctr >> 32) & B3Mask32)
+    set64(s + 112, blen & B3Mask32)
+    set64(s + 120, flags & B3Mask32)
+    return 0
+}
+
+// Permute 16 message words between rounds
+fn blakePermuteMsg(m: Ptr, tmp: Ptr) -> i64 {
+    for i of 0..16 {
+        set64(tmp + i * 8, get64(m + blakePermIdx(i) * 8))
+    }
+    for i of 0..16 {
+        set64(m + i * 8, get64(tmp + i * 8))
+    }
+    return 0
+}
+
+// Compress one 64-byte BLAKE3 block
+fn blakeCompress(work: Ptr, cv: Ptr, blk: Ptr, ctr: i64, blen: i64, flags: i64, outCv: Ptr) -> i64 {
+    let m: Ptr = work + B3OffMsg
+    let tmp: Ptr = work + B3OffTmp
+    let s: Ptr = work + B3OffState
+    blakeInitState(work, cv, blk, ctr, blen, flags)
+    for r of 0..7 {
+        blakeRound(s, m)
+        if r < 6 { blakePermuteMsg(m, tmp) }
+    }
+    for i of 0..8 {
+        set64(outCv + i * 8, (get64(s + i * 8) ^ get64(s + (i + 8) * 8)) & B3Mask32)
+    }
+    return 0
+}
+
+// Produce 64-byte extended output block
+fn blakeCompressXof(work: Ptr, cv: Ptr, blk: Ptr, ctr: i64, blen: i64, flags: i64, out64: Ptr) -> i64 {
+    let s: Ptr = work + B3OffState
+    let tmpCv: Ptr = work + B3OffTmp
+    blakeCompress(work, cv, blk, ctr, blen, flags, tmpCv)
+    for i of 0..8 {
+        set32(out64 + i * 4, (get64(s + i * 8) ^ get64(s + (i + 8) * 8)) & B3Mask32)
+        set32(out64 + 32 + i * 4, (get64(s + (i + 8) * 8) ^ get64(cv + i * 8)) & B3Mask32)
+    }
+    return 0
+}
+
+fn blakePadBlock(dst: Ptr, src: Ptr, avail: ByteLen) -> ByteLen {
+    mem_zero(dst, 64)
+    mut take: ByteLen = avail
+    if take < 0 { take = 0 }
+    if take > 64 { take = 64 }
+    if take > 0 { mem_copy(dst, src, take) }
+    return take
+}
+
+fn blakeCompressChunk(work: Ptr, data: Ptr, len: ByteLen, chunkIdx: i64, isRoot: bool, outCv: Ptr) -> i64 {
+    let cv: Ptr = work + B3OffCv
+    let blk: Ptr = work + B3OffBlk
+    for i of 0..8 {
+        set64(cv + i * 8, blakeIv(i))
+    }
+
+    let nblocks: i64 = if len > 0 { (len + 63) / 64 } else { 1 }
+    mut pos: ByteLen = 0
+    for bi of 0..nblocks {
+        let take: ByteLen = blakePadBlock(blk, data + pos, len - pos)
+        mut flags: i64 = 0
+        if bi == 0 { flags |= B3ChunkStart }
+        if bi + 1 == nblocks {
+            flags |= B3ChunkEnd
+            if isRoot { flags |= B3Root }
+        }
+        blakeCompress(work, cv, blk, chunkIdx, take, flags, cv)
+        pos += take
+    }
+    mem_copy(outCv, cv, 64)
+    return 0
+}
+
+// Compress two child chaining values into parent
+fn blakeMergeParent(work: Ptr, left: Ptr, right: Ptr, isRoot: bool, outCv: Ptr) -> i64 {
+    let blk: Ptr = work + B3OffBlk
+    let iv: Ptr = work + B3OffIv
+    for i of 0..8 {
+        set32(blk + i * 4, get64(left + i * 8))
+        set32(blk + 32 + i * 4, get64(right + i * 8))
+        set64(iv + i * 8, blakeIv(i))
+    }
+    let flags: i64 = B3Parent | (if isRoot { B3Root } else { 0 })
+    return blakeCompress(work, iv, blk, 0, 64, flags, outCv)
+}
+
+fn blakeFoldTree(work: Ptr, data: Ptr, len: ByteLen, stack: Ptr, cv: Ptr, foldRoot: bool) -> i64 {
+    mut top: i64 = 0
+    let chunks: i64 = (len + 1023) / 1024
+    for ci of 0..chunks {
+        let off: ByteLen = ci * 1024
+        let rem: ByteLen = len - off
+        let clen: ByteLen = if rem > 1024 { 1024 } else { rem }
+        blakeCompressChunk(work, data + off, clen, ci, false, cv)
+
+        mut cnt: i64 = ci + 1
+        while (cnt & 1) == 0 and ci + 1 < chunks {
+            top -= 1
+            blakeMergeParent(work, stack + top * 64, cv, false, cv)
+            cnt = cnt >> 1
+        }
+        mem_copy(stack + top * 64, cv, 64)
+        top += 1
+    }
+
+    top -= 1
+    mem_copy(cv, stack + top * 64, 64)
+    let stopAt: i64 = if foldRoot { 0 } else { 1 }
+    while top > stopAt {
+        top -= 1
+        blakeMergeParent(work, stack + top * 64, cv, foldRoot and top == 0, cv)
+    }
+    return 0
+}
+
+fn blakeRootParams(work: Ptr, data: Ptr, len: ByteLen, rootCv: Ptr, rootBlk: Ptr) -> i64 {
+    if len <= 1024 {
+        let cv: Ptr = work + B3OffCv
+        let blk: Ptr = work + B3OffBlk
+        for i of 0..8 {
+            set64(cv + i * 8, blakeIv(i))
+        }
+        let nblocks: i64 = if len > 0 { (len + 63) / 64 } else { 1 }
+        mut pos: ByteLen = 0
+        mut bi: i64 = 0
+        while bi + 1 < nblocks {
+            let take: ByteLen = blakePadBlock(blk, data + pos, len - pos)
+            let flags: i64 = if bi == 0 { B3ChunkStart } else { 0 }
+            blakeCompress(work, cv, blk, 0, take, flags, cv)
+            pos += take
+            bi += 1
+        }
+        let lastTake: ByteLen = blakePadBlock(rootBlk, data + pos, len - pos)
+        mem_copy(rootCv, cv, 64)
+        let rflags: i64 = B3ChunkEnd | B3Root | (if bi == 0 { B3ChunkStart } else { 0 })
+        return lastTake | (rflags << 16)
+    }
+
+    let cv: Ptr = mem_alloc(64)
+    let stack: Ptr = mem_alloc(54 * 64)
+    blakeFoldTree(work, data, len, stack, cv, false)
+    for i of 0..8 {
+        set32(rootBlk + i * 4, get64(stack + i * 8))
+        set32(rootBlk + 32 + i * 4, get64(cv + i * 8))
+        set64(rootCv + i * 8, blakeIv(i))
+    }
+    return 64 | ((B3Parent | B3Root) << 16)
+}
+
+// Compute 32-byte BLAKE3 digest
+share fn blake3_hash(data: Ptr, len: ByteLen, out32: Ptr) -> i64 {
+    with secret extent scratch(cap: 8192) {
+        let prev: Extent = extent_push_active(release_secret(scratch))
+        after { extent_pop_active(prev) }
+
+        let work: Ptr = mem_alloc(576)
+        let cv: Ptr = mem_alloc(64)
+        if len <= 1024 {
+            blakeCompressChunk(work, data, len, 0, true, cv)
+        } else {
+            let stack: Ptr = mem_alloc(54 * 64)
+            blakeFoldTree(work, data, len, stack, cv, true)
+        }
+        for i of 0..8 {
+            set32(out32 + i * 4, get64(cv + i * 8))
+        }
+    }
+    return 0
+}
+
+// Generate arbitrary-length BLAKE3 XOF bytes
+share fn blake3_xof(data: Ptr, len: ByteLen, out: Ptr, outLen: ByteLen) -> i64 {
+    with secret extent scratch(cap: 8192) {
+        let prev: Extent = extent_push_active(release_secret(scratch))
+        after { extent_pop_active(prev) }
+
+        let work: Ptr = mem_alloc(576)
+        let rootCv: Ptr = mem_alloc(64)
+        let rootBlk: Ptr = mem_alloc(64)
+        let blkOut: Ptr = mem_alloc(64)
+        let packed: i64 = blakeRootParams(work, data, len, rootCv, rootBlk)
+        let blen: i64 = packed & 65535
+        let flags: i64 = packed >> 16
+
+        mut off: ByteLen = 0
+        mut ctr: i64 = 0
+        while off < outLen {
+            blakeCompressXof(work, rootCv, rootBlk, ctr, blen, flags, blkOut)
+            mut take: ByteLen = outLen - off
+            if take > 64 { take = 64 }
+            mem_copy(out + off, blkOut, take)
+            off += take
+            ctr += 1
+        }
+    }
+    return 0
+}
+
+// Compute lowercase hex BLAKE3 digest
+share fn blake3_hex(data: Ptr, len: ByteLen, out65: Ptr) -> i64 {
+    let raw: Ptr = mem_alloc(32)
+    blake3_hash(data, len, raw)
+    bytes_to_hex(raw, 32, out65)
+    return 0
+}
+
+// Compute length-prefixed domain-separated BLAKE3 hash
+share fn blake3_domain(tag: Ptr, data: Ptr, len: ByteLen, out32: Ptr) -> i64 {
+    let tlen: ByteLen = str_len(tag)
+    let total: ByteLen = tlen + 9 + len
+    let buf: Ptr = mem_alloc(total)
+    mem_copy(buf, tag, tlen)
+    set8(buf + tlen, 0)
+    set64(buf + tlen + 1, len)
+    if len > 0 { mem_copy(buf + tlen + 9, data, len) }
+    return blake3_hash(buf, total, out32)
+}
+
+// Compute lowercase hex BLAKE3 digest of file
+share fn blake3_file_hex(path: Ptr, out65: Ptr) -> bool {
+    let statBuf: Ptr = mem_alloc(144)
+    mut fsz: ByteLen = os_stat_size(path, statBuf)
+    if fsz < 65536 { fsz = 65536 }
+    let scratch: Extent = extent_new(fsz + 262144)
+    if scratch == 0 { return false }
+    let prev: Extent = extent_push_active(scratch)
+    after {
+        extent_pop_active(prev)
+        extent_free(scratch)
+    }
+    let buf: Ptr = read_whole_file(path)
+    if buf == 0 { return false }
+    blake3_hex(buf, io_last_len, out65)
+    return true
+}

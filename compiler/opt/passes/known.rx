@@ -1,0 +1,236 @@
+summon {
+    ssa/dom
+    opt/stats
+    opt/passes/fold
+    opt/passes/simplify
+    bootstrap {
+        math/bits
+        math/divide
+        verify/proof
+    }
+}
+
+// Increment use count for an SSA instruction reference
+fn bumpKnownUse(uses: Ptr, instStart: InstId, instCount: i64, ref: SsaRef) {
+    if refTag(ref) != RefTagInst { return }
+    let rel: i64 = refIdx(ref) - instStart
+    if rel >= 0 and rel < instCount { set32(uses + rel * 4, get32(uses + rel * 4) + 1) }
+}
+
+fn countKnownUses(bStart: BlockId, bEnd: BlockId, instStart: InstId, instCount: i64) -> Ptr {
+    let uses: Ptr = mem_alloc(instCount * 4)
+    mem_zero(uses, instCount * 4)
+    for blk of bStart..bEnd {
+        mut id: InstId = blockHead(blk)
+        while id != 0 {
+            let op: i64 = instOp(id)
+            if op == OpCall or op == OpICall or op == OpSyscall {
+                let off: i64 = instA(id)
+                let argc: i64 = instB(id)
+                for k of 0..argc { bumpKnownUse(uses, instStart, instCount, irArgAt(off, k)) }
+                if op == OpICall { bumpKnownUse(uses, instStart, instCount, instC(id)) }
+            } else if op == OpBr {
+                bumpKnownUse(uses, instStart, instCount, instA(id))
+            } else if op != OpNop and op != OpJmp {
+                bumpKnownUse(uses, instStart, instCount, instA(id))
+                bumpKnownUse(uses, instStart, instCount, instB(id))
+                bumpKnownUse(uses, instStart, instCount, instC(id))
+            }
+            id = instNext(id)
+        }
+    }
+    return uses
+}
+
+fn findEntryConst(entryBlk: BlockId, target: i64) -> SsaRef {
+    mut id: InstId = blockHead(entryBlk)
+    while id != 0 {
+        if instOp(id) == OpIConst and instImm(id) == target { return makeInstRef(id) }
+        id = instNext(id)
+    }
+    return RefNone
+}
+
+fn getKnownState(states: Ptr, instStart: InstId, instCount: i64, ref: SsaRef, topState: Ptr) -> Ptr {
+    if refTag(ref) == RefTagInst {
+        let rel: i64 = refIdx(ref) - instStart
+        if rel >= 0 and rel < instCount { return states + rel * RangeBytes }
+    }
+    return topState
+}
+
+fn setTopState(st: Ptr) {
+    set64(st + RangeLo, SignBit64)
+    set64(st + RangeHi, MaxInt64)
+    set64(st + RangeZero, 0)
+    set64(st + RangeOne, 0)
+}
+
+fn setConstState(st: Ptr, val: i64) {
+    set64(st + RangeLo, val)
+    set64(st + RangeHi, val)
+    set64(st + RangeZero, ~val)
+    set64(st + RangeOne, val)
+}
+
+// Replace unsigned division/remainder by power-of-two constant with shift or bitmask
+fn tryFastPow2Div(
+    id: InstId, op: i64, bStart: BlockId, instStart: InstId, instCount: i64, uses: Ptr, states: Ptr, cur: Ptr, sa: Ptr,
+    b: SsaRef, mut stats: OptStats
+) {
+    let divVal: i64 = iConstVal(b)
+    let shift: i64 = log2Pow2(divVal)
+    if shift <= 0 or shift >= 63 { return }
+    let bId: InstId = refIdx(b)
+    let bRel: i64 = bId - instStart
+    let bPrivate: bool = bRel >= 0 and bRel < instCount and get32(uses + bRel * 4) == 1
+    let newImm: i64 = if op == OpUDiv { shift } else { divVal - 1 }
+    mut replRef: SsaRef = findEntryConst(bStart, newImm)
+    if isNoneRef(replRef) and bPrivate {
+        setInstImm(bId, newImm)
+        setConstState(states + bRel * RangeBytes, newImm)
+        replRef = b
+    }
+    if isNoneRef(replRef) { return }
+    if op == OpUDiv {
+        setInstOp(id, OpLShr)
+        setInstSec(id, SecFlagNone)
+        setInstB(id, replRef)
+        set64(cur + RangeZero, ushr64(get64(sa + RangeZero), shift) | (~ushr64(-1, shift)))
+        set64(cur + RangeOne, ushr64(get64(sa + RangeOne), shift))
+    } else {
+        setInstOp(id, OpAnd)
+        setInstSec(id, SecFlagNone)
+        setInstB(id, replRef)
+        set64(cur + RangeLo, 0)
+        set64(cur + RangeHi, divVal - 1)
+        set64(cur + RangeZero, get64(sa + RangeZero) | (~(divVal - 1)))
+        set64(cur + RangeOne, get64(sa + RangeOne) & (divVal - 1))
+    }
+    closeSigned(cur)
+    stats.fastDiv += 1
+    // Record power-of-two udiv/urem strength-reduction rule (412) in the rewrite-chain digest.
+    vcertChainRule(optWitnessHash, 412)
+}
+
+share fn runKnownBitsPass(fnId: FnId, mut stats: OptStats) {
+    let bStart: BlockId = irFnBlockStart(fnId)
+    let bEnd: BlockId = bStart + irFnBlockCount(fnId)
+    let instStart: InstId = irFnInstStart(fnId)
+    let instCount: i64 = irFnInstCount(fnId)
+    if instCount <= 0 { return }
+
+    buildDomTree(fnId)
+    let states: Ptr = mem_alloc(instCount * RangeBytes)
+    let topState: Ptr = mem_alloc(RangeBytes)
+    setTopState(topState)
+    for i of 0..instCount { setTopState(states + i * RangeBytes) }
+    let uses: Ptr = countKnownUses(bStart, bEnd, instStart, instCount)
+
+    for ri of 0..domRpoCount {
+        let blkId: BlockId = bStart + domRpoAt(ri)
+        mut id: InstId = blockHead(blkId)
+        while id != 0 {
+            mut op: i64 = instOp(id)
+            let sec: i64 = instSec(id)
+            let rel: i64 = id - instStart
+            let cur: Ptr = if rel >= 0 and rel < instCount { states + rel * RangeBytes } else { topState }
+            let a: SsaRef = instA(id)
+            let b: SsaRef = instB(id)
+            let sa: Ptr = getKnownState(states, instStart, instCount, a, topState)
+            let sb: Ptr = getKnownState(states, instStart, instCount, b, topState)
+
+            if op == OpIConst {
+                setConstState(cur, instImm(id))
+            } else if op == OpCopy {
+                mem_copy(cur, sa, RangeBytes)
+            } else if op == OpAnd {
+                set64(cur + RangeZero, get64(sa + RangeZero) | get64(sb + RangeZero))
+                set64(cur + RangeOne, get64(sa + RangeOne) & get64(sb + RangeOne))
+                closeSigned(cur)
+            } else if op == OpOr {
+                set64(cur + RangeZero, get64(sa + RangeZero) & get64(sb + RangeZero))
+                set64(cur + RangeOne, get64(sa + RangeOne) | get64(sb + RangeOne))
+                closeSigned(cur)
+            } else if op == OpXor {
+                let za: i64 = get64(sa + RangeZero)
+                let oa: i64 = get64(sa + RangeOne)
+                let zb: i64 = get64(sb + RangeZero)
+                let ob: i64 = get64(sb + RangeOne)
+                set64(cur + RangeZero, (za & zb) | (oa & ob))
+                set64(cur + RangeOne, (za & ob) | (oa & zb))
+                closeSigned(cur)
+            } else if op == OpShl and isIConstRef(b) {
+                let sh: i64 = iConstVal(b) & 63
+                let lowMask: i64 = if sh > 0 { (1 << sh) - 1 } else { 0 }
+                set64(cur + RangeZero, (get64(sa + RangeZero) << sh) | lowMask)
+                set64(cur + RangeOne, get64(sa + RangeOne) << sh)
+                closeSigned(cur)
+            } else if op == OpLShr and isIConstRef(b) {
+                let sh: i64 = iConstVal(b) & 63
+                let hiMask: i64 = if sh > 0 { ~(ushr64(-1, sh)) } else { 0 }
+                set64(cur + RangeZero, ushr64(get64(sa + RangeZero), sh) | hiMask)
+                set64(cur + RangeOne, ushr64(get64(sa + RangeOne), sh))
+                closeSigned(cur)
+            } else if op == OpAdd {
+                let la: i64 = get64(sa + RangeLo)
+                let ha: i64 = get64(sa + RangeHi)
+                let lb: i64 = get64(sb + RangeLo)
+                let hb: i64 = get64(sb + RangeHi)
+                let lim: i64 = 1 << 61
+                if la >= -lim and ha <= lim and lb >= -lim and hb <= lim {
+                    set64(cur + RangeLo, la + lb)
+                    set64(cur + RangeHi, ha + hb)
+                    closeSigned(cur)
+                }
+            } else if op == OpLoad8 {
+                set64(cur + RangeLo, 0)
+                set64(cur + RangeHi, 255)
+                set64(cur + RangeZero, ~255)
+                set64(cur + RangeOne, 0)
+            } else if op == OpLoad32 {
+                set64(cur + RangeLo, 0)
+                set64(cur + RangeHi, 0xFFFFFFFF)
+                set64(cur + RangeZero, ~0xFFFFFFFF)
+                set64(cur + RangeOne, 0)
+            } else if (op >= OpEq and op <= OpULe) or op == OpLNot {
+                set64(cur + RangeLo, 0)
+                set64(cur + RangeHi, 1)
+                set64(cur + RangeZero, ~1)
+                set64(cur + RangeOne, 0)
+                if op == OpSLt and isIConstRef(b) and iConstVal(b) == 0 and
+                   (sec & (SecFlagVolatile | SecFlagTrap)) == 0 and isNonNeg(sa) {
+                    setInstOp(id, OpIConst)
+                    setInstA(id, RefNone)
+                    setInstB(id, RefNone)
+                    setInstImm(id, 0)
+                    setConstState(cur, 0)
+                    stats.knownFolded += 1
+                    vcertChainRule(optWitnessHash, 410)
+                }
+            }
+
+            if (op == OpSDiv or op == OpSRem) and (sec & (SecFlagSecret | SecFlagVolatile)) == 0 and
+               isNonNeg(sa) and get64(sb + RangeLo) >= 1 {
+                op = if op == OpSDiv { OpUDiv } else { OpURem }
+                setInstOp(id, op)
+                stats.signedToUnsignedDiv += 1
+                vcertChainRule(optWitnessHash, 411)
+            }
+            if (op == OpUDiv or op == OpURem) and (sec & (SecFlagSecret | SecFlagVolatile)) == 0 and isIConstRef(b) {
+                tryFastPow2Div(id, op, bStart, instStart, instCount, uses, states, cur, sa, b, stats)
+            }
+            if isSingleton(cur) and op != OpIConst and not isSideEffectOp(op, sec) and
+               op != OpAlloca and op != OpGAddr and op != OpFAddr and op != OpSConst and op != OpFConst {
+                setInstOp(id, OpIConst)
+                setInstA(id, RefNone)
+                setInstB(id, RefNone)
+                setInstC(id, RefNone)
+                setInstImm(id, get64(cur + RangeLo))
+                stats.knownFolded += 1
+                vcertChainRule(optWitnessHash, 413)
+            }
+            id = instNext(id)
+        }
+    }
+}

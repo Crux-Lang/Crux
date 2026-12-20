@@ -1,0 +1,455 @@
+// Canonical interned type table and compatibility/security-flow rules.
+//
+// Types are deduplicated in `root_ext_desc`-backed tables so type IDs are small
+// integers with O(1) structural equality.
+
+summon lex/intern
+summon diag/text
+
+share const KindError: i64    = 0
+share const KindVoid: i64     = 1
+share const KindNever: i64    = 2
+share const KindBool: i64     = 3
+share const KindStr: i64      = 4
+share const KindF32: i64      = 5
+share const KindF64: i64      = 6
+share const KindInt: i64      = 7
+share const KindIntLit: i64   = 8
+share const KindNoneLit: i64  = 9
+share const KindSlice: i64    = 10
+share const KindArray: i64    = 11
+share const KindPtr: i64      = 12
+share const KindOpt: i64      = 13
+share const KindFallible: i64 = 14
+share const KindTuple: i64    = 15
+share const KindFn: i64       = 16
+share const KindStruct: i64   = 17
+share const KindEnum: i64     = 18
+share const KindGenParam: i64 = 19
+share const KindExtent: i64   = 20
+share const KindErrUnion: i64 = 21
+
+share const SecNone: i64   = 0
+share const SecSecret: i64 = 1
+share const SecTaint: i64  = 2
+
+share const TyError: TypeId   = 0
+share const TyVoid: TypeId    = 1
+share const TyNever: TypeId   = 2
+share const TyBool: TypeId    = 3
+share const TyStr: TypeId     = 4
+share const TyF32: TypeId     = 5
+share const TyF64: TypeId     = 6
+share const TyIntLit: TypeId  = 7
+share const TyNoneLit: TypeId = 8
+share const TyI8: TypeId      = 9
+share const TyI16: TypeId     = 10
+share const TyI32: TypeId     = 11
+share const TyI64: TypeId     = 12
+share const TyI128: TypeId    = 13
+share const TyU8: TypeId      = 14
+share const TyU16: TypeId     = 15
+share const TyU32: TypeId     = 16
+share const TyU64: TypeId     = 17
+share const TyU128: TypeId    = 18
+share const TyU256: TypeId    = 19
+share const TyU1024: TypeId   = 20
+share const TyI1024: TypeId   = 21
+
+share const GcShapePtr: i64 = 1
+share const GcShapeI64: i64 = 2
+share const GcShapeF64: i64 = 3
+share const GcShapeAgg: i64 = 4
+
+const InitTypeCap: i64      = 4096
+const InitTypeExtraCap: i64 = 16384
+
+mut tyKinds: Ptr              = 0
+mut tySecs: Ptr               = 0
+mut tyP1s: Ptr                = 0
+mut tyP2s: Ptr                = 0
+mut tyExtraOffs: Ptr          = 0
+mut tyExtraLens: Ptr          = 0
+mut typeCap: i64              = 0
+share mut typeCount: i64      = 0
+
+mut typeExtra: Ptr            = 0
+mut typeExtraCap: i64         = 0
+share mut typeExtraCount: i64 = 0
+
+fn growTypeCol(oldBuf: Ptr, count: i64, nextCap: i64) -> Ptr {
+    let nextBuf: Ptr = mem_alloc(nextCap * 8)
+    if oldBuf != 0 and count > 0 { mem_copy(nextBuf, oldBuf, count * 8) }
+    return nextBuf
+}
+
+fn ensureTypeCap(needed: i64) {
+    if tyKinds != 0 and needed < typeCap { return }
+    let prevExt: Extent = if root_ext_desc != 0 { extent_push_active(root_ext_desc) } else { 0 }
+    mut nextCap: i64 = if typeCap > 0 { typeCap } else { InitTypeCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    tyKinds     = growTypeCol(tyKinds, typeCount, nextCap)
+    tySecs      = growTypeCol(tySecs, typeCount, nextCap)
+    tyP1s       = growTypeCol(tyP1s, typeCount, nextCap)
+    tyP2s       = growTypeCol(tyP2s, typeCount, nextCap)
+    tyExtraOffs = growTypeCol(tyExtraOffs, typeCount, nextCap)
+    tyExtraLens = growTypeCol(tyExtraLens, typeCount, nextCap)
+    typeCap     = nextCap
+    if prevExt != 0 { extent_pop_active(prevExt) }
+}
+
+fn ensureTypeExtraCap(needed: i64) {
+    if typeExtra != 0 and needed <= typeExtraCap { return }
+    let prevExt: Extent = if root_ext_desc != 0 { extent_push_active(root_ext_desc) } else { 0 }
+    mut nextCap: i64 = if typeExtraCap > 0 { typeExtraCap } else { InitTypeExtraCap }
+    while nextCap < needed { nextCap = nextCap * 2 }
+    typeExtra    = growTypeCol(typeExtra, typeExtraCount, nextCap)
+    typeExtraCap = nextCap
+    if prevExt != 0 { extent_pop_active(prevExt) }
+}
+
+share fn internTypeRaw(kind: i64, sec: i64, p1: i64, p2: i64, args: Ptr, nargs: i64) -> TypeId {
+    for i of 0..typeCount {
+        if get64(tyKinds + i * 8) == kind and get64(tySecs + i * 8) == sec and
+           get64(tyP1s + i * 8) == p1 and get64(tyP2s + i * 8) == p2 and
+           get64(tyExtraLens + i * 8) == nargs {
+            if nargs == 0 { return i }
+            let off: i64 = get64(tyExtraOffs + i * 8)
+            mut same: bool = true
+            for j of 0..nargs {
+                if get64(typeExtra + (off + j) * 8) != get64(args + j * 8) {
+                    same = false
+                    break
+                }
+            }
+            if same { return i }
+        }
+    }
+    ensureTypeCap(typeCount)
+    let tid: TypeId = typeCount
+    typeCount += 1
+    set64(tyKinds + tid * 8, kind)
+    set64(tySecs + tid * 8, sec)
+    set64(tyP1s + tid * 8, p1)
+    set64(tyP2s + tid * 8, p2)
+    if nargs > 0 and args != 0 {
+        ensureTypeExtraCap(typeExtraCount + nargs)
+        let off: i64 = typeExtraCount
+        for j of 0..nargs {
+            set64(typeExtra + (off + j) * 8, get64(args + j * 8))
+        }
+        typeExtraCount += nargs
+        set64(tyExtraOffs + tid * 8, off)
+        set64(tyExtraLens + tid * 8, nargs)
+    } else {
+        set64(tyExtraOffs + tid * 8, 0)
+        set64(tyExtraLens + tid * 8, 0)
+    }
+    return tid
+}
+
+share fn resetTypes() {
+    ensureTypeCap(0)
+    ensureTypeExtraCap(1)
+    typeCount = 0
+    typeExtraCount = 0
+    internTypeRaw(KindError,   0, 0,    0, 0, 0)
+    internTypeRaw(KindVoid,    0, 0,    0, 0, 0)
+    internTypeRaw(KindNever,   0, 0,    0, 0, 0)
+    internTypeRaw(KindBool,    0, 0,    0, 0, 0)
+    internTypeRaw(KindStr,     0, 0,    0, 0, 0)
+    internTypeRaw(KindF32,     0, 0,    0, 0, 0)
+    internTypeRaw(KindF64,     0, 0,    0, 0, 0)
+    internTypeRaw(KindIntLit,  0, 0,    0, 0, 0)
+    internTypeRaw(KindNoneLit, 0, 0,    0, 0, 0)
+    internTypeRaw(KindInt,     0, 8,    1, 0, 0)
+    internTypeRaw(KindInt,     0, 16,   1, 0, 0)
+    internTypeRaw(KindInt,     0, 32,   1, 0, 0)
+    internTypeRaw(KindInt,     0, 64,   1, 0, 0)
+    internTypeRaw(KindInt,     0, 128,  1, 0, 0)
+    internTypeRaw(KindInt,     0, 8,    0, 0, 0)
+    internTypeRaw(KindInt,     0, 16,   0, 0, 0)
+    internTypeRaw(KindInt,     0, 32,   0, 0, 0)
+    internTypeRaw(KindInt,     0, 64,   0, 0, 0)
+    internTypeRaw(KindInt,     0, 128,  0, 0, 0)
+    internTypeRaw(KindInt,     0, 256,  0, 0, 0)
+    internTypeRaw(KindInt,     0, 1024, 0, 0, 0)
+    internTypeRaw(KindInt,     0, 1024, 1, 0, 0)
+}
+
+// Type record field readers
+share fn typeKind(tid: TypeId) -> i64 {
+    if tid <= 0 or tid >= typeCount { return KindError }
+    return get64(tyKinds + tid * 8)
+}
+
+share fn typeSec(tid: TypeId) -> i64 {
+    if tid <= 0 or tid >= typeCount { return SecNone }
+    return get64(tySecs + tid * 8)
+}
+
+share fn typeP1(tid: TypeId) -> i64 {
+    if tid <= 0 or tid >= typeCount { return 0 }
+    return get64(tyP1s + tid * 8)
+}
+
+share fn typeP2(tid: TypeId) -> i64 {
+    if tid <= 0 or tid >= typeCount { return 0 }
+    return get64(tyP2s + tid * 8)
+}
+
+share fn typeExtraLen(tid: TypeId) -> i64 {
+    if tid <= 0 or tid >= typeCount { return 0 }
+    return get64(tyExtraLens + tid * 8)
+}
+
+share fn typeExtraAt(tid: TypeId, idx: i64) -> i64 {
+    if tid <= 0 or tid >= typeCount { return 0 }
+    let off: i64 = get64(tyExtraOffs + tid * 8)
+    if idx < 0 or idx >= get64(tyExtraLens + tid * 8) { return 0 }
+    return get64(typeExtra + (off + idx) * 8)
+}
+
+// Quick type category predicates
+share fn isErrorType(tid: TypeId) -> bool  { return tid == TyError }
+share fn isSecretType(tid: TypeId) -> bool { return (typeSec(tid) & SecSecret) != 0 }
+share fn isTaintType(tid: TypeId) -> bool  { return (typeSec(tid) & SecTaint) != 0 }
+
+share fn isIntType(tid: TypeId) -> bool {
+    let kind: i64 = typeKind(tid)
+    return kind == KindInt or kind == KindIntLit
+}
+
+share fn isFloatType(tid: TypeId) -> bool {
+    let kind: i64 = typeKind(tid)
+    return kind == KindF32 or kind == KindF64
+}
+
+// Attach security qualifier bits (`secret` / `taint`) to an existing type
+share fn withSecType(tid: TypeId, secBits: i64) -> TypeId {
+    if tid == TyError or secBits == typeSec(tid) { return tid }
+    let len: i64 = get64(tyExtraLens + tid * 8)
+    let ptr: Ptr = if len > 0 { typeExtra + get64(tyExtraOffs + tid * 8) * 8 } else { 0 }
+    return internTypeRaw(get64(tyKinds + tid * 8), secBits, get64(tyP1s + tid * 8), get64(tyP2s + tid * 8), ptr, len)
+}
+
+share fn stripSecType(tid: TypeId) -> TypeId {
+    return withSecType(tid, SecNone)
+}
+
+share fn makeIntType(bits: i64, isSigned: bool) -> TypeId {
+    if bits < 0 or bits > 1024 or (isSigned and bits == 0) { return TyError }
+    return internTypeRaw(KindInt, SecNone, bits, if isSigned { 1 } else { 0 }, 0, 0)
+}
+
+share fn makeSliceType(elem: TypeId) -> TypeId {
+    if elem == TyError { return TyError }
+    return internTypeRaw(KindSlice, SecNone, elem, 0, 0, 0)
+}
+
+share fn makeArrayType(elem: TypeId, len: i64) -> TypeId {
+    if elem == TyError { return TyError }
+    return internTypeRaw(KindArray, SecNone, elem, len, 0, 0)
+}
+
+share fn makePtrType(elem: TypeId, isMut: bool) -> TypeId {
+    if elem == TyError { return TyError }
+    return internTypeRaw(KindPtr, SecNone, elem, if isMut { 1 } else { 0 }, 0, 0)
+}
+
+share fn makeOptType(inner: TypeId) -> TypeId {
+    if inner == TyError { return TyError }
+    return internTypeRaw(KindOpt, SecNone, inner, 0, 0, 0)
+}
+
+share fn makeFallibleType(okType: TypeId, errType: TypeId) -> TypeId {
+    if okType == TyError or errType == TyError { return TyError }
+    return internTypeRaw(KindFallible, SecNone, okType, errType, 0, 0)
+}
+
+share fn makeTupleType(elems: Ptr, count: i64) -> TypeId {
+    return internTypeRaw(KindTuple, SecNone, 0, 0, elems, count)
+}
+
+share fn makeFnType(params: Ptr, count: i64, retType: TypeId, authMask: i64) -> TypeId {
+    return internTypeRaw(KindFn, SecNone, retType, authMask, params, count)
+}
+
+share fn makeStructType(structId: i64, args: Ptr, count: i64) -> TypeId {
+    return internTypeRaw(KindStruct, SecNone, structId, 0, args, count)
+}
+
+share fn makeEnumType(enumId: i64, args: Ptr, count: i64) -> TypeId {
+    return internTypeRaw(KindEnum, SecNone, enumId, 0, args, count)
+}
+
+share fn makeGenParamType(name: InternId, idx: i64) -> TypeId {
+    return internTypeRaw(KindGenParam, SecNone, name, idx, 0, 0)
+}
+
+share fn makeExtentType(depth: i64) -> TypeId {
+    return internTypeRaw(KindExtent, SecNone, depth, 0, 0, 0)
+}
+
+share fn makeErrUnionType(errs: Ptr, count: i64) -> TypeId {
+    if count == 1 { return get64(errs) }
+    return internTypeRaw(KindErrUnion, SecNone, 0, 0, errs, count)
+}
+
+share fn lookupPrimType(name: InternId) -> TypeId {
+    if name == IdI64  { return TyI64 }
+    if name == IdU64  { return TyU64 }
+    if name == IdF64  { return TyF64 }
+    if name == IdF32  { return TyF32 }
+    if name == IdBool { return TyBool }
+    if name == IdStr  { return TyStr }
+    if name == IdVoid { return TyVoid }
+
+    let ptr: Ptr = internPtr(name)
+    let len: ByteLen = internLen(name)
+    if len < 2 or len > 5 { return -1 }
+    let lead: i64 = get8(ptr)
+    if lead != 'i' and lead != 'u' { return -1 }
+
+    mut bits: i64 = 0
+    for i of 1..len {
+        let ch: i64 = get8(ptr + i)
+        if ch < '0' or ch > '9' { return -1 }
+        bits = bits * 10 + (ch - '0')
+    }
+    if bits > 1024 or (lead == 'i' and bits == 0) { return TyError }
+    return makeIntType(bits, lead == 'i')
+}
+
+share fn typesCompat(expected: TypeId, actual: TypeId) -> bool {
+    if expected == TyError or actual == TyError { return true }
+    if actual == TyNever { return true }
+    let exp: TypeId = stripSecType(expected)
+    let act: TypeId = stripSecType(actual)
+    if exp == act { return true }
+    if typeKind(act) == KindIntLit and typeKind(exp) == KindInt { return true }
+    if typeKind(exp) == KindIntLit and typeKind(act) == KindInt { return true }
+    if act == TyStr and exp == TyI64 { return true }
+    if (typeKind(act) == KindEnum or typeKind(act) == KindExtent) and exp == TyI64 { return true }
+    if typeKind(act) == KindNoneLit and typeKind(exp) == KindOpt { return true }
+    if typeKind(exp) == KindSlice and typeKind(act) == KindArray {
+        return typesCompat(typeP1(exp), typeP1(act))
+    }
+    if typeKind(exp) == KindOpt and typeKind(act) == KindOpt { return typesCompat(typeP1(exp), typeP1(act)) }
+    if typeKind(exp) == KindOpt and typesCompat(typeP1(exp), act) { return true }
+    if typeKind(exp) == KindErrUnion {
+        let count: i64 = typeExtraLen(exp)
+        for i of 0..count {
+            if typesCompat(typeExtraAt(exp, i), act) { return true }
+        }
+    }
+    if typeKind(exp) == KindTuple and typeKind(act) == KindTuple {
+        let count: i64 = typeExtraLen(exp)
+        if typeExtraLen(act) != count { return false }
+        for i of 0..count {
+            if not typesCompat(typeExtraAt(exp, i), typeExtraAt(act, i)) { return false }
+        }
+        return true
+    }
+    if typeKind(exp) == KindFn and typeKind(act) == KindFn {
+        if not typesCompat(typeP1(exp), typeP1(act)) { return false }
+        let count: i64 = typeExtraLen(exp)
+        if typeExtraLen(act) != count { return false }
+        for i of 0..count {
+            if not typesCompat(typeExtraAt(exp, i), typeExtraAt(act, i)) { return false }
+        }
+        return true
+    }
+    if typeKind(exp) == KindFallible and typeKind(act) == KindFallible {
+        return typesCompat(typeP1(exp), typeP1(act)) and typesCompat(typeP2(exp), typeP2(act))
+    }
+    if typeKind(exp) == KindFallible and typesCompat(typeP1(exp), act) { return true }
+    return false
+}
+
+share fn checkSecFlow(expected: TypeId, actual: TypeId) -> i64 {
+    if expected == TyError or actual == TyError { return 0 }
+    let expSec: i64 = typeSec(expected)
+    let actSec: i64 = typeSec(actual)
+    if (actSec & SecSecret) != 0 and (expSec & SecSecret) == 0 { return 3 }
+    if (actSec & SecTaint) != 0 and (expSec & SecTaint) == 0 { return 4 }
+    let exp: TypeId = stripSecType(expected)
+    let act: TypeId = stripSecType(actual)
+    if typeKind(exp) == KindTuple and typeKind(act) == KindTuple and typeExtraLen(exp) == typeExtraLen(act) {
+        let count: i64 = typeExtraLen(exp)
+        for i of 0..count {
+            let sub: i64 = checkSecFlow(typeExtraAt(exp, i), typeExtraAt(act, i))
+            if sub != 0 { return sub }
+        }
+    }
+    return 0
+}
+
+share fn typeShape(tid: TypeId) -> i64 {
+    let kind: i64 = typeKind(tid)
+    if kind == KindPtr or kind == KindSlice or kind == KindStr or kind == KindExtent { return GcShapePtr }
+    if kind == KindF64 or kind == KindF32 { return GcShapeF64 }
+    if kind == KindBool or (kind == KindInt and typeP1(tid) <= 64) { return GcShapeI64 }
+    return GcShapeAgg
+}
+
+// Return true if `T?` can reuse a niche value instead of adding a tag word
+share fn canNicheOpt(inner: TypeId) -> bool {
+    let kind: i64 = typeKind(stripSecType(inner))
+    return kind == KindBool or kind == KindPtr or kind == KindStr or kind == KindFn or kind == KindEnum
+}
+
+share fn fieldStorageBytes(tid: TypeId) -> i64 {
+    let base: TypeId = stripSecType(tid)
+    let kind: i64 = typeKind(base)
+    if kind == KindBool { return 1 }
+    if kind == KindF32 { return 4 }
+    if kind == KindInt {
+        let bits: i64 = typeP1(base)
+        if bits <= 8 { return 1 }
+        if bits <= 32 { return 4 }
+    }
+    return 8
+}
+
+share fn typeByteSize(tid: TypeId) -> i64 {
+    let kind: i64 = typeKind(tid)
+    when kind {
+        KindVoid | KindNever | KindError => { return 0 }
+        KindBool => { return 1 }
+        KindF32  => { return 4 }
+        KindF64 | KindPtr | KindExtent | KindFn => { return 8 }
+        KindStr | KindSlice => { return 16 }
+        KindInt => {
+            let bits: i64 = typeP1(tid)
+            if bits == 0 { return 0 }
+            if bits <= 8 { return 1 }
+            if bits <= 16 { return 2 }
+            if bits <= 32 { return 4 }
+            if bits <= 64 { return 8 }
+            return ((bits + 63) / 64) * 8
+        }
+        KindOpt => {
+            let inner: TypeId = typeP1(tid)
+            if canNicheOpt(inner) { return typeByteSize(inner) }
+            return 8 + typeByteSize(inner)
+        }
+        KindFallible => {
+            let okSize: i64 = typeByteSize(typeP1(tid))
+            let errSize: i64 = typeByteSize(typeP2(tid))
+            return 8 + (if okSize > errSize { okSize } else { errSize })
+        }
+        KindArray => { return typeByteSize(typeP1(tid)) * typeP2(tid) }
+        KindTuple => {
+            mut total: i64 = 0
+            let count: i64 = typeExtraLen(tid)
+            for i of 0..count {
+                mut size: i64 = typeByteSize(typeExtraAt(tid, i))
+                if size < 8 { size = 8 }
+                total += size
+            }
+            return total
+        }
+        _ => { return 8 }
+    }
+}

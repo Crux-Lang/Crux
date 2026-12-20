@@ -1,0 +1,266 @@
+// locates embedded UEIA section across ELF64/32, PE32+/32, Mach-O 64, Wasm, and Unix .a
+
+summon ./format
+
+mut eiaUlebPos: i64 = 0
+
+fn eiaReadUleb(buf: i64, sz: i64) -> i64 {
+    mut res: i64 = 0
+    mut sh: i64 = 0
+    while eiaUlebPos < sz and sh < 63 {
+        let b: i64 = get8(buf + eiaUlebPos)
+        eiaUlebPos += 1
+        res |= (b & 127) << sh
+        if (b & 128) == 0 {
+            return res
+        }
+        sh += 7
+    }
+    return -1
+}
+
+fn eiaParseDec(buf: i64, len: i64) -> i64 {
+    mut v: i64 = 0
+    for i of 0..len {
+        let c: i64 = get8(buf + i)
+        if c >= '0' and c <= '9' { v = v * 10 + (c - '0') }
+        else if c == ' ' { break }
+        else { return -1 }
+    }
+    return v
+}
+
+fn eiaFindElf(img: i64, sz: i64, outInfo: i64) -> i64 {
+    set64(outInfo + 0, CONT_ELF64)
+    let eclass: i64 = get8(img + 4)
+    mut shoff: i64 = 0
+    mut shent: i64 = 0
+    mut shnum: i64 = 0
+    mut shstr: i64 = 0
+    if eclass == 2 {
+        if sz < 64 { return EIA_ERR_BAD_FORMAT }
+        shoff = get64(img + 40)
+        shent = get16(img + 58)
+        shnum = get16(img + 60)
+        shstr = get16(img + 62)
+        if shent < 64 { return EIA_ERR_NO_SECTION }
+    } else if eclass == 1 {
+        if sz < 52 { return EIA_ERR_BAD_FORMAT }
+        shoff = get32(img + 32)
+        shent = get16(img + 46)
+        shnum = get16(img + 48)
+        shstr = get16(img + 50)
+        if shent < 40 { return EIA_ERR_NO_SECTION }
+    } else {
+        return EIA_ERR_BAD_FORMAT
+    }
+    if shoff <= 0 or shnum <= 0 or shnum > 4096 or shstr >= shnum { return EIA_ERR_NO_SECTION }
+    if shoff + shnum * shent > sz { return EIA_ERR_BAD_FORMAT }
+    let strSh: i64 = img + shoff + shstr * shent
+    mut strOff: i64 = 0
+    mut strSz: i64 = 0
+    if eclass == 2 {
+        strOff = get64(strSh + 24)
+        strSz = get64(strSh + 32)
+    } else {
+        strOff = get32(strSh + 16)
+        strSz = get32(strSh + 20)
+    }
+    if strOff < 0 or strSz < 0 or strOff + strSz > sz { return EIA_ERR_BAD_FORMAT }
+
+    mut found: bool = false
+    for i of 0..shnum {
+        let sh: i64 = img + shoff + i * shent
+        let nmOff: i64 = get32(sh + 0)
+        mut sOff: i64 = 0
+        mut sSz: i64 = 0
+        if eclass == 2 {
+            sOff = get64(sh + 24)
+            sSz = get64(sh + 32)
+        } else {
+            sOff = get32(sh + 16)
+            sSz = get32(sh + 20)
+        }
+        if nmOff >= 0 and nmOff < strSz {
+            let nm: i64 = img + strOff + nmOff
+            if str_eq(nm, ".eia") {
+                if sOff < 0 or sSz < 0 or sOff + sSz > sz { return EIA_ERR_BAD_FORMAT }
+                set64(outInfo + 8, sOff)
+                set64(outInfo + 16, sSz)
+                found = true
+            } else if str_eq(nm, ".text") {
+                if sOff < 0 or sSz < 0 or sOff + sSz > sz { return EIA_ERR_BAD_FORMAT }
+                set64(outInfo + 24, sOff)
+                set64(outInfo + 32, sSz)
+            }
+        }
+    }
+    if found { return EIA_OK }
+    return EIA_ERR_NO_SECTION
+}
+
+fn eiaFindPe(img: i64, sz: i64, outInfo: i64) -> i64 {
+    set64(outInfo + 0, CONT_PE32P)
+    let pe: i64 = get32(img + 0x3C)
+    if pe <= 0 or pe + 24 > sz { return EIA_ERR_BAD_FORMAT }
+    if get8(img + pe) != 'P' or get8(img + pe + 1) != 'E' or get8(img + pe + 2) != 0 or get8(img + pe + 3) != 0 {
+        return EIA_ERR_BAD_FORMAT
+    }
+    let nsec: i64 = get16(img + pe + 6)
+    let optSz: i64 = get16(img + pe + 20)
+    let secTab: i64 = pe + 24 + optSz
+    if secTab + nsec * 40 > sz { return EIA_ERR_BAD_FORMAT }
+    mut found: bool = false
+    for i of 0..nsec {
+        let s: i64 = img + secTab + i * 40
+        let vsz: i64 = get32(s + 8)
+        let rsz: i64 = get32(s + 16)
+        let raw: i64 = get32(s + 20)
+        if mem_eq(s, ".eia", 4) and get8(s + 4) == 0 {
+            mut elen: i64 = vsz
+            if elen == 0 or elen > rsz { elen = rsz }
+            if raw < 0 or elen < 0 or raw + elen > sz { return EIA_ERR_BAD_FORMAT }
+            set64(outInfo + 8, raw)
+            set64(outInfo + 16, elen)
+            found = true
+        } else if mem_eq(s, ".text", 5) and get8(s + 5) == 0 {
+            if raw < 0 or vsz < 0 or raw + vsz > sz { return EIA_ERR_BAD_FORMAT }
+            set64(outInfo + 24, raw)
+            set64(outInfo + 32, vsz)
+        }
+    }
+    if found { return EIA_OK }
+    return EIA_ERR_NO_SECTION
+}
+
+fn eiaFindMacho(img: i64, sz: i64, outInfo: i64) -> i64 {
+    set64(outInfo + 0, CONT_MACHO64)
+    if sz < 32 { return EIA_ERR_BAD_FORMAT }
+    let ncmds: i64 = get32(img + 16)
+    mut pos: i64 = 32
+    mut found: bool = false
+    for i of 0..ncmds {
+        if pos + 8 > sz { return EIA_ERR_BAD_FORMAT }
+        let cmd: i64 = get32(img + pos)
+        let csz: i64 = get32(img + pos + 4)
+        if csz < 8 or pos + csz > sz { return EIA_ERR_BAD_FORMAT }
+        if cmd == 0x19 and csz >= 72 {
+            let seg: i64 = img + pos + 8
+            if mem_eq(seg, "__EIA", 5) and get8(seg + 5) == 0 {
+                let foff: i64 = get64(img + pos + 40)
+                let fsz: i64 = get64(img + pos + 48)
+                if foff < 0 or fsz < 0 or foff + fsz > sz { return EIA_ERR_BAD_FORMAT }
+                set64(outInfo + 8, foff)
+                set64(outInfo + 16, fsz)
+                found = true
+            } else if mem_eq(seg, "__TEXT", 6) and get8(seg + 6) == 0 {
+                let nsects: i64 = get32(img + pos + 64)
+                if pos + 72 + nsects * 80 > pos + csz { return EIA_ERR_BAD_FORMAT }
+                for si of 0..nsects {
+                    let sc: i64 = img + pos + 72 + si * 80
+                    if mem_eq(sc, "__text", 6) and get8(sc + 6) == 0 {
+                        let toff: i64 = get32(sc + 48)
+                        let tsz: i64 = get64(sc + 40)
+                        if toff < 0 or tsz < 0 or toff + tsz > sz { return EIA_ERR_BAD_FORMAT }
+                        set64(outInfo + 24, toff)
+                        set64(outInfo + 32, tsz)
+                    }
+                }
+            }
+        }
+        pos += csz
+    }
+    if found { return EIA_OK }
+    return EIA_ERR_NO_SECTION
+}
+
+fn eiaFindWasm(img: i64, sz: i64, outInfo: i64) -> i64 {
+    set64(outInfo + 0, CONT_WASM)
+    mut pos: i64 = 8
+    mut found: bool = false
+    while pos < sz {
+        let sid: i64 = get8(img + pos)
+        eiaUlebPos = pos + 1
+        let slen: i64 = eiaReadUleb(img, sz)
+        let sstart: i64 = eiaUlebPos
+        if slen < 0 or sstart + slen > sz { return EIA_ERR_BAD_FORMAT }
+        if sid == 10 {
+            set64(outInfo + 24, sstart)
+            set64(outInfo + 32, slen)
+        } else if sid == 0 {
+            eiaUlebPos = sstart
+            let nlen: i64 = eiaReadUleb(img, sstart + slen)
+            let npos: i64 = eiaUlebPos
+            if nlen == 3 and npos + 3 <= sstart + slen and mem_eq(img + npos, "eia", 3) {
+                set64(outInfo + 8, npos + 3)
+                set64(outInfo + 16, (sstart + slen) - (npos + 3))
+                found = true
+            }
+        }
+        pos = sstart + slen
+    }
+    if found { return EIA_OK }
+    return EIA_ERR_NO_SECTION
+}
+
+fn eiaFindAr(img: i64, sz: i64, outInfo: i64) -> i64 {
+    set64(outInfo + 0, CONT_AR)
+    mut pos: i64 = 8
+    mut found: bool = false
+    while pos + 60 <= sz {
+        if get8(img + pos + 58) != 0x60 or get8(img + pos + 59) != 0x0A { return EIA_ERR_BAD_FORMAT }
+        let msz: i64 = eiaParseDec(img + pos + 48, 10)
+        if msz < 0 or pos + 60 + msz > sz { return EIA_ERR_BAD_FORMAT }
+        let moff: i64 = pos + 60
+        if mem_eq(img + pos, ".eia/", 5) or mem_eq(img + pos, ".eia ", 5) or mem_eq(img + pos, "eia/", 4) {
+            set64(outInfo + 8, moff)
+            set64(outInfo + 16, msz)
+            found = true
+        } else if mem_eq(img + pos, "code/", 5) or mem_eq(img + pos, "code ", 5) {
+            set64(outInfo + 24, moff)
+            set64(outInfo + 32, msz)
+        }
+        pos = moff + msz
+        if (pos & 1) != 0 { pos += 1 }
+    }
+    if found { return EIA_OK }
+    return EIA_ERR_NO_SECTION
+}
+
+fn eiaFindRawBoot(img: i64, sz: i64, outInfo: i64) -> i64 {
+    if sz < 32 + EIA_HDR_SIZE { return EIA_ERR_BAD_FORMAT }
+    let tr: i64 = img + sz - 32
+    if not mem_eq(tr, "CRUXBOOT", 8) { return EIA_ERR_BAD_FORMAT }
+    let eoff: i64 = get64(tr + 8)
+    let coff: i64 = get64(tr + 16)
+    let clen: i64 = get64(tr + 24)
+    if eoff < 0 or coff < 0 or clen < 0 { return EIA_ERR_BAD_FORMAT }
+    if coff + clen > eoff or eoff + EIA_HDR_SIZE > sz - 32 { return EIA_ERR_BAD_FORMAT }
+    set64(outInfo + 0, CONT_RAW_BOOT)
+    set64(outInfo + 8, eoff)
+    set64(outInfo + 16, sz - 32 - eoff)
+    set64(outInfo + 24, coff)
+    set64(outInfo + 32, clen)
+    return EIA_OK
+}
+
+share fn eiaFindInContainer(img: i64, sz: i64, outInfo: i64) -> i64 {
+    mem_zero(outInfo, 40)
+    if sz < 8 { return EIA_ERR_BAD_FORMAT }
+    if get8(img) == 0x7F and get8(img + 1) == 'E' and get8(img + 2) == 'L' and get8(img + 3) == 'F' {
+        return eiaFindElf(img, sz, outInfo)
+    }
+    if get8(img) == 'M' and get8(img + 1) == 'Z' and sz >= 0x100 {
+        return eiaFindPe(img, sz, outInfo)
+    }
+    if get32(img + 0) == 0xFEEDFACF {
+        return eiaFindMacho(img, sz, outInfo)
+    }
+    if get8(img) == 0 and get8(img + 1) == 'a' and get8(img + 2) == 's' and get8(img + 3) == 'm' {
+        return eiaFindWasm(img, sz, outInfo)
+    }
+    if sz >= 68 and mem_eq(img, "!<arch>\n", 8) {
+        return eiaFindAr(img, sz, outInfo)
+    }
+    return eiaFindRawBoot(img, sz, outInfo)
+}

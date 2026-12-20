@@ -1,0 +1,287 @@
+summon ./state
+
+// Type-check built-in compiler functions (`say`, `ct_select`, `some`, raw ops, sanitizers)
+share fn checkBuiltinCall(tree: Ptr, callNode: CstNode, name: InternId) -> TypeId {
+    let argCount: i64 = cstChildCount(tree, callNode) - 1
+    let span: Span64 = cstSpan(tree, callNode)
+
+    if internEq(name, "say") {
+        recordDirectCapEffect(checkCurFn, AuthIoStdout, safeLocalGrant)
+        if requireAuth(AuthIoStdout, span, "say", 3) {
+            markFnDirectCapDiag(checkCurFn)
+        }
+        for i of 0..argCount {
+            let argNode: CstNode = cstNthChild(tree, callNode, i + 1)
+            let argTy: TypeId = checkExpr(tree, argNode, TyError, false)
+            checkFlowSec(TyStr, argTy, cstSpan(tree, argNode))
+        }
+        return TyVoid
+    }
+    if internEq(name, "release_secret") or internEq(name, "bless_clean") {
+        if argCount != 1 {
+            emitDiag("E-TYP-002", DiagExitSema, span, "security sanitizer expects 1 argument", 0, 0, 0)
+            return TyError
+        }
+        let argTy: TypeId = checkExpr(tree, cstNthChild(tree, callNode, 1), TyError, false)
+        let mask: i64 = if internEq(name, "release_secret") { ~SecSecret } else { ~SecTaint }
+        return withSecType(argTy, typeSec(argTy) & mask)
+    }
+    if internEq(name, "ct_select") {
+        if argCount != 3 {
+            emitDiag("E-TYP-002", DiagExitSema, span, "ct_select(cond, a, b) expects 3 arguments", 0, 0, 0)
+            return TyError
+        }
+        let condNode: CstNode = cstNthChild(tree, callNode, 1)
+        let condTy: TypeId = checkExpr(tree, condNode, TyBool, false)
+        let leftTy: TypeId = checkExpr(tree, cstNthChild(tree, callNode, 2), TyError, false)
+        let rightNode: CstNode = cstNthChild(tree, callNode, 3)
+        let rightTy: TypeId = checkExpr(tree, rightNode, stripSecType(leftTy), false)
+        if not isErrorType(condTy) and typeKind(stripSecType(condTy)) != KindBool {
+            emitDiag("E-TYP-001", DiagExitSema, cstSpan(tree, condNode), "ct_select condition must be bool", 0, 0, 0)
+        }
+        checkAssignable(
+            stripSecType(leftTy), stripSecType(rightTy), cstSpan(tree, rightNode),
+            "ct_select branch types must match"
+        )
+        return withSecType(leftTy, typeSec(condTy) | typeSec(leftTy) | typeSec(rightTy))
+    }
+    if internEq(name, "load8") or internEq(name, "load16") or internEq(name, "load32") or
+       internEq(name, "load64") or internEq(name, "store8") or internEq(name, "store16") or
+       internEq(name, "store32") or internEq(name, "store64") or internEq(name, "syscall") or
+       internEq(name, "store128") or internEq(name, "store256") or
+       internEq(name, "store512") or internEq(name, "store1024") {
+        requireUnchecked(span, internPtr(name), internLen(name))
+        for i of 0..argCount { checkExpr(tree, cstNthChild(tree, callNode, i + 1), TyError, false) }
+        return TyI64
+    }
+    if internEq(name, "load128") or internEq(name, "load256") or
+       internEq(name, "load512") or internEq(name, "load1024") {
+        requireUnchecked(span, internPtr(name), internLen(name))
+        for i of 0..argCount { checkExpr(tree, cstNthChild(tree, callNode, i + 1), TyError, false) }
+        if internEq(name, "load128") { return TyU128 }
+        if internEq(name, "load256") { return TyU256 }
+        if internEq(name, "load512") { return makeIntType(512, false) }
+        return TyU1024
+    }
+    if internEq(name, "some") {
+        if argCount != 1 { return TyError }
+        return makeOptType(checkExpr(tree, cstNthChild(tree, callNode, 1), TyError, false))
+    }
+    if internEq(name, "f64_to_bits") {
+        if argCount != 1 { return TyError }
+        checkExpr(tree, cstNthChild(tree, callNode, 1), TyF64, false)
+        return TyU64
+    }
+    return -1
+}
+
+fn checkCastMethod(methodName: InternId, recvTy: TypeId) -> TypeId {
+    let ptr: Ptr = internPtr(methodName)
+    let len: i64 = internLen(methodName)
+    if len < 5 or get8(ptr) != 't' or get8(ptr + 1) != 'o' or get8(ptr + 2) != '_' { return -1 }
+    let sufId: InternId = internSlice(ptr + 3, len - 3)
+    let dstTy: TypeId = lookupPrimType(sufId)
+    if dstTy < 0 or isErrorType(dstTy) { return -1 }
+    return withSecType(dstTy, typeSec(recvTy))
+}
+
+fn findNamedParam(paramStart: i64, paramCount: i64, argName: InternId) -> i64 {
+    for pi of 0..paramCount {
+        if skelParamName(paramStart + pi) == argName { return pi }
+    }
+    return -1
+}
+
+// Type-check arguments, generic inference, and return type of a resolved function call
+share fn checkFnCall(
+    tree: Ptr, callNode: CstNode, fnId: FnId, recvIsMut: bool, extraFirst: TypeId, hasExtra: bool
+) -> TypeId {
+    let tokens: Ptr = cstTokens(tree)
+    let span: Span64 = cstSpan(tree, callNode)
+    let fnName: InternId = skelFnName(fnId)
+
+    let callImpIdx: i64 = lastResolvedImp
+    checkFnVisibility(fnId, curCheckFile, span)
+    if checkCurFn >= 0 {
+        recordCapCallEdge(checkCurFn, fnId, span, safeLocalGrant, callImpIdx, false)
+    }
+    if safeInBake {
+        requireAuth(skelFnAuth(fnId), span, internPtr(fnName), internLen(fnName))
+    }
+    if skelFnRecv(fnId) >= 0 and (skelFnFlags(fnId) & CstFlagMut) != 0 and not recvIsMut {
+        emitDiag(
+            "E-TYP-003", DiagExitSema, span, "cannot call 'mut fn' method on immutable value",
+            "declare receiver with 'mut'", internPtr(fnName), internLen(fnName)
+        )
+    }
+    checkCallAliasing(tree, callNode)
+
+    let paramStart: i64 = skelFnParamStart(fnId)
+    let paramCount: i64 = skelFnParamCount(fnId)
+    let rawArgs: i64 = cstChildCount(tree, callNode) - 1
+    let totalArgs: i64 = rawArgs + (if hasExtra { 1 } else { 0 })
+    if totalArgs != paramCount {
+        emitDiag(
+            "E-TYP-002", DiagExitSema, span, "wrong number of arguments in call", 0, internPtr(fnName),
+            internLen(fnName)
+        )
+        return TyError
+    }
+
+    let genCount: i64 = skelFnGenCount(fnId)
+    let inferred: Ptr = if genCount > 0 { mem_alloc(genCount * 8) } else { 0 }
+    for gi of 0..genCount {
+        set64(inferred + gi * 8, TyError)
+    }
+
+    for argIdx of 0..totalArgs {
+        mut paramIdx: i64 = argIdx
+        mut argTy: TypeId = TyError
+        mut argSpan: Span64 = span
+
+        if hasExtra and argIdx == 0 {
+            argTy = extraFirst
+        } else {
+            let childIdx: i64 = if hasExtra { argIdx } else { argIdx + 1 }
+            let argNode: CstNode = cstNthChild(tree, callNode, childIdx)
+            argSpan = cstSpan(tree, argNode)
+            mut valNode: CstNode = argNode
+            if cstKind(tree, argNode) == NodeNamedArg {
+                let argName: InternId = streamVal(tokens, cstTok(tree, argNode))
+                paramIdx = findNamedParam(paramStart, paramCount, argName)
+                if paramIdx < 0 {
+                    emitDiag(
+                        "E-TYP-002", DiagExitSema, argSpan, "unknown named argument in call", 0, internPtr(argName),
+                        internLen(argName)
+                    )
+                    continue
+                }
+                valNode = cstFirst(tree, argNode)
+            }
+            let rawParamTy: TypeId = skelParamType(paramStart + paramIdx)
+            let expTy: TypeId = if genCount > 0 { substType(rawParamTy, inferred, genCount) } else { rawParamTy }
+            argTy = checkExpr(tree, valNode, expTy, false)
+        }
+
+        let rawParamTy: TypeId = skelParamType(paramStart + paramIdx)
+        if genCount > 0 and typeKind(stripSecType(rawParamTy)) == KindGenParam {
+            let gi: i64 = typeP2(stripSecType(rawParamTy))
+            if gi >= 0 and gi < genCount {
+                let prev: TypeId = get64(inferred + gi * 8)
+                let concrete: TypeId =
+                    if typeKind(stripSecType(argTy)) == KindIntLit { TyI64 } else { stripSecType(argTy) }
+                if prev == TyError { set64(inferred + gi * 8, concrete) }
+                else { checkAssignable(prev, argTy, argSpan, "inconsistent generic type argument inference") }
+            }
+        } else {
+            let expTy: TypeId = if genCount > 0 { substType(rawParamTy, inferred, genCount) } else { rawParamTy }
+            checkAssignable(expTy, argTy, argSpan, "argument type mismatch in call")
+        }
+    }
+
+    mut retTy: TypeId = skelFnRetType(fnId)
+    let errTy: TypeId = skelFnErrType(fnId)
+    if genCount > 0 {
+        checkGenBounds(fnId, inferred, genCount, span)
+        retTy = substType(retTy, inferred, genCount)
+        instantiateFn(fnId, inferred, genCount, retTy)
+    }
+    if errTy != 0 { return makeFallibleType(retTy, errTy) }
+    return retTy
+}
+
+// Type-check a call expression (`f(x)`, `obj.m(x)`, `mod.f(x)`, or closure call)
+share fn checkCallExpr(tree: Ptr, node: CstNode) -> TypeId {
+    let tokens: Ptr = cstTokens(tree)
+    let callee: CstNode = cstNthChild(tree, node, 0)
+
+    if cstKind(tree, callee) == NodeRecvField and checkCurRecv >= 0 {
+        let methodName: InternId = streamVal(tokens, cstTok(tree, callee))
+        let methodId: FnId = findFn(methodName, checkCurRecv)
+        if methodId >= 0 {
+            return setNodeType(node, checkFnCall(tree, node, methodId, checkCurRecvMut, TyError, false))
+        }
+        emitDiag(
+            "E-RES-002", DiagExitSema, cstSpan(tree, callee), "undefined method on receiver type", 0,
+            internPtr(methodName), internLen(methodName)
+        )
+        return setNodeType(node, TyError)
+    }
+
+    if cstKind(tree, callee) == NodeField {
+        let recvNode: CstNode = cstFirst(tree, callee)
+        let methodName: InternId = streamVal(tokens, cstTok(tree, callee))
+        if cstKind(tree, recvNode) == NodeIdent {
+            let aliasName: InternId = streamVal(tokens, cstTok(tree, recvNode))
+            if findLocal(aliasName) < 0 and (checkCurRecv < 0 or findStructField(checkCurRecv, aliasName) < 0) and
+                isModuleAlias(curCheckFile, aliasName) {
+                let aliasFn: FnId = findFnInModuleAlias(curCheckFile, aliasName, methodName)
+                if aliasFn >= 0 { return setNodeType(node, checkFnCall(tree, node, aliasFn, false, TyError, false)) }
+                emitDiag(
+                    "E-RES-002", DiagExitSema, cstSpan(tree, callee), "undefined function in summoned module",
+                    "verify symbol spelling and 'share fn' visibility", internPtr(methodName), internLen(methodName)
+                )
+                return setNodeType(node, TyError)
+            }
+        }
+        let recvTy: TypeId = checkExpr(tree, recvNode, TyError, false)
+        if isErrorType(recvTy) { return setNodeType(node, TyError) }
+        let recvBase: TypeId = stripSecType(recvTy)
+
+        let castTy: TypeId = checkCastMethod(methodName, recvTy)
+        if castTy >= 0 { return setNodeType(node, castTy) }
+        if internEq(methodName, "len") and
+            (typeKind(recvBase) == KindSlice or typeKind(recvBase) == KindStr or typeKind(recvBase) == KindArray) {
+            return setNodeType(node, TyI64)
+        }
+        if typeKind(recvBase) == KindEnum and findVariant(typeP1(recvBase), methodName) >= 0 {
+            let argCount: i64 = cstChildCount(tree, node) - 1
+            for ai of 0..argCount { checkExpr(tree, cstNthChild(tree, node, ai + 1), TyError, false) }
+            return setNodeType(node, recvTy)
+        }
+        if typeKind(recvBase) == KindStruct {
+            let methodId: FnId = findFn(methodName, typeP1(recvBase))
+            if methodId >= 0 {
+                let mutRecv: bool = exprIsMutable(tree, recvNode)
+                return setNodeType(node, checkFnCall(tree, node, methodId, mutRecv, TyError, false))
+            }
+        }
+        if typeKind(recvBase) == KindGenParam {
+            let specMeth: FnId = findGenBoundMethod(checkCurFn, typeP2(recvBase), methodName)
+            if specMeth >= 0 {
+                let mutRecv: bool = exprIsMutable(tree, recvNode)
+                return setNodeType(node, checkFnCall(tree, node, specMeth, mutRecv, TyError, false))
+            }
+        }
+        emitDiag(
+            "E-RES-002", DiagExitSema, cstSpan(tree, callee), "undefined method on type", 0, internPtr(methodName),
+            internLen(methodName)
+        )
+        return setNodeType(node, TyError)
+    }
+
+    if cstKind(tree, callee) == NodeIdent {
+        let name: InternId = streamVal(tokens, cstTok(tree, callee))
+        let builtinTy: TypeId = checkBuiltinCall(tree, node, name)
+        if builtinTy >= 0 { return setNodeType(node, builtinTy) }
+        let fnId: FnId = findVisibleFn(name, -1, curCheckFile)
+        if fnId >= 0 { return setNodeType(node, checkFnCall(tree, node, fnId, false, TyError, false)) }
+
+        let localId: LocalId = findLocal(name)
+        if localId >= 0 {
+            let fnTy: TypeId = stripSecType(localType(localId))
+            if typeKind(fnTy) == KindFn {
+                let argCount: i64 = cstChildCount(tree, node) - 1
+                for ai of 0..argCount { checkExpr(tree, cstNthChild(tree, node, ai + 1), TyError, false) }
+                return setNodeType(node, typeP1(fnTy))
+            }
+        }
+        let hint: Ptr = suggestName(name, true)
+        emitDiag(
+            "E-RES-002", DiagExitSema, cstSpan(tree, callee), "undefined function", hint, internPtr(name),
+            internLen(name)
+        )
+        return setNodeType(node, TyError)
+    }
+    return setNodeType(node, TyError)
+}

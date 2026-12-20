@@ -1,0 +1,172 @@
+summon ./stream
+
+fn isForbiddenControl(cp: i64, pos: i64) -> bool {
+    if cp == 0xFEFF and pos == 0 { return false }
+    if cp == 0x061C or cp == 0x200E or cp == 0x200F { return true }
+    if (cp >= 0x202A and cp <= 0x202E) or (cp >= 0x2066 and cp <= 0x2069) { return true }
+    return cp == 0x200B or cp == 0x200C or cp == 0x200D or cp == 0xFEFF
+}
+
+share fn checkSourceHygiene(file: i64, src: Ptr, len: ByteLen) -> bool {
+    mut ok: bool = true
+    mut i: i64 = 0
+    while i < len {
+        let b0: i64 = get8(src + i)
+        if b0 == 0 {
+            emitDiag(
+                "E-LEX-003", DiagExitLex, packSpan(file, i, 1), "forbidden NUL byte in source", "remove raw 0x00 bytes",
+                0, 0
+            )
+            ok = false
+            i += 1
+            continue
+        }
+        if b0 < 0x80 {
+            i += 1
+            continue
+        }
+
+        mut cp: i64 = 0
+        mut width: i64 = 1
+        if b0 >= 0xC2 and b0 <= 0xDF {
+            if i + 1 >= len {
+                emitDiag("E-LEX-001", DiagExitLex, packSpan(file, i, 1), "truncated 2-byte UTF-8 sequence", 0, 0, 0)
+                return false
+            }
+            let b1: i64 = get8(src + i + 1)
+            if (b1 & 0xC0) != 0x80 {
+                emitDiag("E-LEX-001", DiagExitLex, packSpan(file, i, 2), "invalid UTF-8 continuation byte", 0, 0, 0)
+                ok = false
+                i += 1
+                continue
+            }
+            cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+            width = 2
+        } else if b0 >= 0xE0 and b0 <= 0xEF {
+            if i + 2 >= len {
+                emitDiag("E-LEX-001", DiagExitLex, packSpan(file, i, 1), "truncated 3-byte UTF-8 sequence", 0, 0, 0)
+                return false
+            }
+            let b1: i64 = get8(src + i + 1)
+            let b2: i64 = get8(src + i + 2)
+            if (b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80 {
+                emitDiag("E-LEX-001", DiagExitLex, packSpan(file, i, 3), "invalid 3-byte UTF-8 sequence", 0, 0, 0)
+                ok = false
+                i += 1
+                continue
+            }
+            cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+            if cp < 0x800 or (cp >= 0xD800 and cp <= 0xDFFF) {
+                emitDiag(
+                    "E-LEX-001", DiagExitLex, packSpan(file, i, 3), "overlong or surrogate UTF-8 codepoint", 0, 0, 0
+                )
+                ok = false
+                i += 3
+                continue
+            }
+            width = 3
+        } else if b0 >= 0xF0 and b0 <= 0xF4 {
+            if i + 3 >= len {
+                emitDiag("E-LEX-001", DiagExitLex, packSpan(file, i, 1), "truncated 4-byte UTF-8 sequence", 0, 0, 0)
+                return false
+            }
+            let b1: i64 = get8(src + i + 1)
+            let b2: i64 = get8(src + i + 2)
+            let b3: i64 = get8(src + i + 3)
+            if (b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80 or (b3 & 0xC0) != 0x80 {
+                emitDiag("E-LEX-001", DiagExitLex, packSpan(file, i, 4), "invalid 4-byte UTF-8 sequence", 0, 0, 0)
+                ok = false
+                i += 1
+                continue
+            }
+            cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+            if cp < 0x10000 or cp > 0x10FFFF {
+                emitDiag("E-LEX-001", DiagExitLex, packSpan(file, i, 4), "out-of-range UTF-8 codepoint", 0, 0, 0)
+                ok = false
+                i += 4
+                continue
+            }
+            width = 4
+        } else {
+            emitDiag("E-LEX-001", DiagExitLex, packSpan(file, i, 1), "invalid UTF-8 lead byte", 0, 0, 0)
+            ok = false
+            i += 1
+            continue
+        }
+
+        if isForbiddenControl(cp, i) {
+            emitDiag(
+                "E-LEX-002", DiagExitLex, packSpan(file, i, width),
+                "forbidden Unicode BiDi or invisible control character", "remove Trojan Source overrides", 0, 0
+            )
+            ok = false
+        }
+        i += width
+    }
+    return ok
+}
+
+// Multiply a 16-limb (1024-bit) integer by `base` and add `digit`; returns false on overflow
+share fn wideMulAdd(limbs: Ptr, base: i64, digit: i64) -> bool {
+    mut carry: i64 = digit
+    for i of 0..16 {
+        let word: i64 = get64(limbs + i * 8)
+        let lo: i64   = (word & 0xFFFFFFFF) * base + carry
+        let hi: i64   = (ushr64(word, 32) & 0xFFFFFFFF) * base + ushr64(lo, 32)
+        set64(limbs + i * 8, (lo & 0xFFFFFFFF) | ((hi & 0xFFFFFFFF) << 32))
+        carry = ushr64(hi, 32)
+    }
+    return carry == 0
+}
+
+fn skipNestedComment() {
+    let start: i64 = lexPos
+    lexPos += 2
+    mut depth: i64 = 1
+    while lexPos < lexLen and depth > 0 {
+        let ch: i64 = get8(lexSrc + lexPos)
+        if ch == '\n' { lexNlBefore = true }
+        if ch == '/' and lexPos + 1 < lexLen and get8(lexSrc + lexPos + 1) == '*' {
+            depth += 1
+            lexPos += 2
+        } else if ch == '*' and lexPos + 1 < lexLen and get8(lexSrc + lexPos + 1) == '/' {
+            depth -= 1
+            lexPos += 2
+        } else {
+            lexPos += 1
+        }
+    }
+    if depth > 0 {
+        emitDiag(
+            "E-LEX-004", DiagExitLex, packSpan(lexFile, start, 2), "unterminated nested block comment",
+            "add matching '*/'", 0, 0
+        )
+    }
+}
+
+share fn skipWsAndComments() {
+    while lexPos < lexLen {
+        let ch: i64 = get8(lexSrc + lexPos)
+        if ch == ' ' or ch == '\t' or ch == '\r' {
+            lexPos = skipSpacesWord(lexSrc, lexPos, lexLen)
+            continue
+        }
+        if ch == '\n' {
+            lexNlBefore = true
+            lexPos += 1
+            continue
+        }
+        if ch == '/' and lexPos + 1 < lexLen {
+            let next: i64 = get8(lexSrc + lexPos + 1)
+            if next == '/' {
+                lexPos = findNewlineWord(lexSrc, lexPos + 2, lexLen)
+                continue
+            }
+            if next == '*' {
+                skipNestedComment()
+                continue
+            }
+        }
+        break
+    }
+}

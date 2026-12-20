@@ -1,0 +1,172 @@
+summon bootstrap/core/bytes
+summon bootstrap/core/map
+
+// Slot states for open-addressed probing.
+const ImSlotEmpty: i64 = 0
+const ImSlotLive:  i64 = 1
+const ImSlotTomb:  i64 = 2
+
+share alias StdMap = Map
+
+share struct StdIMap {
+    keys:  Ptr,
+    vals:  Ptr,
+    state: Ptr,
+    cap:   i64,
+    len:   i64
+}
+
+share fn stdMapNew(cap: i64) -> StdMap {
+    return map_new(cap)
+}
+
+share fn stdMapSet(map: StdMap, key: Ptr, val: i64) -> bool {
+    return map_set(map, key, val)
+}
+
+// Look up a string key in a StdMap, returning def if absent.
+share fn stdMapGet(map: StdMap, key: Ptr, def: i64) -> i64 {
+    return map_get(map, key, def)
+}
+
+share fn stdMapHas(map: StdMap, key: Ptr) -> bool {
+    return map_has(map, key)
+}
+
+share fn stdMapRemove(map: StdMap, key: Ptr) -> bool {
+    return map_remove(map, key)
+}
+
+share fn stdMapLen(map: StdMap) -> i64 {
+    return map_len(map)
+}
+
+// Mix a 64-bit integer key with SplitMix64 avalanche steps.
+fn imapHash(key: i64) -> i64 {
+    mut hash: i64 = key ^ 0x9E3779B97F4A7C15
+    hash = (hash ^ ushr64(hash, 30)) * 0xBF58476D1CE4E5B9
+    hash = (hash ^ ushr64(hash, 27)) * 0x94D049BB133111EB
+    return hash ^ ushr64(hash, 31)
+}
+
+// Insert into a freshly allocated table during rehash (no tombstones present).
+fn imapInsertFresh(keys: Ptr, vals: Ptr, state: Ptr, cap: i64, key: i64, val: i64) -> i64 {
+    let mask: i64 = cap - 1
+    mut idx: i64 = imapHash(key) & mask
+    for probe of 0..cap {
+        if get8(state + idx) == ImSlotEmpty {
+            set64(keys + idx * 8, key)
+            set64(vals + idx * 8, val)
+            set8(state + idx, ImSlotLive)
+            return 1
+        }
+        idx = (idx + 1) & mask
+    }
+    return 0
+}
+
+// Create an i64-keyed hash map rounded up to a power of two (>= 16).
+share fn stdImapNew(initCap: i64) -> StdIMap {
+    mut cap: i64 = 16
+    while cap < initCap {
+        cap *= 2
+    }
+    let state: Ptr = mem_alloc(cap)
+    mem_zero(state, cap)
+    return StdIMap {
+        keys:  mem_alloc(cap * 8),
+        vals:  mem_alloc(cap * 8),
+        state: state,
+        cap:   cap,
+        len:   0
+    }
+}
+
+share mut fn StdIMap.set(key: i64, val: i64) -> bool {
+    if (.len + 1) * 10 >= .cap * 7 {
+        let oldCap: i64 = .cap
+        let oldKeys: Ptr = .keys
+        let oldVals: Ptr = .vals
+        let oldState: Ptr = .state
+        let newCap: i64 = oldCap * 2
+        let newKeys: Ptr = mem_alloc(newCap * 8)
+        let newVals: Ptr = mem_alloc(newCap * 8)
+        let newState: Ptr = mem_alloc(newCap)
+        mem_zero(newState, newCap)
+        mut live: i64 = 0
+        for i of 0..oldCap {
+            if get8(oldState + i) == ImSlotLive {
+                live += imapInsertFresh(
+                    newKeys, newVals, newState, newCap, get64(oldKeys + i * 8), get64(oldVals + i * 8)
+                )
+            }
+        }
+        .keys = newKeys
+        .vals = newVals
+        .state = newState
+        .cap = newCap
+        .len = live
+    }
+
+    let curCap: i64 = .cap
+    let mask: i64 = curCap - 1
+    mut idx: i64 = imapHash(key) & mask
+    mut firstTomb: i64 = -1
+    for probe of 0..curCap {
+        let slotState: i64 = get8(.state + idx)
+        if slotState == ImSlotEmpty {
+            mut dst: i64 = idx
+            if firstTomb >= 0 {
+                dst = firstTomb
+            }
+            set64(.keys + dst * 8, key)
+            set64(.vals + dst * 8, val)
+            set8(.state + dst, ImSlotLive)
+            .len += 1
+            return true
+        }
+        if slotState == ImSlotLive and get64(.keys + idx * 8) == key {
+            set64(.vals + idx * 8, val)
+            return true
+        }
+        if slotState == ImSlotTomb and firstTomb < 0 {
+            firstTomb = idx
+        }
+        idx = (idx + 1) & mask
+    }
+    return false
+}
+
+share fn StdIMap.get(key: i64) -> i64? {
+    let mask: i64 = .cap - 1
+    mut idx: i64 = imapHash(key) & mask
+    for probe of 0..(.cap) {
+        let slotState: i64 = get8(.state + idx)
+        if slotState == ImSlotEmpty {
+            return none
+        }
+        if slotState == ImSlotLive and get64(.keys + idx * 8) == key {
+            return get64(.vals + idx * 8)
+        }
+        idx = (idx + 1) & mask
+    }
+    return none
+}
+
+share mut fn StdIMap.remove(key: i64) -> bool {
+    let mask: i64 = .cap - 1
+    mut idx: i64 = imapHash(key) & mask
+    for probe of 0..(.cap) {
+        let slotState: i64 = get8(.state + idx)
+        if slotState == ImSlotEmpty {
+            return false
+        }
+        if slotState == ImSlotLive and get64(.keys + idx * 8) == key {
+            set8(.state + idx, ImSlotTomb)
+            .len -= 1
+            return true
+        }
+        idx = (idx + 1) & mask
+    }
+    return false
+}

@@ -1,0 +1,559 @@
+// Program-wide declaration skeleton tables stored in `root_ext_desc`-backed dynamic SoA columns.
+//
+// Every table doubles geometrically on overflow so large multi-module workspaces never hit
+// static declaration limits and LSP analyses survive `extent_reset(lspAnalysisExt)`.
+
+summon ./layout
+
+const InitStructCap: i64  = 256
+const InitFieldCap: i64   = 2048
+const InitEnumCap: i64    = 256
+const InitVarCap: i64     = 1024
+const InitSpecCap: i64    = 128
+const InitFnCap: i64      = 4096
+const InitParamCap: i64   = 8192
+const InitGlobalCap: i64  = 4096
+const InitAliasCap: i64   = 512
+const InitConformCap: i64 = 512
+const InitGenCap: i64     = 1024
+
+// Struct columns
+share mut stNames: Ptr         = 0
+share mut stFiles: Ptr         = 0
+share mut stNodes: Ptr         = 0
+share mut stFlags: Ptr         = 0
+share mut stFieldStarts: Ptr   = 0
+share mut stFieldCounts: Ptr   = 0
+share mut stGenCounts: Ptr     = 0
+share mut stSizes: Ptr         = 0
+share mut stTrees: Ptr         = 0
+share mut stGenOffs: Ptr       = 0
+mut skelStructCap: i64         = 0
+share mut skelStructCount: i64 = 0
+
+// Field columns
+share mut fldNames: Ptr       = 0
+share mut fldTypes: Ptr       = 0
+share mut fldOffsets: Ptr     = 0
+share mut fldFlags: Ptr       = 0
+share mut fldSpans: Ptr       = 0
+mut skelFieldCap: i64         = 0
+share mut skelFieldCount: i64 = 0
+
+// Enum columns
+share mut enNames: Ptr       = 0
+share mut enFiles: Ptr       = 0
+share mut enNodes: Ptr       = 0
+share mut enFlags: Ptr       = 0
+share mut enVarStarts: Ptr   = 0
+share mut enVarCounts: Ptr   = 0
+share mut enGenCounts: Ptr   = 0
+share mut enGenOffs: Ptr     = 0
+mut skelEnumCap: i64         = 0
+share mut skelEnumCount: i64 = 0
+
+// Variant columns
+share mut vrNames: Ptr       = 0
+share mut vrDiscrs: Ptr      = 0
+share mut vrPayTypes: Ptr    = 0
+share mut vrPayCounts: Ptr   = 0
+share mut vrSpans: Ptr       = 0
+mut skelVarCap: i64          = 0
+share mut skelVarCount: i64  = 0
+
+// Spec columns
+share mut spNames: Ptr        = 0
+share mut spFiles: Ptr        = 0
+share mut spFlags: Ptr        = 0
+share mut spMethodStarts: Ptr = 0
+share mut spMethodCounts: Ptr = 0
+share mut spSpans: Ptr        = 0
+mut skelSpecCap: i64          = 0
+share mut skelSpecCount: i64  = 0
+
+// Function columns
+share mut fnNames: Ptr        = 0
+share mut fnRecvs: Ptr        = 0
+share mut fnFiles: Ptr        = 0
+share mut fnNodes: Ptr        = 0
+share mut fnTrees: Ptr        = 0
+share mut fnFlags: Ptr        = 0
+share mut fnParamStarts: Ptr  = 0
+share mut fnParamCounts: Ptr  = 0
+share mut fnRets: Ptr         = 0
+share mut fnErrs: Ptr         = 0
+share mut fnAuths: Ptr        = 0
+share mut fnGenCounts: Ptr    = 0
+share mut fnGenOffs: Ptr      = 0
+share mut fnBodies: Ptr       = 0
+mut skelFnCap: i64            = 0
+share mut skelFnCount: i64    = 0
+
+// Parameter columns
+share mut pmNames: Ptr        = 0
+share mut pmTypes: Ptr        = 0
+share mut pmFlags: Ptr        = 0
+share mut pmSpans: Ptr        = 0
+mut skelParamCap: i64         = 0
+share mut skelParamCount: i64 = 0
+
+// Global/const columns
+share mut glNames: Ptr         = 0
+share mut glFiles: Ptr         = 0
+share mut glFlags: Ptr         = 0
+share mut glMuts: Ptr          = 0
+share mut glTypes: Ptr         = 0
+share mut glInits: Ptr         = 0
+share mut glTrees: Ptr         = 0
+share mut glVals: Ptr          = 0
+mut skelGlobalCap: i64         = 0
+share mut skelGlobalCount: i64 = 0
+
+// Type alias columns
+share mut alNames: Ptr        = 0
+share mut alFiles: Ptr        = 0
+share mut alFlags: Ptr        = 0
+share mut alNodes: Ptr        = 0
+share mut alTypes: Ptr        = 0
+share mut alTrees: Ptr        = 0
+mut skelAliasCap: i64         = 0
+share mut skelAliasCount: i64 = 0
+
+// Spec conformance columns
+share mut cfStructs: Ptr        = 0
+share mut cfSpecs: Ptr          = 0
+share mut cfSpans: Ptr          = 0
+mut skelConformCap: i64         = 0
+share mut skelConformCount: i64 = 0
+
+// Generic parameter columns
+share mut skelGenNames: Ptr  = 0
+share mut skelGenBounds: Ptr = 0
+mut skelGenCap: i64          = 0
+share mut skelGenCount: i64  = 0
+
+share mut skelCurGenOff: i64   = 0
+share mut skelCurGenCount: i64 = 0
+share mut skelCurFile: i64     = 0
+
+fn growSkelCol(oldBuf: Ptr, count: i64, nextCap: i64) -> Ptr {
+    let nextBuf: Ptr = mem_alloc(nextCap * 8)
+    if oldBuf != 0 and count > 0 { mem_copy(nextBuf, oldBuf, count * 8) }
+    return nextBuf
+}
+
+share fn ensureSkelStructCap(needed: i64) {
+    if stNames != 0 and needed < skelStructCap { return }
+    let prevExt: Extent = if root_ext_desc != 0 { extent_push_active(root_ext_desc) } else { 0 }
+    mut nextCap: i64 = if skelStructCap > 0 { skelStructCap } else { InitStructCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    stNames       = growSkelCol(stNames, skelStructCount, nextCap)
+    stFiles       = growSkelCol(stFiles, skelStructCount, nextCap)
+    stNodes       = growSkelCol(stNodes, skelStructCount, nextCap)
+    stFlags       = growSkelCol(stFlags, skelStructCount, nextCap)
+    stFieldStarts = growSkelCol(stFieldStarts, skelStructCount, nextCap)
+    stFieldCounts = growSkelCol(stFieldCounts, skelStructCount, nextCap)
+    stGenCounts   = growSkelCol(stGenCounts, skelStructCount, nextCap)
+    stSizes       = growSkelCol(stSizes, skelStructCount, nextCap)
+    stTrees       = growSkelCol(stTrees, skelStructCount, nextCap)
+    stGenOffs     = growSkelCol(stGenOffs, skelStructCount, nextCap)
+    skelStructCap = nextCap
+    if prevExt != 0 { extent_pop_active(prevExt) }
+}
+
+share fn ensureSkelFieldCap(needed: i64) {
+    if fldNames != 0 and needed < skelFieldCap { return }
+    let prevExt: Extent = if root_ext_desc != 0 { extent_push_active(root_ext_desc) } else { 0 }
+    mut nextCap: i64 = if skelFieldCap > 0 { skelFieldCap } else { InitFieldCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    fldNames     = growSkelCol(fldNames, skelFieldCount, nextCap)
+    fldTypes     = growSkelCol(fldTypes, skelFieldCount, nextCap)
+    fldOffsets   = growSkelCol(fldOffsets, skelFieldCount, nextCap)
+    fldFlags     = growSkelCol(fldFlags, skelFieldCount, nextCap)
+    fldSpans     = growSkelCol(fldSpans, skelFieldCount, nextCap)
+    skelFieldCap = nextCap
+    if prevExt != 0 { extent_pop_active(prevExt) }
+}
+
+share fn ensureSkelEnumCap(needed: i64) {
+    if enNames != 0 and needed < skelEnumCap { return }
+    let prevExt: Extent = if root_ext_desc != 0 { extent_push_active(root_ext_desc) } else { 0 }
+    mut nextCap: i64 = if skelEnumCap > 0 { skelEnumCap } else { InitEnumCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    enNames     = growSkelCol(enNames, skelEnumCount, nextCap)
+    enFiles     = growSkelCol(enFiles, skelEnumCount, nextCap)
+    enNodes     = growSkelCol(enNodes, skelEnumCount, nextCap)
+    enFlags     = growSkelCol(enFlags, skelEnumCount, nextCap)
+    enVarStarts = growSkelCol(enVarStarts, skelEnumCount, nextCap)
+    enVarCounts = growSkelCol(enVarCounts, skelEnumCount, nextCap)
+    enGenCounts = growSkelCol(enGenCounts, skelEnumCount, nextCap)
+    enGenOffs   = growSkelCol(enGenOffs, skelEnumCount, nextCap)
+    skelEnumCap = nextCap
+    if prevExt != 0 { extent_pop_active(prevExt) }
+}
+
+share fn ensureSkelVarCap(needed: i64) {
+    if vrNames != 0 and needed < skelVarCap { return }
+    let prevExt: Extent = if root_ext_desc != 0 { extent_push_active(root_ext_desc) } else { 0 }
+    mut nextCap: i64 = if skelVarCap > 0 { skelVarCap } else { InitVarCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    vrNames     = growSkelCol(vrNames, skelVarCount, nextCap)
+    vrDiscrs    = growSkelCol(vrDiscrs, skelVarCount, nextCap)
+    vrPayTypes  = growSkelCol(vrPayTypes, skelVarCount, nextCap)
+    vrPayCounts = growSkelCol(vrPayCounts, skelVarCount, nextCap)
+    vrSpans     = growSkelCol(vrSpans, skelVarCount, nextCap)
+    skelVarCap  = nextCap
+    if prevExt != 0 { extent_pop_active(prevExt) }
+}
+
+share fn ensureSkelSpecCap(needed: i64) {
+    if spNames != 0 and needed < skelSpecCap { return }
+    let prevExt: Extent = if root_ext_desc != 0 { extent_push_active(root_ext_desc) } else { 0 }
+    mut nextCap: i64 = if skelSpecCap > 0 { skelSpecCap } else { InitSpecCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    spNames        = growSkelCol(spNames, skelSpecCount, nextCap)
+    spFiles        = growSkelCol(spFiles, skelSpecCount, nextCap)
+    spFlags        = growSkelCol(spFlags, skelSpecCount, nextCap)
+    spMethodStarts = growSkelCol(spMethodStarts, skelSpecCount, nextCap)
+    spMethodCounts = growSkelCol(spMethodCounts, skelSpecCount, nextCap)
+    spSpans        = growSkelCol(spSpans, skelSpecCount, nextCap)
+    skelSpecCap    = nextCap
+    if prevExt != 0 { extent_pop_active(prevExt) }
+}
+
+share fn ensureSkelFnCap(needed: i64) {
+    if fnNames != 0 and needed < skelFnCap { return }
+    let prevExt: Extent = if root_ext_desc != 0 { extent_push_active(root_ext_desc) } else { 0 }
+    mut nextCap: i64 = if skelFnCap > 0 { skelFnCap } else { InitFnCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    fnNames       = growSkelCol(fnNames, skelFnCount, nextCap)
+    fnRecvs       = growSkelCol(fnRecvs, skelFnCount, nextCap)
+    fnFiles       = growSkelCol(fnFiles, skelFnCount, nextCap)
+    fnNodes       = growSkelCol(fnNodes, skelFnCount, nextCap)
+    fnTrees       = growSkelCol(fnTrees, skelFnCount, nextCap)
+    fnFlags       = growSkelCol(fnFlags, skelFnCount, nextCap)
+    fnParamStarts = growSkelCol(fnParamStarts, skelFnCount, nextCap)
+    fnParamCounts = growSkelCol(fnParamCounts, skelFnCount, nextCap)
+    fnRets        = growSkelCol(fnRets, skelFnCount, nextCap)
+    fnErrs        = growSkelCol(fnErrs, skelFnCount, nextCap)
+    fnAuths       = growSkelCol(fnAuths, skelFnCount, nextCap)
+    fnGenCounts   = growSkelCol(fnGenCounts, skelFnCount, nextCap)
+    fnGenOffs     = growSkelCol(fnGenOffs, skelFnCount, nextCap)
+    fnBodies      = growSkelCol(fnBodies, skelFnCount, nextCap)
+    skelFnCap     = nextCap
+    if prevExt != 0 { extent_pop_active(prevExt) }
+}
+
+share fn ensureSkelParamCap(needed: i64) {
+    if pmNames != 0 and needed < skelParamCap { return }
+    let prevExt: Extent = if root_ext_desc != 0 { extent_push_active(root_ext_desc) } else { 0 }
+    mut nextCap: i64 = if skelParamCap > 0 { skelParamCap } else { InitParamCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    pmNames      = growSkelCol(pmNames, skelParamCount, nextCap)
+    pmTypes      = growSkelCol(pmTypes, skelParamCount, nextCap)
+    pmFlags      = growSkelCol(pmFlags, skelParamCount, nextCap)
+    pmSpans      = growSkelCol(pmSpans, skelParamCount, nextCap)
+    skelParamCap = nextCap
+    if prevExt != 0 { extent_pop_active(prevExt) }
+}
+
+share fn ensureSkelGlobalCap(needed: i64) {
+    if glNames != 0 and needed < skelGlobalCap { return }
+    let prevExt: Extent = if root_ext_desc != 0 { extent_push_active(root_ext_desc) } else { 0 }
+    mut nextCap: i64 = if skelGlobalCap > 0 { skelGlobalCap } else { InitGlobalCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    glNames       = growSkelCol(glNames, skelGlobalCount, nextCap)
+    glFiles       = growSkelCol(glFiles, skelGlobalCount, nextCap)
+    glFlags       = growSkelCol(glFlags, skelGlobalCount, nextCap)
+    glMuts        = growSkelCol(glMuts, skelGlobalCount, nextCap)
+    glTypes       = growSkelCol(glTypes, skelGlobalCount, nextCap)
+    glInits       = growSkelCol(glInits, skelGlobalCount, nextCap)
+    glTrees       = growSkelCol(glTrees, skelGlobalCount, nextCap)
+    glVals        = growSkelCol(glVals, skelGlobalCount, nextCap)
+    skelGlobalCap = nextCap
+    if prevExt != 0 { extent_pop_active(prevExt) }
+}
+
+share fn ensureSkelAliasCap(needed: i64) {
+    if alNames != 0 and needed < skelAliasCap { return }
+    let prevExt: Extent = if root_ext_desc != 0 { extent_push_active(root_ext_desc) } else { 0 }
+    mut nextCap: i64 = if skelAliasCap > 0 { skelAliasCap } else { InitAliasCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    alNames      = growSkelCol(alNames, skelAliasCount, nextCap)
+    alFiles      = growSkelCol(alFiles, skelAliasCount, nextCap)
+    alFlags      = growSkelCol(alFlags, skelAliasCount, nextCap)
+    alNodes      = growSkelCol(alNodes, skelAliasCount, nextCap)
+    alTypes      = growSkelCol(alTypes, skelAliasCount, nextCap)
+    alTrees      = growSkelCol(alTrees, skelAliasCount, nextCap)
+    skelAliasCap = nextCap
+    if prevExt != 0 { extent_pop_active(prevExt) }
+}
+
+share fn ensureSkelConformCap(needed: i64) {
+    if cfStructs != 0 and needed < skelConformCap { return }
+    let prevExt: Extent = if root_ext_desc != 0 { extent_push_active(root_ext_desc) } else { 0 }
+    mut nextCap: i64 = if skelConformCap > 0 { skelConformCap } else { InitConformCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    cfStructs      = growSkelCol(cfStructs, skelConformCount, nextCap)
+    cfSpecs        = growSkelCol(cfSpecs, skelConformCount, nextCap)
+    cfSpans        = growSkelCol(cfSpans, skelConformCount, nextCap)
+    skelConformCap = nextCap
+    if prevExt != 0 { extent_pop_active(prevExt) }
+}
+
+share fn ensureSkelGenCap(needed: i64) {
+    if skelGenNames != 0 and needed < skelGenCap { return }
+    let prevExt: Extent = if root_ext_desc != 0 { extent_push_active(root_ext_desc) } else { 0 }
+    mut nextCap: i64 = if skelGenCap > 0 { skelGenCap } else { InitGenCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    skelGenNames  = growSkelCol(skelGenNames, skelGenCount, nextCap)
+    skelGenBounds = growSkelCol(skelGenBounds, skelGenCount, nextCap)
+    skelGenCap    = nextCap
+    if prevExt != 0 { extent_pop_active(prevExt) }
+}
+
+share fn resetSkeleton() {
+    resetTypes()
+    ensureSkelStructCap(0)
+    ensureSkelFieldCap(0)
+    ensureSkelEnumCap(0)
+    ensureSkelVarCap(0)
+    ensureSkelSpecCap(0)
+    ensureSkelFnCap(0)
+    ensureSkelParamCap(0)
+    ensureSkelGlobalCap(0)
+    ensureSkelAliasCap(0)
+    ensureSkelConformCap(0)
+    ensureSkelGenCap(0)
+    skelStructCount = 0
+    skelFieldCount = 0
+    skelEnumCount = 0
+    skelVarCount = 0
+    skelSpecCount = 0
+    skelFnCount = 0
+    skelParamCount = 0
+    skelGlobalCount = 0
+    skelAliasCount = 0
+    skelConformCount = 0
+    skelGenCount = 0
+    skelCurGenOff = 0
+    skelCurGenCount = 0
+    skelCurFile = 0
+}
+
+// Module-scoped symbol lookups (exact defining file)
+share fn findStructInFile(file: i64, name: InternId) -> i64 {
+    for i of 0..skelStructCount {
+        if get64(stFiles + i * 8) == file and get64(stNames + i * 8) == name { return i }
+    }
+    return -1
+}
+
+share fn findEnumInFile(file: i64, name: InternId) -> i64 {
+    for i of 0..skelEnumCount {
+        if get64(enFiles + i * 8) == file and get64(enNames + i * 8) == name { return i }
+    }
+    return -1
+}
+
+share fn findSpecInFile(file: i64, name: InternId) -> i64 {
+    for i of 0..skelSpecCount {
+        if get64(spFiles + i * 8) == file and get64(spNames + i * 8) == name { return i }
+    }
+    return -1
+}
+
+share fn findAliasInFile(file: i64, name: InternId) -> i64 {
+    for i of 0..skelAliasCount {
+        if get64(alFiles + i * 8) == file and get64(alNames + i * 8) == name { return i }
+    }
+    return -1
+}
+
+share fn findFnInFile(file: i64, name: InternId, recvStruct: i64) -> i64 {
+    for i of 0..skelFnCount {
+        if get64(fnFiles + i * 8) == file and get64(fnNames + i * 8) == name and
+           get64(fnRecvs + i * 8) == recvStruct {
+            return i
+        }
+    }
+    return -1
+}
+
+share fn findGlobalInFile(file: i64, name: InternId) -> i64 {
+    for i of 0..skelGlobalCount {
+        if get64(glFiles + i * 8) == file and get64(glNames + i * 8) == name { return i }
+    }
+    return -1
+}
+
+// Symbol lookup functions (return index or -1 if missing)
+share fn findStruct(name: InternId) -> i64 {
+    for i of 0..skelStructCount {
+        if get64(stNames + i * 8) == name { return i }
+    }
+    return -1
+}
+
+share fn findEnum(name: InternId) -> i64 {
+    for i of 0..skelEnumCount {
+        if get64(enNames + i * 8) == name { return i }
+    }
+    return -1
+}
+
+share fn findSpec(name: InternId) -> i64 {
+    for i of 0..skelSpecCount {
+        if get64(spNames + i * 8) == name { return i }
+    }
+    return -1
+}
+
+share fn findAlias(name: InternId) -> i64 {
+    for i of 0..skelAliasCount {
+        if get64(alNames + i * 8) == name { return i }
+    }
+    return -1
+}
+
+share fn findStructField(structId: i64, name: InternId) -> i64 {
+    if structId < 0 or structId >= skelStructCount { return -1 }
+    let start: i64 = get64(stFieldStarts + structId * 8)
+    let count: i64 = get64(stFieldCounts + structId * 8)
+    for i of 0..count {
+        if get64(fldNames + (start + i) * 8) == name { return start + i }
+    }
+    return -1
+}
+
+share fn findVariant(enumId: i64, name: InternId) -> i64 {
+    if enumId < 0 or enumId >= skelEnumCount { return -1 }
+    let start: i64 = get64(enVarStarts + enumId * 8)
+    let count: i64 = get64(enVarCounts + enumId * 8)
+    for i of 0..count {
+        if get64(vrNames + (start + i) * 8) == name { return start + i }
+    }
+    return -1
+}
+
+share fn findFn(name: InternId, recvStruct: i64) -> i64 {
+    for i of 0..skelFnCount {
+        if get64(fnNames + i * 8) == name and get64(fnRecvs + i * 8) == recvStruct { return i }
+    }
+    return -1
+}
+
+share fn findGlobal(name: InternId) -> i64 {
+    for i of 0..skelGlobalCount {
+        if get64(glNames + i * 8) == name { return i }
+    }
+    return -1
+}
+
+share fn authBitForName(name: InternId) -> i64 {
+    if name == IdIo    { return AuthIo }
+    if name == IdFs    { return AuthFs }
+    if name == IdNet   { return AuthNet }
+    if name == IdClock { return AuthClock }
+    if name == IdRaw   { return AuthRaw }
+    if internEq(name, "env") { return AuthEnv }
+    if internEq(name, "process") or internEq(name, "proc") { return AuthProcess }
+    return AuthNone
+}
+
+// Resolve a granular capability pair (`fs.read`, `net.listen`, `io.stdout`, etc.)
+share fn authBitForCapPair(ns: InternId, sub: InternId) -> i64 {
+    if sub == 0 { return authBitForName(ns) }
+    if ns == IdIo {
+        if internEq(sub, "stdout") { return AuthIoStdout }
+        if internEq(sub, "stdin")  { return AuthIoStdin }
+        return AuthNone
+    }
+    if ns == IdFs {
+        if internEq(sub, "read")   { return AuthFsRead }
+        if internEq(sub, "write")  { return AuthFsWrite }
+        if internEq(sub, "delete") { return AuthFsDelete }
+        return AuthNone
+    }
+    if ns == IdNet {
+        if internEq(sub, "connect") { return AuthNetConnect }
+        if internEq(sub, "listen")  { return AuthNetListen }
+        return AuthNone
+    }
+    if internEq(ns, "env") and internEq(sub, "read") { return AuthEnvRead }
+    if (internEq(ns, "process") or internEq(ns, "proc")) and internEq(sub, "spawn") { return AuthProcSpawn }
+    if ns == IdClock and internEq(sub, "read") { return AuthClockRead }
+    return AuthNone
+}
+
+// Decode a `NodeCapItem` (or legacy `NodeIdent`) inside a `NodeWithClause`
+share fn authBitForCapNode(tree: Ptr, capNode: CstNode) -> i64 {
+    let tokens: Ptr = cstTokens(tree)
+    let ns: InternId = streamVal(tokens, cstTok(tree, capNode))
+    let subNode: CstNode = cstFirst(tree, capNode)
+    let sub: InternId = if subNode != 0 { streamVal(tokens, cstTok(tree, subNode)) } else { 0 }
+    return authBitForCapPair(ns, sub)
+}
+
+share fn parseWithClauseMask(tree: Ptr, clauseNode: CstNode) -> i64 {
+    if clauseNode == 0 { return AuthNone }
+    mut mask: i64 = AuthNone
+    mut cap: CstNode = cstFirst(tree, clauseNode)
+    while cap != 0 {
+        let bit: i64 = authBitForCapNode(tree, cap)
+        if bit == AuthNone {
+            let ns: InternId = streamVal(cstTokens(tree), cstTok(tree, cap))
+            let capHint: Ptr =
+                "valid: fs/net/io/env/process/clock/raw (e.g. fs.read, net.listen, io.stdout)"
+            emitDiag(
+                "E-MOD-003", DiagExitSema, cstSpan(tree, cap),
+                "unknown capability name in 'with' clause",
+                capHint, internPtr(ns), internLen(ns)
+            )
+        }
+        mask |= bit
+        cap = cstNext(tree, cap)
+    }
+    return mask
+}
+
+fn appendCapLabel(buf: Ptr, pos: i64, label: Ptr) -> i64 {
+    let len: ByteLen = str_len(label)
+    mut p: i64 = pos
+    if p > 0 {
+        set8(buf + p, ',')
+        set8(buf + p + 1, ' ')
+        p += 2
+    }
+    mem_copy(buf + p, label, len)
+    return p + len
+}
+
+// Render a capability bitmask as a deterministic comma-separated human-readable string
+share fn formatCapMask(mask: i64) -> Ptr {
+    if mask == AuthNone { return "none" }
+    let buf: Ptr = mem_alloc(256)
+    mut pos: i64 = 0
+    if (mask & AuthIo) == AuthIo { pos = appendCapLabel(buf, pos, "io") }
+    else {
+        if (mask & AuthIoStdout) != 0 { pos = appendCapLabel(buf, pos, "io.stdout") }
+        if (mask & AuthIoStdin) != 0  { pos = appendCapLabel(buf, pos, "io.stdin") }
+    }
+    if (mask & AuthFs) == AuthFs { pos = appendCapLabel(buf, pos, "fs") }
+    else {
+        if (mask & AuthFsRead) != 0   { pos = appendCapLabel(buf, pos, "fs.read") }
+        if (mask & AuthFsWrite) != 0  { pos = appendCapLabel(buf, pos, "fs.write") }
+        if (mask & AuthFsDelete) != 0 { pos = appendCapLabel(buf, pos, "fs.delete") }
+    }
+    if (mask & AuthNet) == AuthNet { pos = appendCapLabel(buf, pos, "net") }
+    else {
+        if (mask & AuthNetConnect) != 0 { pos = appendCapLabel(buf, pos, "net.connect") }
+        if (mask & AuthNetListen) != 0  { pos = appendCapLabel(buf, pos, "net.listen") }
+    }
+    if (mask & AuthEnvRead) != 0   { pos = appendCapLabel(buf, pos, "env.read") }
+    if (mask & AuthProcSpawn) != 0 { pos = appendCapLabel(buf, pos, "process.spawn") }
+    if (mask & AuthClockRead) != 0 { pos = appendCapLabel(buf, pos, "clock.read") }
+    if (mask & AuthRaw) != 0       { pos = appendCapLabel(buf, pos, "raw") }
+    set8(buf + pos, 0)
+    return buf
+}

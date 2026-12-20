@@ -1,0 +1,443 @@
+// ARM Thumb-2 (ARMv7-M / Cortex-M) 16/32-bit mixed-width native code generator.
+//
+// Emits little-endian Thumb-2 halfwords using r7 as the frame pointer and r0-r3 for
+// arguments and scratch values. Unresolved forward branches are tracked in `codegen/mc`
+// and patched as 32-bit B.W encodings once block offsets are known.
+
+summon ssa/builders
+summon codegen/mc
+
+share const T2R0: i64 = 0
+share const T2R1: i64 = 1
+share const T2R2: i64 = 2
+share const T2R3: i64 = 3
+share const T2Fp: i64 = 7
+share const T2Ip: i64 = 12
+share const T2Sp: i64 = 13
+share const T2Lr: i64 = 14
+
+share fn t2H(hw: i64) {
+    mcEmit1(hw & 255)
+    mcEmit1((hw >> 8) & 255)
+}
+
+share fn t2W(hw1: i64, hw2: i64) {
+    t2H(hw1)
+    t2H(hw2)
+}
+
+share fn t2MovImm32(rd: i64, val: i64) {
+    let lo: i64 = val & 0xFFFF
+    let hi: i64 = (val >> 16) & 0xFFFF
+    t2W(0xF240 | (((lo >> 11) & 1) << 10) | ((lo >> 12) & 15), (((lo >> 8) & 7) << 12) | ((rd & 15) << 8) | (lo & 255))
+    if hi != 0 {
+        t2W(
+            0xF2C0 | (((hi >> 11) & 1) << 10) | ((hi >> 12) & 15),
+            (((hi >> 8) & 7) << 12) | ((rd & 15) << 8) | (hi & 255)
+        )
+    }
+}
+
+share fn t2LoadFp(rd: i64, off: i64) {
+    if off >= 0 and off <= 4095 {
+        t2W(0xF8D7, ((rd & 15) << 12) | off)
+        return
+    }
+    if off < 0 and (-off) <= 255 {
+        t2W(0xF857, ((rd & 15) << 12) | 0x0C00 | (-off))
+        return
+    }
+    t2MovImm32(T2Ip, off)
+    t2W(0xEB07, 0x0C0C)
+    t2W(0xF8DC, (rd & 15) << 12)
+}
+
+share fn t2StoreFp(off: i64, rs: i64) {
+    if off >= 0 and off <= 4095 {
+        t2W(0xF8C7, ((rs & 15) << 12) | off)
+        return
+    }
+    if off < 0 and (-off) <= 255 {
+        t2W(0xF847, ((rs & 15) << 12) | 0x0C00 | (-off))
+        return
+    }
+    t2MovImm32(T2Ip, off)
+    t2W(0xEB07, 0x0C0C)
+    t2W(0xF8CC, (rs & 15) << 12)
+}
+
+share fn t2LeaFp(rd: i64, off: i64) {
+    t2MovImm32(rd, off)
+    t2W(0xEB07, ((rd & 15) << 8) | (rd & 15))
+}
+
+share fn t2LoadRef(rd: i64, ref: SsaRef) {
+    let tag: i64 = refTag(ref)
+    if tag == RefTagNone {
+        t2MovImm32(rd, 0)
+        return
+    }
+    if tag == RefTagParam {
+        let pIdx: i64 = refIdx(ref)
+        if pIdx < 4 {
+            t2LoadFp(rd, -((pIdx + 1) * 4))
+            return
+        }
+        t2LoadFp(rd, 8 + (pIdx - 4) * 4)
+        return
+    }
+    if tag == RefTagInst {
+        let id: InstId = refIdx(ref)
+        if instOp(id) == OpIConst {
+            t2MovImm32(rd, instImm(id))
+            return
+        }
+        let off: i64 = mcSlotOffAt(id)
+        if off > 0 {
+            t2LoadFp(rd, -off)
+            return
+        }
+    }
+    t2MovImm32(rd, 0)
+}
+
+share fn t2StoreInst(id: InstId, rs: i64) {
+    let off: i64 = mcSlotOffAt(id)
+    if off > 0 {
+        t2StoreFp(-off, rs)
+        return
+    }
+}
+
+share fn t2EmitStart(entryFn: FnId) {
+    mcEmit4(0x20010000)
+    mcEmit4(0)
+    let callOff: i64 = mcLen
+    t2W(0xF000, 0xD000)
+    mcAddRel(McRelCall, callOff, entryFn)
+    t2H(0xE7FE)
+}
+
+fn t2EmitCmp(id: InstId, a: SsaRef, b: SsaRef, cond: i64) {
+    t2LoadRef(T2R0, a)
+    t2LoadRef(T2R1, b)
+    t2H(0x4288)
+    t2H(0x2000)
+    t2H(0xBF08 | ((cond & 15) << 4))
+    t2H(0x2001)
+    t2StoreInst(id, T2R0)
+}
+
+fn t2EmitDiv(id: InstId, op: i64, a: SsaRef, b: SsaRef) {
+    t2LoadRef(T2R0, a)
+    t2LoadRef(T2R1, b)
+    t2H(0x2900)
+    t2H(0xD100)
+    t2H(0xBE00)
+    if op == OpSDiv or op == OpSRem {
+        t2W(0xFB90, 0xF2F1)
+    } else {
+        t2W(0xFBB0, 0xF2F1)
+    }
+    if op == OpSRem or op == OpURem {
+        t2W(0xFB02, 0x0011)
+        t2StoreInst(id, T2R0)
+        return
+    }
+    t2StoreInst(id, T2R2)
+}
+
+fn t2EmitCall(id: InstId, op: i64, argsOff: i64, argc: i64, fnPtr: SsaRef, targetFn: FnId) {
+    let stackArgs: i64 = if argc > 4 { argc - 4 } else { 0 }
+    let padBytes: i64 = ((stackArgs * 4) + 7) & (-8)
+    if padBytes > 0 {
+        t2MovImm32(T2Ip, padBytes)
+        t2W(0xEBAD, 0x0D0C)
+    }
+    for si of 4..argc {
+        t2LoadRef(T2R0, irArgAt(argsOff, si))
+        t2W(0xF8CD, ((si - 4) * 4) & 4095)
+    }
+    let regArgs: i64 = if argc > 4 { 4 } else { argc }
+    for ri of 0..regArgs {
+        t2LoadRef(ri, irArgAt(argsOff, ri))
+    }
+    if op == OpCall {
+        let pOff: i64 = mcLen
+        t2W(0xF000, 0xD000)
+        mcAddRel(McRelCall, pOff, targetFn)
+    } else {
+        t2LoadRef(T2Ip, fnPtr)
+        t2H(0x47E0)
+    }
+    if padBytes > 0 {
+        t2MovImm32(T2Ip, padBytes)
+        t2W(0xEB0D, 0x0D0C)
+    }
+    t2StoreInst(id, T2R0)
+}
+
+share fn t2EmitInst(id: InstId) {
+    let op: i64 = instOp(id)
+    let a: SsaRef = instA(id)
+    let b: SsaRef = instB(id)
+    let c: SsaRef = instC(id)
+    let imm: i64 = instImm(id)
+
+    when op {
+        OpNop => { return }
+        OpIConst | OpFConst => {
+            t2MovImm32(T2R0, imm)
+            t2StoreInst(id, T2R0)
+            return
+        }
+        OpSConst | OpGAddr | OpFAddr => {
+            let pOff: i64 = mcLen
+            t2W(0xF240, 0x0000)
+            t2W(0xF2C0, 0x0000)
+            let kind: i64 = if op == OpSConst { McRelRodata } else if op == OpGAddr { McRelData } else { McRelFaddr }
+            mcAddRel(kind, pOff, imm)
+            t2StoreInst(id, T2R0)
+            return
+        }
+        OpAlloca => {
+            let ptrOff: i64 = mcSlotOffAt(id)
+            mut sz: i64 = (imm + 7) & (-8)
+            if sz < 8 { sz = 8 }
+            t2LeaFp(T2R0, -(ptrOff + sz))
+            t2StoreInst(id, T2R0)
+            return
+        }
+        OpCopy => {
+            t2LoadRef(T2R0, a)
+            t2StoreInst(id, T2R0)
+            return
+        }
+        OpLoad64 | OpLoad32 | OpLoad8 => {
+            t2LoadRef(T2R1, a)
+            if op == OpLoad8 { t2H(0x7808) } else { t2H(0x6808) }
+            t2StoreInst(id, T2R0)
+            return
+        }
+        OpStore64 | OpStore32 | OpStore8 => {
+            t2LoadRef(T2R1, a)
+            t2LoadRef(T2R0, b)
+            if op == OpStore8 {
+                t2H(0x7008)
+            } else {
+                t2H(0x6008)
+                if op == OpStore64 {
+                    t2H(0x2200)
+                    t2H(0x604A)
+                }
+            }
+            return
+        }
+        OpAdd | OpSub | OpMul | OpAnd | OpOr | OpXor | OpShl | OpAShr | OpLShr => {
+            t2LoadRef(T2R0, a)
+            t2LoadRef(T2R1, b)
+            when op {
+                OpAdd  => { t2H(0x1840) }
+                OpSub  => { t2H(0x1A40) }
+                OpMul  => { t2W(0xFB00, 0xF001) }
+                OpAnd  => { t2H(0x4008) }
+                OpOr   => { t2H(0x4308) }
+                OpXor  => { t2H(0x4048) }
+                OpShl  => {
+                    t2W(0xF001, 0x011F)
+                    t2H(0x4088)
+                }
+                OpAShr => {
+                    t2W(0xF001, 0x011F)
+                    t2H(0x4108)
+                }
+                _      => {
+                    t2W(0xF001, 0x011F)
+                    t2H(0x40C8)
+                }
+            }
+            t2StoreInst(id, T2R0)
+            return
+        }
+        OpSDiv | OpSRem | OpUDiv | OpURem => {
+            t2EmitDiv(id, op, a, b)
+            return
+        }
+        OpNeg | OpBNot | OpLNot => {
+            t2LoadRef(T2R0, a)
+            if op == OpNeg {
+                t2H(0x4240)
+            } else if op == OpBNot {
+                t2H(0x43C0)
+            } else {
+                t2H(0x2800)
+                t2H(0x2000)
+                t2H(0xBF08)
+                t2H(0x2001)
+            }
+            t2StoreInst(id, T2R0)
+            return
+        }
+        OpEq  => {
+            t2EmitCmp(id, a, b, 0)
+            return
+        }
+        OpNe  => {
+            t2EmitCmp(id, a, b, 1)
+            return
+        }
+        OpULt => {
+            t2EmitCmp(id, a, b, 3)
+            return
+        }
+        OpULe => {
+            t2EmitCmp(id, a, b, 9)
+            return
+        }
+        OpSGe => {
+            t2EmitCmp(id, a, b, 10)
+            return
+        }
+        OpSLt => {
+            t2EmitCmp(id, a, b, 11)
+            return
+        }
+        OpSGt => {
+            t2EmitCmp(id, a, b, 12)
+            return
+        }
+        OpSLe => {
+            t2EmitCmp(id, a, b, 13)
+            return
+        }
+        OpCtSelect => {
+            t2LoadRef(T2R0, a)
+            t2LoadRef(T2R1, b)
+            t2LoadRef(T2R2, c)
+            t2H(0x2A00)
+            t2H(0xBF08)
+            t2H(0x4608)
+            t2StoreInst(id, T2R0)
+            return
+        }
+        OpCall | OpICall => {
+            t2EmitCall(id, op, a, b, c, imm)
+            return
+        }
+        OpJmp => {
+            let pOff: i64 = mcLen
+            t2W(0xF000, 0x9000)
+            mcAddJumpPatch(pOff, imm, 14)
+            return
+        }
+        OpBr => {
+            t2LoadRef(T2R0, a)
+            t2H(0x2800)
+            let pElse: i64 = mcLen
+            t2W(0xF000, 0x8000)
+            mcAddJumpPatch(pElse, c, 0)
+            let pThen: i64 = mcLen
+            t2W(0xF000, 0x9000)
+            mcAddJumpPatch(pThen, b, 14)
+            return
+        }
+        OpRet | OpRetErr => {
+            if not isNoneRef(a) { t2LoadRef(T2R0, a) } else { t2H(0x2000) }
+            t2MovImm32(T2R1, if op == OpRetErr { 1 } else { 0 })
+            t2H(0x46BD)
+            t2H(0xBD80)
+            return
+        }
+        OpErrFlag => {
+            t2StoreInst(id, T2R1)
+            return
+        }
+        OpTrap | OpSpawnExit => {
+            t2H(0xBE00)
+            return
+        }
+        _ => { return }
+    }
+}
+
+fn t2CompileFn(fnId: FnId) {
+    let blockStart: BlockId = irFnBlockStart(fnId)
+    let blockEnd: BlockId = blockStart + irFnBlockCount(fnId)
+    let paramCount: i64 = irFnParamCount(fnId)
+    let regParams: i64 = if paramCount > 4 { 4 } else { paramCount }
+    mut curOff: i64 = regParams * 4
+    for blk of blockStart..blockEnd {
+        mut id: InstId = blockHead(blk)
+        while id != 0 {
+            let op: i64 = instOp(id)
+            if op == OpAlloca {
+                curOff += 4
+                mcSetSlotOff(id, curOff)
+                mut sz: i64 = (instImm(id) + 7) & (-8)
+                if sz < 8 { sz = 8 }
+                curOff += sz
+            } else if not isTermOp(op) and op != OpStore64 and op != OpStore32 and
+                      op != OpStore8 and op != OpWipe and op != OpNop {
+                curOff += 4
+                mcSetSlotOff(id, curOff)
+            } else {
+                mcSetSlotOff(id, 0)
+            }
+            id = instNext(id)
+        }
+    }
+    let frameSize: i64 = (curOff + 7) & (-8)
+
+    mcSetFnOff(fnId, mcLen)
+    mcFnPatchReset()
+    t2H(0xB580)
+    t2H(0x466F)
+    if frameSize > 0 {
+        t2MovImm32(T2Ip, frameSize)
+        t2W(0xEBAD, 0x0D0C)
+    }
+    for pi of 0..regParams {
+        t2StoreFp(-((pi + 1) * 4), pi)
+    }
+
+    for blk of blockStart..blockEnd {
+        mcSetBlkOff(blk, mcLen)
+        mut id: InstId = blockHead(blk)
+        while id != 0 {
+            t2EmitInst(id)
+            id = instNext(id)
+        }
+    }
+
+    for pi of 0..mcJumpCount() {
+        let patch: McJumpPatch = mcJumpAt(pi)
+        let pOff: i64 = patch.off
+        let tgt: i64 = mcBlkOffAt(patch.target)
+        let cond: i64 = patch.kind
+        let delta: i64 = tgt - (pOff + 4)
+        if cond == 14 {
+            let s: i64 = (delta >> 24) & 1
+            let j1: i64 = (((delta >> 23) & 1) ^ 1) ^ s
+            let j2: i64 = (((delta >> 22) & 1) ^ 1) ^ s
+            set16(mcText + pOff, 0xF000 | (s << 10) | ((delta >> 12) & 0x3FF))
+            set16(mcText + pOff + 2, 0x9000 | (j1 << 13) | (j2 << 11) | ((delta >> 1) & 0x7FF))
+        } else {
+            let s: i64 = (delta >> 20) & 1
+            let j2: i64 = (delta >> 19) & 1
+            let j1: i64 = (delta >> 18) & 1
+            set16(mcText + pOff, 0xF000 | (s << 10) | ((cond & 15) << 6) | ((delta >> 12) & 63))
+            set16(mcText + pOff + 2, 0x8000 | (j1 << 13) | (j2 << 11) | ((delta >> 1) & 0x7FF))
+        }
+    }
+}
+
+share fn compileThumb2Module() -> bool {
+    mcReset()
+    mcFnPatchReset()
+    if irEntryFn < 0 { return false }
+    t2EmitStart(irEntryFn)
+    for fnId of 0..irFnCount {
+        t2CompileFn(fnId)
+    }
+    return true
+}

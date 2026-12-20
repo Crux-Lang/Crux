@@ -1,0 +1,143 @@
+// Intra-block store-to-load forwarding and load CSE.
+//
+// Each basic block tracks a backwards-linked chain of memory definitions and loads
+// in a local `StoreFwdTable`. `walkClobbers` walks at most 32 steps back to forward
+// a matching store or deduplicate an identical load.
+
+summon ssa/builders
+summon opt/analysis/aliasing
+summon opt/stats
+
+share const MemFwdEntry: i64 = 0
+share const MemFwdDef: i64   = 1
+share const MemFwdUse: i64   = 2
+
+const InitMemNodeCap: i64 = 256
+
+struct MemFwdHit {
+    val:   SsaRef,
+    isCse: bool
+}
+
+struct StoreFwdTable {
+    kinds:  Ptr,
+    insts:  Ptr,
+    prevs:  Ptr,
+    addrs:  Ptr,
+    vals:   Ptr,
+    widths: Ptr,
+    cap:    i64,
+    count:  i64
+}
+
+fn growMemCol(oldBuf: Ptr, count: i64, nextCap: i64) -> Ptr {
+    let nextBuf: Ptr = mem_alloc(nextCap * 8)
+    if oldBuf != 0 and count > 0 { mem_copy(nextBuf, oldBuf, count * 8) }
+    return nextBuf
+}
+
+fn storeFwdTableNew() -> StoreFwdTable {
+    let cap: i64 = InitMemNodeCap
+    return StoreFwdTable {
+        kinds:  mem_alloc(cap * 8),
+        insts:  mem_alloc(cap * 8),
+        prevs:  mem_alloc(cap * 8),
+        addrs:  mem_alloc(cap * 8),
+        vals:   mem_alloc(cap * 8),
+        widths: mem_alloc(cap * 8),
+        cap:    cap,
+        count:  0
+    }
+}
+
+mut fn StoreFwdTable.ensureCap(needed: i64) {
+    if needed < .cap { return }
+    mut nextCap: i64 = if .cap > 0 { .cap } else { InitMemNodeCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    .kinds  = growMemCol(.kinds, .count, nextCap)
+    .insts  = growMemCol(.insts, .count, nextCap)
+    .prevs  = growMemCol(.prevs, .count, nextCap)
+    .addrs  = growMemCol(.addrs, .count, nextCap)
+    .vals   = growMemCol(.vals, .count, nextCap)
+    .widths = growMemCol(.widths, .count, nextCap)
+    .cap    = nextCap
+}
+
+mut fn StoreFwdTable.push(kind: i64, instId: InstId, prevVer: i64, addr: SsaRef, val: SsaRef, width: i64) -> i64 {
+    .ensureCap(.count)
+    let idx: i64 = .count
+    .count += 1
+    set64(.kinds + idx * 8, kind)
+    set64(.insts + idx * 8, instId)
+    set64(.prevs + idx * 8, prevVer)
+    set64(.addrs + idx * 8, addr)
+    set64(.vals + idx * 8, val)
+    set64(.widths + idx * 8, width)
+    return idx
+}
+
+fn StoreFwdTable.walkClobbers(startVer: i64, loadAddr: SsaRef, loadWidth: i64) -> MemFwdHit {
+    mut cur: i64 = startVer
+    mut steps: i64 = 0
+    while cur > 0 and steps < 32 {
+        let kind: i64       = get64(.kinds + cur * 8)
+        let defAddr: SsaRef = get64(.addrs + cur * 8)
+        let defWidth: i64   = get64(.widths + cur * 8)
+        if kind == MemFwdDef {
+            if isNoneRef(defAddr) { return MemFwdHit { val: RefNone, isCse: false } }
+            let rel: i64 = aliasQueryRange(defAddr, defWidth, loadAddr, loadWidth)
+            if rel == AliasMust and defWidth == loadWidth {
+                return MemFwdHit { val: get64(.vals + cur * 8), isCse: false }
+            }
+            if rel != AliasNo { return MemFwdHit { val: RefNone, isCse: false } }
+        } else if kind == MemFwdUse and defWidth == loadWidth {
+            if aliasQueryRange(defAddr, defWidth, loadAddr, loadWidth) == AliasMust {
+                return MemFwdHit { val: get64(.vals + cur * 8), isCse: true }
+            }
+        }
+        cur = get64(.prevs + cur * 8)
+        steps += 1
+    }
+    return MemFwdHit { val: RefNone, isCse: false }
+}
+
+share fn runStoreFwdPass(fnId: FnId, mut stats: OptStats) -> i64 {
+    mut tbl: StoreFwdTable = storeFwdTableNew()
+    let bStart: BlockId = irFnBlockStart(fnId)
+    let bEnd: BlockId = bStart + irFnBlockCount(fnId)
+
+    for blk of bStart..bEnd {
+        tbl.count = 0
+        mut curVer: i64 = tbl.push(MemFwdEntry, 0, 0, RefNone, RefNone, 0)
+        mut id: InstId = blockHead(blk)
+        while id != 0 {
+            let op: i64 = instOp(id)
+            let sec: i64 = instSec(id)
+            if (op == OpStore64 or op == OpStore32 or op == OpStore8) and (sec & SecFlagVolatile) == 0 {
+                curVer = tbl.push(MemFwdDef, id, curVer, instA(id), instB(id), aliasOpWidth(op))
+                stats.memDefs += 1
+            } else if op == OpCall or op == OpICall or op == OpSyscall or
+                      isSpawnOp(op) or op == OpWipe or (sec & SecFlagVolatile) != 0 {
+                curVer = tbl.push(MemFwdDef, id, curVer, RefNone, RefNone, 0)
+                stats.memDefs += 1
+            } else if (op == OpLoad64 or op == OpLoad32 or op == OpLoad8) and
+                      (sec & (SecFlagVolatile | SecFlagTrap)) == 0 {
+                let width: i64 = aliasOpWidth(op)
+                stats.memUses += 1
+                let hit: MemFwdHit = tbl.walkClobbers(curVer, instA(id), width)
+                let fwdSec: i64 = if refTag(hit.val) == RefTagInst { instSec(refIdx(hit.val)) } else { SecFlagNone }
+                if not isNoneRef(hit.val) and sec == fwdSec {
+                    setInstOp(id, OpCopy)
+                    setInstA(id, hit.val)
+                    setInstB(id, RefNone)
+                    if hit.isCse { stats.loadCse += 1 }
+                    else { stats.storeFwd += 1 }
+                } else {
+                    curVer = tbl.push(MemFwdUse, id, curVer, instA(id), makeInstRef(id), width)
+                }
+            }
+            id = instNext(id)
+        }
+    }
+    return stats.storeFwd + stats.loadCse
+}

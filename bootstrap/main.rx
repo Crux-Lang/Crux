@@ -1,0 +1,50 @@
+// Bootstrap CLI entry point
+
+summon {
+    cli {
+        compile
+        boot
+        verify
+        rxd
+        lockgen
+    }
+    seed/vm/exec
+}
+
+const RootArenaBytes: ByteLen = 536870912
+
+fn printUsage() -> ExitCode {
+    put_str("usage: bootstrap <compile | boot | oracle | selfhost | selfcheck | lockgen | audit | check-s0 | check-auth0 | check-rxd | rxd-compile | rxd-inspect | verify-elf | eia-check | eia-relink | eia-run | blake3 | --explain> [args...]\n")
+    return ExitUsage
+}
+
+fn main(argc: i64, argv: Ptr) -> ExitCode {
+    extent_init(RootArenaBytes)
+    if argc < 2 { return printUsage() }
+
+    let selfExe: Ptr = get64(argv + 0)
+    let cmd: Ptr = get64(argv + 8)
+
+    if str_eq(cmd, "selfcheck")  { return runSelfcheck() }
+    if str_eq(cmd, "compile")    { return runCompile(argc, argv) }
+    if str_eq(cmd, "--explain") and argc >= 3 { return runExplain(get64(argv + 16)) }
+    if str_eq(cmd, "boot") and argc >= 3      { return runBoot(selfExe, argc, argv) }
+    if str_eq(cmd, "oracle") and argc >= 3    { return runOracleFile(get64(argv + 16)) }
+    if str_eq(cmd, "selfhost") and argc >= 3  { return runSelfhost(selfExe, get64(argv + 16)) }
+    if str_eq(cmd, "lockgen") and argc >= 3   { return runLockgen(argc, argv) }
+    if str_eq(cmd, "audit") and argc >= 3     { return runAudit(get64(argv + 16)) }
+    if str_eq(cmd, "check-s0") and argc >= 3  { return runCheckS0(argc, argv) }
+    if str_eq(cmd, "check-auth0") and argc >= 3 { return runCheckAuth0(get64(argv + 16)) }
+    if str_eq(cmd, "verify-elf") and argc >= 3  { return runVerifyElf(get64(argv + 16)) }
+    if str_eq(cmd, "eia-check") and argc >= 3   { return runEiaCheck(get64(argv + 16)) }
+    if str_eq(cmd, "eia-relink") and argc >= 5  {
+        return runEiaRelink(get64(argv + 16), get64(argv + 24), get64(argv + 32))
+    }
+    if str_eq(cmd, "eia-run") and argc >= 3     { return eiaRunElfFile(get64(argv + 16)) }
+    if str_eq(cmd, "check-rxd") and argc >= 3   { return runCheckRxd(get64(argv + 16)) }
+    if str_eq(cmd, "rxd-compile") and argc >= 4 { return runRxdCompile(get64(argv + 16), get64(argv + 24)) }
+    if str_eq(cmd, "rxd-inspect") and argc >= 3 { return runRxdInspect(get64(argv + 16)) }
+    if str_eq(cmd, "blake3") and argc >= 3      { return runBlake3(get64(argv + 16)) }
+
+    return printUsage()
+}

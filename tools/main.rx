@@ -1,0 +1,605 @@
+// Standalone CLI entry point for Crux developer tooling.
+
+summon {
+    fmt
+    lint
+    doc
+    rxd/codegen
+    rxd/reverse
+    repl
+    pkg {
+        resolver
+        sbom
+        registry
+    }
+}
+
+// Default arena capacity for CLI tooling runs (64 MiB).
+const ToolsArenaBytes: ByteLen = 67108864
+
+fn argAt(argv: Ptr, idx: i64) -> Ptr {
+    return get64(argv + idx * 8)
+}
+
+fn hasPrefix(s: Ptr, pfx: Ptr) -> bool {
+    let plen: ByteLen = str_len(pfx)
+    if str_len(s) < plen { return false }
+    return mem_eq(s, pfx, plen)
+}
+
+const AuthAllMask: i64 = 1023
+
+fn parseAuthCsv(buf: Ptr, len: ByteLen) -> i64 {
+    if buf == 0 or len <= 0 { return AuthNone }
+    mut mask: i64 = 0
+    mut p: i64 = 0
+    while p < len {
+        while p < len and
+            (get8(buf + p) == ',' or get8(buf + p) == ' ' or get8(buf + p) == '"' or get8(buf + p) == '[' or
+                get8(buf + p) == ']') {
+            p += 1
+        }
+        let s: i64 = p
+        while p < len and get8(buf + p) != ',' and get8(buf + p) != ' ' and get8(buf + p) != '"' and
+            get8(buf + p) != ']' and get8(buf + p) != '\r' {
+            p += 1
+        }
+        let wlen: i64 = p - s
+        if wlen > 0 {
+            if word_eq(buf + s, 0, wlen, "all") {
+                mask |= AuthAllMask
+            } else {
+                mask |= authParseName(buf + s, wlen)
+            }
+        }
+    }
+    return mask
+}
+
+fn loadOptionalLockfile(lockPath: Ptr) -> Lockfile {
+    mut path: Ptr = lockPath
+    if path == 0 {
+        path = "crux.lock.rxd"
+    }
+    let raw: Ptr = read_whole_file(path)
+    if raw == 0 {
+        return lockNew()
+    }
+    mut lf: Lockfile = lockParseText(raw, io_last_len)
+    lf.sort()
+    return lf
+}
+
+struct LineField {
+    ptr:  Ptr,
+    len:  ByteLen,
+    next: i64
+}
+
+fn readLineField(src: Ptr, start: i64, lineEnd: i64) -> LineField {
+    mut p: i64 = start
+    while p < lineEnd and (get8(src + p) == ' ' or get8(src + p) == '\t') {
+        p += 1
+    }
+    let wordStart: i64 = p
+    while p < lineEnd and get8(src + p) != ' ' and get8(src + p) != '\t' and get8(src + p) != '\r' {
+        p += 1
+    }
+    if p <= wordStart {
+        return LineField { ptr: 0, len: 0, next: p }
+    }
+    return LineField { ptr: src + wordStart, len: p - wordStart, next: p }
+}
+
+fn scanQuotedField(buf: Ptr, lineEnd: i64, start: i64) -> Ptr {
+    mut p: i64 = start
+    while p < lineEnd and get8(buf + p) != '"' {
+        p += 1
+    }
+    if p >= lineEnd {
+        return ""
+    }
+    p += 1
+    let s: i64 = p
+    while p < lineEnd and get8(buf + p) != '"' {
+        p += 1
+    }
+    return sliceDupCstr(buf + s, p - s)
+}
+
+// Parse either an RXD manifest (`releases:` / `deps:` / `requires:` blocks) or
+// compact line directives (`release`, `dep`, `require`) into a Resolver.
+fn loadResolveManifest(src: Ptr, len: ByteLen) -> Resolver {
+    mut res: Resolver = resNew()
+
+    // Track RXD block parsing state when reading `.rxd` manifests.
+    mut section: i64 = 0 // 1 = releases, 2 = deps, 3 = requires
+    mut curPkg: Ptr = 0
+    mut curVer: Ptr = 0
+    mut curDep: Ptr = 0
+    mut curReq: Ptr = 0
+    mut curAuth: i64 = AuthNone
+    mut pos: i64 = 0
+
+    while pos < len {
+        let lineStart: i64 = pos
+        while pos < len and get8(src + pos) != '\n' {
+            pos += 1
+        }
+        let lineEnd: i64 = pos
+        if pos < len {
+            pos += 1
+        }
+
+        mut p: i64 = lineStart
+        while p < lineEnd and (get8(src + p) == ' ' or get8(src + p) == '\t') {
+            p += 1
+        }
+        if p >= lineEnd { continue }
+        if p + 1 < lineEnd and get8(src + p) == '/' and get8(src + p + 1) == '/' { continue }
+
+        if p + 9 <= lineEnd and mem_eq(src + p, "releases:", 9) {
+            section = 1
+            continue
+        }
+        if p + 5 <= lineEnd and mem_eq(src + p, "deps:", 5) {
+            section = 2
+            continue
+        }
+        if p + 9 <= lineEnd and mem_eq(src + p, "requires:", 9) {
+            section = 3
+            continue
+        }
+
+        if section != 0 {
+            if get8(src + p) == ']' {
+                section = 0
+                continue
+            }
+            if get8(src + p) == '}' {
+                if section == 1 and curPkg != 0 and curVer != 0 {
+                    res.addRelease(curPkg, curVer, curAuth, false, false)
+                } else if section == 2 and curPkg != 0 and curVer != 0 and curDep != 0 and curReq != 0 {
+                    let rid: i64 = res.findRelease(curPkg, curVer) ?? -1
+                    if rid >= 0 {
+                        res.addDep(rid, curDep, curReq, curAuth)
+                    }
+                } else if section == 3 and curPkg != 0 and curReq != 0 {
+                    res.addRootReq(curPkg, curReq, curAuth)
+                }
+                curPkg = 0
+                curVer = 0
+                curDep = 0
+                curReq = 0
+                curAuth = AuthNone
+                continue
+            }
+            if p + 4 <= lineEnd and mem_eq(src + p, "pkg:", 4) {
+                curPkg = scanQuotedField(src, lineEnd, p + 4)
+            } else if p + 8 <= lineEnd and mem_eq(src + p, "version:", 8) {
+                curVer = scanQuotedField(src, lineEnd, p + 8)
+            } else if p + 4 <= lineEnd and mem_eq(src + p, "dep:", 4) {
+                curDep = scanQuotedField(src, lineEnd, p + 4)
+            } else if p + 4 <= lineEnd and mem_eq(src + p, "req:", 4) {
+                curReq = scanQuotedField(src, lineEnd, p + 4)
+            } else if p + 5 <= lineEnd and mem_eq(src + p, "auth:", 5) {
+                curAuth = parseAuthCsv(src + p + 5, lineEnd - (p + 5))
+            }
+            continue
+        }
+
+        let kw: LineField = readLineField(src, p, lineEnd)
+        if kw.ptr == 0 { continue }
+
+        if kw.len == 7 and mem_eq(kw.ptr, "release", 7) {
+            let pkgField: LineField  = readLineField(src, kw.next, lineEnd)
+            let verField: LineField  = readLineField(src, pkgField.next, lineEnd)
+            let authField: LineField = readLineField(src, verField.next, lineEnd)
+            if pkgField.ptr != 0 and verField.ptr != 0 {
+                let authMask: i64 =
+                    if authField.ptr != 0 { parseAuthCsv(authField.ptr, authField.len) } else { AuthNone }
+                res.addRelease(
+                    sliceDupCstr(pkgField.ptr, pkgField.len), sliceDupCstr(verField.ptr, verField.len), authMask, false,
+                    false
+                )
+            }
+        } else if kw.len == 3 and mem_eq(kw.ptr, "dep", 3) {
+            let pkgField: LineField   = readLineField(src, kw.next, lineEnd)
+            let verField: LineField   = readLineField(src, pkgField.next, lineEnd)
+            let depField: LineField   = readLineField(src, verField.next, lineEnd)
+            let reqField: LineField   = readLineField(src, depField.next, lineEnd)
+            let grantField: LineField = readLineField(src, reqField.next, lineEnd)
+            if pkgField.ptr != 0 and verField.ptr != 0 and depField.ptr != 0 and reqField.ptr != 0 {
+                let rid: i64 = res.findRelease(
+                    sliceDupCstr(pkgField.ptr, pkgField.len), sliceDupCstr(verField.ptr, verField.len)
+                ) ?? -1
+                if rid >= 0 {
+                    let grant: i64 =
+                        if grantField.ptr != 0 { parseAuthCsv(grantField.ptr, grantField.len) } else { AuthNone }
+                    res.addDep(
+                        rid, sliceDupCstr(depField.ptr, depField.len), sliceDupCstr(reqField.ptr, reqField.len), grant
+                    )
+                }
+            }
+        } else if kw.len == 7 and mem_eq(kw.ptr, "require", 7) {
+            let pkgField: LineField   = readLineField(src, kw.next, lineEnd)
+            let reqField: LineField   = readLineField(src, pkgField.next, lineEnd)
+            let grantField: LineField = readLineField(src, reqField.next, lineEnd)
+            if pkgField.ptr != 0 and reqField.ptr != 0 {
+                let grant: i64 =
+                    if grantField.ptr != 0 { parseAuthCsv(grantField.ptr, grantField.len) } else { AuthNone }
+                res.addRootReq(
+                    sliceDupCstr(pkgField.ptr, pkgField.len), sliceDupCstr(reqField.ptr, reqField.len), grant
+                )
+            }
+        }
+    }
+    return res
+}
+
+struct CliEdge {
+    pid:   i64,
+    cid:   i64,
+    grant: i64,
+    ok:    bool
+}
+
+// Parse `--edge=parent:child[:grant_caps]` against a parsed Lockfile.
+fn parseCliEdge(lf: Lockfile, specStr: Ptr) -> CliEdge {
+    let len: ByteLen = str_len(specStr)
+    mut c1: i64 = -1
+    mut c2: i64 = -1
+    for i of 0..len {
+        if get8(specStr + i) == ':' {
+            if c1 < 0 { c1 = i }
+            else if c2 < 0 { c2 = i }
+        }
+    }
+    if c1 <= 0 {
+        return CliEdge { pid: -1, cid: -1, grant: 0, ok: false }
+    }
+    let parName: Ptr = sliceDupCstr(specStr, c1)
+    let chdEnd: i64 = if c2 > c1 { c2 } else { len }
+    if chdEnd <= c1 + 1 {
+        return CliEdge { pid: -1, cid: -1, grant: 0, ok: false }
+    }
+    let chdName: Ptr = sliceDupCstr(specStr + c1 + 1, chdEnd - (c1 + 1))
+
+    let pid: i64 = lf.findPkg(parName) ?? -1
+    let cid: i64 = lf.findPkg(chdName) ?? -1
+    if pid < 0 or cid < 0 {
+        return CliEdge { pid: -1, cid: -1, grant: 0, ok: false }
+    }
+
+    let parPkg: LockPkg = lf.at(pid)
+    mut grant: i64 = parPkg.authMask
+    if c2 > c1 {
+        grant = parseAuthCsv(specStr + c2 + 1, len - (c2 + 1))
+    }
+    return CliEdge { pid: pid, cid: cid, grant: grant, ok: true }
+}
+
+fn printToolsUsage() {
+    put_str("crux-tools (pure Crux developer tooling)\n")
+    put_str("  fmt <file.rx>                              format Crux source to stdout\n")
+    put_str("  lint [--dead] <file.rx>                    static security & style lint\n")
+    put_str("  doc <file.rx>                              extract Markdown API docs\n")
+    put_str("  rxd-codegen <pfx> <file>                   generate zero-copy .rx accessors\n")
+    put_str("  rxd-reverse <file.rxdb>                    serialize verified .rxdb back to .rxd\n")
+    put_str("  sbom [--spdx] <name> <ver> [lock.rxd]      emit CycloneDX 1.5 or SPDX 2.3 JSON SBOM\n")
+    put_str("  vendor [--offline] <dir> [lock.rxd]        emit offline vendor.rxd manifest\n")
+    put_str("  lock-check [--forbid=<caps>] [--edge=<p:c[:caps]>] <lock.rxd> [b3_hex]\n")
+    put_str("                                             verify RXD lockfile seal & capability firewall\n")
+    put_str("  semver <ver> <range>                       check whether a SemVer satisfies a range\n")
+    put_str("  resolve [--upgrade] <manifest.rxd|graph>   resolve transitive MVS/Upgrade package versions\n")
+    put_str("  eval <expr>                                evaluate expression in Crux REPL\n")
+    put_str("  version                                    print version & module summary\n")
+}
+
+fn cmdEval(expr: Ptr) -> ExitCode {
+    mut repl: Repl = replNew()
+    let out: Ptr = sbNew(128)
+    let rc: i64 = repl.evalLine(expr, str_len(expr), out)
+    os_write(1, sbPtr(out), sbLen(out))
+    return if rc == ReplErr { 1 } else { 0 }
+}
+
+fn cmdFmt(path: Ptr) -> ExitCode {
+    let src: Ptr = read_whole_file(path)
+    if src == 0 {
+        put_str("error: cannot read input file\n")
+        return 1
+    }
+    let formatted: FmtResult = fmtSource(src, io_last_len)
+    os_write(1, formatted.data, formatted.len)
+    return 0
+}
+
+fn cmdLint(argc: i64, argv: Ptr) -> ExitCode {
+    mut checkDead: bool = false
+    mut path: Ptr = argAt(argv, 2)
+    if str_eq(path, "--dead") and argc >= 4 {
+        checkDead = true
+        path = argAt(argv, 3)
+    }
+    let src: Ptr = read_whole_file(path)
+    if src == 0 {
+        put_str("error: cannot read input file\n")
+        return 1
+    }
+    mut linter: Linter = linterNew()
+    let count: i64 = linter.analyze(src, io_last_len, checkDead)
+    let sb: Ptr = sbNew(512)
+    linter.formatReport(sb)
+    os_write(1, sbPtr(sb), sbLen(sb))
+    return if count > 0 { 2 } else { 0 }
+}
+
+fn cmdDoc(path: Ptr) -> ExitCode {
+    let src: Ptr = read_whole_file(path)
+    if src == 0 {
+        put_str("error: cannot read input file\n")
+        return 1
+    }
+    let md: DocResult = docExtractMarkdown(path, src, io_last_len)
+    os_write(1, md.data, md.len)
+    return 0
+}
+
+fn cmdRxdCodegen(prefix: Ptr, path: Ptr) -> ExitCode {
+    let src: Ptr = read_whole_file(path)
+    if src == 0 {
+        put_str("error: cannot read schema file\n")
+        return 1
+    }
+    let code: RxdCodegenOut = rxdCodegenFromText(prefix, src, io_last_len)
+    if code.data == 0 {
+        put_str("error: invalid RXD schema\n")
+        return 1
+    }
+    os_write(1, code.data, code.len)
+    return 0
+}
+
+fn cmdRxdReverse(path: Ptr) -> ExitCode {
+    let raw: Ptr = read_whole_file(path)
+    if raw == 0 {
+        put_str("error: cannot read .rxdb file\n")
+        return 1
+    }
+    let txt: RxdTextOut = rxdPlateToText(raw, io_last_len)
+    if txt.data == 0 {
+        put_str("error: invalid or tampered .rxdb plate\n")
+        return 1
+    }
+    os_write(1, txt.data, txt.len)
+    return 0
+}
+
+fn cmdSbom(argc: i64, argv: Ptr) -> ExitCode {
+    mut useSpdx: bool = false
+    mut idx: i64 = 2
+    if str_eq(argAt(argv, idx), "--spdx") and argc >= 5 {
+        useSpdx = true
+        idx += 1
+    }
+    let pkgName: Ptr = argAt(argv, idx)
+    let pkgVer: Ptr  = argAt(argv, idx + 1)
+    let lockPath: Ptr = if idx + 2 < argc { argAt(argv, idx + 2) } else { 0 }
+    let lf: Lockfile = loadOptionalLockfile(lockPath)
+    let out: Ptr = sbNew(512)
+    if useSpdx {
+        sbomEmitSpdx(lf, pkgName, pkgVer, out)
+    } else {
+        sbomEmitCyclonedx(lf, pkgName, pkgVer, out)
+    }
+    os_write(1, sbPtr(out), sbLen(out))
+    return 0
+}
+
+fn cmdVendor(argc: i64, argv: Ptr) -> ExitCode {
+    mut argIdx: i64 = 2
+    if str_eq(argAt(argv, argIdx), "--offline") and argc >= 4 {
+        argIdx += 1
+    }
+    let vendorDir: Ptr = argAt(argv, argIdx)
+    let lockPath: Ptr = if argIdx + 1 < argc { argAt(argv, argIdx + 1) } else { 0 }
+    let lf: Lockfile = loadOptionalLockfile(lockPath)
+    let out: Ptr = sbNew(512)
+    pkgEmitVendorRxd(lf, vendorDir, out)
+    os_write(1, sbPtr(out), sbLen(out))
+    return 0
+}
+
+fn cmdLockCheck(argc: i64, argv: Ptr) -> ExitCode {
+    mut forbidMask: i64 = AuthNone
+    mut lockPath: Ptr   = 0
+    mut expectHex: Ptr  = 0
+    let edgeSpecs: Ptr  = mem_alloc(64 * 8)
+    mut edgeCnt: i64    = 0
+
+    for ai of 2..argc {
+        let a: Ptr = argAt(argv, ai)
+        if hasPrefix(a, "--forbid=") {
+            forbidMask |= parseAuthCsv(a + 9, str_len(a) - 9)
+        } else if hasPrefix(a, "--edge=") {
+            if edgeCnt < 64 {
+                set64(edgeSpecs + edgeCnt * 8, a + 7)
+                edgeCnt += 1
+            }
+        } else if lockPath == 0 {
+            lockPath = a
+        } else if expectHex == 0 {
+            expectHex = a
+        }
+    }
+    if lockPath == 0 {
+        put_str("error: missing lockfile path\n")
+        return 1
+    }
+    let raw: Ptr = read_whole_file(lockPath)
+    if raw == 0 {
+        put_str("error: cannot read lockfile\n")
+        return 1
+    }
+    if not lockVerifyRxd(raw, io_last_len, expectHex) {
+        put_str("error: lockfile RXD or BLAKE3 verification failed\n")
+        return 2
+    }
+    let lf: Lockfile = lockParseText(raw, io_last_len)
+    mut fw: Firewall = fwNew(forbidMask)
+    for i of 0..(lf.count) {
+        let p: LockPkg = lf.at(i)
+        fw.addPkg(p.name, p.authMask, false)
+    }
+    mut totalEdges: i64 = 0
+    for ei of 0..(lf.edgeCount) {
+        let e: LockEdge = lf.edgeAt(ei)
+        let pid: i64 = lf.findPkg(e.parent) ?? -1
+        let cid: i64 = lf.findPkg(e.child) ?? -1
+        if pid < 0 or cid < 0 {
+            put_str("error: lockfile edge references unknown package\n")
+            return 2
+        }
+        fw.addEdge(pid, cid, e.grantMask)
+        totalEdges += 1
+    }
+    for ei of 0..edgeCnt {
+        let ce: CliEdge = parseCliEdge(lf, get64(edgeSpecs + ei * 8))
+        if not ce.ok {
+            put_str("error: invalid or unknown package in --edge=")
+            put_str(get64(edgeSpecs + ei * 8))
+            put_str("\n")
+            return 2
+        }
+        fw.addEdge(ce.pid, ce.cid, ce.grant)
+        totalEdges += 1
+    }
+    let st: FwStatus = fw.verify()
+    let okFw: bool = when st { FwStatus.Ok => true, FwStatus.AuthViolation => false }
+    if not okFw {
+        put_str(fw.report())
+        return 2
+    }
+    put_str("lockfile ok: packages=")
+    put_int(lf.count)
+    put_str(" edges=")
+    put_int(totalEdges)
+    put_str("\n")
+    return 0
+}
+
+fn cmdSemver(ver: Ptr, range: Ptr) -> ExitCode {
+    if semverSatisfies(ver, range) {
+        put_str("match\n")
+        return 0
+    }
+    put_str("no match\n")
+    return 1
+}
+
+fn cmdResolve(argc: i64, argv: Ptr) -> ExitCode {
+    mut mode: ResMode = ResMode.Mvs
+    mut path: Ptr = argAt(argv, 2)
+    if str_eq(path, "--upgrade") and argc >= 4 {
+        mode = ResMode.Upgrade
+        path = argAt(argv, 3)
+    }
+    let raw: Ptr = read_whole_file(path)
+    if raw == 0 {
+        put_str("error: cannot read dependency manifest\n")
+        return 1
+    }
+    mut res: Resolver = loadResolveManifest(raw, io_last_len)
+    let st: ResStatus = res.solve(mode)
+    let okRes: bool = when st { ResStatus.Ok => true, _ => false }
+    if not okRes {
+        let rep: Ptr = res.report()
+        if rep != 0 and str_len(rep) > 0 {
+            put_str(rep)
+        } else {
+            put_str("error: dependency resolution failed\n")
+        }
+        return 2
+    }
+    for i of 0..(res.selCount) {
+        put_str(res.selectedPkg(i))
+        put_str(" ")
+        put_str(res.selectedVer(i))
+        put_str("\n")
+    }
+    return 0
+}
+
+enum ToolCmd {
+    Version,
+    Eval,
+    Fmt,
+    Lint,
+    Doc,
+    RxdCodegen,
+    RxdReverse,
+    Sbom,
+    Vendor,
+    LockCheck,
+    Semver,
+    Resolve,
+    Unknown
+}
+
+struct ToolAlias {
+    name: Ptr,
+    cmd:  ToolCmd
+}
+
+fn lookupToolCmd(name: Ptr) -> ToolCmd {
+    let table: [ToolAlias; 12] = [
+        ToolAlias { name: "version",     cmd: ToolCmd.Version },
+        ToolAlias { name: "eval",        cmd: ToolCmd.Eval },
+        ToolAlias { name: "fmt",         cmd: ToolCmd.Fmt },
+        ToolAlias { name: "lint",        cmd: ToolCmd.Lint },
+        ToolAlias { name: "doc",         cmd: ToolCmd.Doc },
+        ToolAlias { name: "rxd-codegen", cmd: ToolCmd.RxdCodegen },
+        ToolAlias { name: "rxd-reverse", cmd: ToolCmd.RxdReverse },
+        ToolAlias { name: "sbom",        cmd: ToolCmd.Sbom },
+        ToolAlias { name: "vendor",      cmd: ToolCmd.Vendor },
+        ToolAlias { name: "lock-check",  cmd: ToolCmd.LockCheck },
+        ToolAlias { name: "semver",      cmd: ToolCmd.Semver },
+        ToolAlias { name: "resolve",     cmd: ToolCmd.Resolve }
+    ]
+    for entry of table {
+        if str_eq(name, entry.name) {
+            return entry.cmd
+        }
+    }
+    return ToolCmd.Unknown
+}
+
+fn main(argc: i64, argv: Ptr) -> ExitCode {
+    extent_init(ToolsArenaBytes)
+    if argc < 2 {
+        printToolsUsage()
+        return 0
+    }
+    let cmd: ToolCmd = lookupToolCmd(argAt(argv, 1))
+    when cmd {
+        ToolCmd.Version => {
+            put_str("crux-tools 0.1.0 (pure .rx developer toolchain)\n")
+            return 0
+        }
+        ToolCmd.Eval       => { if argc >= 3 { return cmdEval(argAt(argv, 2)) } }
+        ToolCmd.Fmt        => { if argc >= 3 { return cmdFmt(argAt(argv, 2)) } }
+        ToolCmd.Lint       => { if argc >= 3 { return cmdLint(argc, argv) } }
+        ToolCmd.Doc        => { if argc >= 3 { return cmdDoc(argAt(argv, 2)) } }
+        ToolCmd.RxdCodegen => { if argc >= 4 { return cmdRxdCodegen(argAt(argv, 2), argAt(argv, 3)) } }
+        ToolCmd.RxdReverse => { if argc >= 3 { return cmdRxdReverse(argAt(argv, 2)) } }
+        ToolCmd.Sbom       => { if argc >= 4 { return cmdSbom(argc, argv) } }
+        ToolCmd.Vendor     => { if argc >= 3 { return cmdVendor(argc, argv) } }
+        ToolCmd.LockCheck  => { if argc >= 3 { return cmdLockCheck(argc, argv) } }
+        ToolCmd.Semver     => { if argc >= 4 { return cmdSemver(argAt(argv, 2), argAt(argv, 3)) } }
+        ToolCmd.Resolve    => { if argc >= 3 { return cmdResolve(argc, argv) } }
+        ToolCmd.Unknown    => {}
+    }
+    printToolsUsage()
+    return 1
+}

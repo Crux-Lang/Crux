@@ -1,0 +1,195 @@
+summon ./ir
+
+// SSA verification status codes
+share const SsaVerOk: i64      = 0
+share const SsaVerErrBlk: i64  = -1
+share const SsaVerErrArg: i64  = -2
+share const SsaVerErrTerm: i64 = -3
+share const SsaVerErrDom: i64  = -4
+
+fn computeRpo(reach: Ptr, rpoOrd: Ptr, rpoNum: Ptr) -> i64 {
+    for bi of 0..blkCount { set64(rpoNum + bi * 8, -1) }
+    mem_zero(reach, blkCount)
+
+    let stkBlk: Ptr = mem_alloc(blkCount * 8)
+    let stkPos: Ptr = mem_alloc(blkCount * 8)
+    let post: Ptr = mem_alloc(blkCount * 8)
+    mut sp: i64 = 1
+    mut postCount: i64 = 0
+    set8(reach, 1)
+    set64(stkBlk, 0)
+    set64(stkPos, 0)
+
+    while sp > 0 {
+        let top: i64 = sp - 1
+        let blk: i64 = get64(stkBlk + top * 8)
+        let st: i64 = get64(stkPos + top * 8)
+        if st == 0 {
+            set64(stkPos + top * 8, 1)
+            let s0: i64 = get64(blkSucc0 + blk * 8)
+            if s0 >= 0 and s0 < blkCount and get8(reach + s0) == 0 {
+                set8(reach + s0, 1)
+                set64(stkBlk + sp * 8, s0)
+                set64(stkPos + sp * 8, 0)
+                sp += 1
+            }
+        } else if st == 1 {
+            set64(stkPos + top * 8, 2)
+            let s1: i64 = get64(blkSucc1 + blk * 8)
+            if s1 >= 0 and s1 < blkCount and get8(reach + s1) == 0 {
+                set8(reach + s1, 1)
+                set64(stkBlk + sp * 8, s1)
+                set64(stkPos + sp * 8, 0)
+                sp += 1
+            }
+        } else {
+            sp -= 1
+            set64(post + postCount * 8, blk)
+            postCount += 1
+        }
+    }
+
+    for i of 0..postCount {
+        let blk: i64 = get64(post + (postCount - 1 - i) * 8)
+        set64(rpoOrd + i * 8, blk)
+        set64(rpoNum + blk * 8, i)
+    }
+    return postCount
+}
+
+fn idomIntersect(idom: Ptr, rpoNum: Ptr, a0: i64, b0: i64) -> i64 {
+    mut f1: i64 = a0
+    mut f2: i64 = b0
+    mut guard: i64 = 0
+    while f1 != f2 and guard < SsaMaxBlks * 2 {
+        while get64(rpoNum + f1 * 8) > get64(rpoNum + f2 * 8) and f1 != 0 {
+            let next: i64 = get64(idom + f1 * 8)
+            if next < 0 or next == f1 { return 0 }
+            f1 = next
+        }
+        while get64(rpoNum + f2 * 8) > get64(rpoNum + f1 * 8) and f2 != 0 {
+            let next: i64 = get64(idom + f2 * 8)
+            if next < 0 or next == f2 { return 0 }
+            f2 = next
+        }
+        guard += 1
+    }
+    if f1 != f2 { return 0 }
+    return f1
+}
+
+fn buildDomTree(rpoOrd: Ptr, rpoNum: Ptr, rpoCount: i64, idom: Ptr) -> i64 {
+    for bi of 0..blkCount { set64(idom + bi * 8, -1) }
+    set64(idom, 0)
+    mut changed: bool = true
+    mut round: i64 = 0
+    while changed and round < 64 {
+        changed = false
+        round += 1
+        for ri of 1..rpoCount {
+            let bi: i64 = get64(rpoOrd + ri * 8)
+            let p0: i64 = get64(blkPred0 + bi * 8)
+            let p1: i64 = get64(blkPred1 + bi * 8)
+            mut nid: i64 = -1
+            if p0 >= 0 and p0 < blkCount and get64(idom + p0 * 8) >= 0 { nid = p0 }
+            if p1 >= 0 and p1 < blkCount and get64(idom + p1 * 8) >= 0 {
+                nid = if nid < 0 { p1 } else { idomIntersect(idom, rpoNum, nid, p1) }
+            }
+            if nid >= 0 and nid != get64(idom + bi * 8) {
+                set64(idom + bi * 8, nid)
+                changed = true
+            }
+        }
+    }
+    return 0
+}
+
+share fn blkDominates(idom: Ptr, dom: i64, node: i64) -> bool {
+    if dom == node { return true }
+    mut cur: i64 = node
+    mut steps: i64 = 0
+    while cur > 0 and steps < SsaMaxBlks {
+        let par: i64 = get64(idom + cur * 8)
+        if par == dom { return true }
+        if par < 0 or par == cur { break }
+        cur = par
+        steps += 1
+    }
+    return dom == 0 and cur == 0
+}
+
+fn checkLiveArg(arg: i64, blk: i64, reachable: bool, idom: Ptr) -> i64 {
+    if arg < 0 or arg >= ssaValCount or get64(ssaLive + arg * 8) == 0 {
+        return SsaVerErrArg
+    }
+    if reachable and not blkDominates(idom, get64(ssaBlk + arg * 8), blk) {
+        return SsaVerErrDom
+    }
+    return SsaVerOk
+}
+
+fn verifyInst(val: i64, reach: Ptr, idom: Ptr) -> i64 {
+    let blk: i64 = get64(ssaBlk + val * 8)
+    if blk < 0 or blk >= blkCount { return SsaVerErrBlk }
+    let op: i64 = get64(ssaOp + val * 8)
+    let a: i64 = get64(ssaA + val * 8)
+    let b: i64 = get64(ssaB + val * 8)
+    let liveBlk: bool = get8(reach + blk) != 0
+
+    if op == SsaOp.Const or op == SsaOp.Param { return SsaVerOk }
+    if op == SsaOp.Jmp {
+        if a < 0 or a >= blkCount { return SsaVerErrBlk }
+        return SsaVerOk
+    }
+    if op == SsaOp.Br {
+        let rc: i64 = checkLiveArg(a, blk, liveBlk, idom)
+        if rc != SsaVerOk { return rc }
+        let eb: i64 = get64(ssaImm + val * 8)
+        if b < 0 or b >= blkCount or eb < 0 or eb >= blkCount { return SsaVerErrBlk }
+        return SsaVerOk
+    }
+    if op == SsaOp.Phi {
+        if a < 0 or a >= ssaValCount or get64(ssaLive + a * 8) == 0 { return SsaVerErrArg }
+        if b < 0 or b >= ssaValCount or get64(ssaLive + b * 8) == 0 { return SsaVerErrArg }
+        if liveBlk {
+            let p0: i64 = get64(blkPred0 + blk * 8)
+            let p1: i64 = get64(blkPred1 + blk * 8)
+            if p0 >= 0 and get8(reach + p0) != 0 and not blkDominates(idom, get64(ssaBlk + a * 8), p0) { return SsaVerErrDom }
+            if p1 >= 0 and get8(reach + p1) != 0 and not blkDominates(idom, get64(ssaBlk + b * 8), p1) { return SsaVerErrDom }
+        }
+        return SsaVerOk
+    }
+    if op == SsaOp.Copy or op == SsaOp.Ret {
+        return checkLiveArg(a, blk, liveBlk, idom)
+    }
+    if op == SsaOp.Call {
+        if a >= 0 {
+            let rc: i64 = checkLiveArg(a, blk, liveBlk, idom)
+            if rc != SsaVerOk { return rc }
+        }
+        if b >= 0 {
+            return checkLiveArg(b, blk, liveBlk, idom)
+        }
+        return SsaVerOk
+    }
+    let ra: i64 = checkLiveArg(a, blk, liveBlk, idom)
+    if ra != SsaVerOk { return ra }
+    return checkLiveArg(b, blk, liveBlk, idom)
+}
+
+share fn verifySsaFn() -> i64 {
+    if blkCount <= 0 or ssaOverflow { return SsaVerErrBlk }
+    let rpoNum: Ptr = mem_alloc(blkCount * 8)
+    let rpoCount: i64 = computeRpo(ssaReach, ssaRpoOrder, rpoNum)
+    buildDomTree(ssaRpoOrder, rpoNum, rpoCount, ssaIdom)
+
+    for v of 0..ssaValCount {
+        if get64(ssaLive + v * 8) == 0 { continue }
+        let rc: i64 = verifyInst(v, ssaReach, ssaIdom)
+        if rc != SsaVerOk { return rc }
+    }
+    for bi of 0..blkCount {
+        if get64(blkTerm + bi * 8) == 0 { return SsaVerErrTerm }
+    }
+    return SsaVerOk
+}

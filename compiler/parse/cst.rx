@@ -1,0 +1,426 @@
+// Concrete syntax tree (CST) storage and BLAKE3 structural hashing.
+//
+// Trees are addressed by 1-based handles backed by `root_ext_desc` SoA metadata columns,
+// while each tree's node and child-tail arrays allocate in the active extent and double
+// together on overflow so large files never drop nodes or desynchronize sibling tails.
+
+summon lex/lexer
+summon bootstrap/core/blake3
+
+share const NodeError: i64          = 0
+share const NodeModule: i64         = 1
+
+share const NodeSummon: i64         = 2
+share const NodeSummonList: i64     = 3
+share const NodeModPath: i64        = 4
+share const NodeFnDecl: i64         = 5
+share const NodeParamList: i64      = 6
+share const NodeParam: i64          = 7
+share const NodeWithClause: i64     = 8
+share const NodeReturnSpec: i64     = 9
+share const NodeStructDecl: i64     = 10
+share const NodeFieldDecl: i64      = 11
+share const NodeEnumDecl: i64       = 12
+share const NodeVariantDecl: i64    = 13
+share const NodeSpecDecl: i64       = 14
+share const NodeSpecImpl: i64       = 15
+share const NodeAliasDecl: i64      = 16
+share const NodeConstDecl: i64      = 17
+share const NodeGlobalMut: i64      = 18
+share const NodeGenParams: i64      = 19
+share const NodeGenParam: i64       = 20
+share const NodeSpecList: i64       = 21
+share const NodeErrUnion: i64       = 22
+share const NodeFnSig: i64          = 23
+
+share const NodeTyName: i64         = 24
+share const NodeTyGeneric: i64      = 25
+share const NodeTySlice: i64        = 26
+share const NodeTyArray: i64        = 27
+share const NodeTyPtr: i64          = 28
+share const NodeTyOpt: i64          = 29
+share const NodeTyTuple: i64        = 30
+share const NodeTyFn: i64           = 31
+share const NodeTyQual: i64         = 32
+share const NodeTyFallible: i64     = 33
+
+share const NodeBlock: i64          = 35
+share const NodeStmtLet: i64        = 36
+share const NodeStmtMut: i64        = 37
+share const NodeStmtReturn: i64     = 38
+share const NodeStmtFail: i64       = 39
+share const NodeStmtPanic: i64      = 40
+share const NodeStmtBreak: i64      = 41
+share const NodeStmtCont: i64       = 42
+share const NodeStmtEnsure: i64     = 43
+share const NodeStmtAfter: i64      = 44
+share const NodeStmtSpawn: i64      = 45
+share const NodeStmtWith: i64       = 46
+share const NodeStmtWithExt: i64    = 47
+share const NodeStmtUnchecked: i64  = 48
+share const NodeStmtWhile: i64      = 49
+share const NodeStmtFor: i64        = 50
+share const NodeStmtAssign: i64     = 51
+share const NodeStmtExpr: i64       = 52
+
+share const NodeLitInt: i64         = 53
+share const NodeLitFloat: i64       = 54
+share const NodeLitChar: i64        = 55
+share const NodeLitStr: i64         = 56
+share const NodeLitBool: i64        = 57
+share const NodeLitNone: i64        = 58
+share const NodeInterpStr: i64      = 59
+share const NodeIdent: i64          = 60
+share const NodeRecvField: i64      = 61
+share const NodeUnary: i64          = 62
+share const NodeBinary: i64         = 63
+share const NodeRange: i64          = 64
+share const NodePipe: i64           = 65
+share const NodeCoalesce: i64       = 66
+share const NodeCatch: i64          = 67
+share const NodeTry: i64            = 68
+share const NodeCall: i64           = 69
+share const NodeNamedArg: i64       = 70
+share const NodeIndex: i64          = 71
+share const NodeField: i64          = 72
+share const NodeStructLit: i64      = 73
+share const NodeFieldInit: i64      = 74
+share const NodeSpread: i64         = 75
+share const NodeArrayLit: i64       = 76
+share const NodeArrayRepeat: i64    = 77
+share const NodeTupleLit: i64       = 78
+share const NodeClosure: i64        = 79
+share const NodeIf: i64             = 80
+share const NodeWhen: i64           = 81
+share const NodeWhenArm: i64        = 82
+share const NodeBakeExpr: i64       = 83
+
+share const NodePatWild: i64        = 84
+share const NodePatIdent: i64       = 85
+share const NodePatLit: i64         = 86
+share const NodePatRange: i64       = 87
+share const NodePatOr: i64          = 88
+share const NodePatTuple: i64       = 89
+share const NodePatEnum: i64        = 90
+share const NodePatStruct: i64      = 91
+share const NodeSummonGroup: i64    = 92
+share const NodeSummonEntry: i64    = 93
+share const NodeSummonPick: i64     = 94
+share const NodeSummonCond: i64     = 95
+share const NodeCapItem: i64        = 96
+share const NodeSummonVar: i64      = 97
+share const NodeTargetPred: i64     = 98
+
+share const CstFlagNone: i64        = 0
+share const CstFlagShare: i64       = 1
+share const CstFlagMut: i64         = 2
+share const CstFlagBake: i64        = 4
+share const CstFlagSecret: i64      = 8
+share const CstFlagTaint: i64       = 16
+share const CstFlagInclusive: i64   = 32
+share const CstFlagAfterFail: i64   = 64
+share const CstFlagHasRecv: i64     = 128
+
+// Path root flags stored in `NodeModPath` node flags byte
+share const PathFlagSlash: i64      = 2
+share const PathFlagScoped: i64     = 4
+share const PathFlagRelCur: i64     = 8
+share const PathFlagRelParent: i64  = 16
+share const PathFlagSelf: i64       = 32
+
+const MinTreeCap: i64      = 256
+const InitCstPoolCap: i64  = 64
+const InitHashCap: i64     = 8192
+const HashSkipBody: i64    = 254
+const HashEndNode: i64     = 255
+
+mut cstTokStreams: Ptr = 0
+mut cstCounts: Ptr     = 0
+mut cstCaps: Ptr       = 0
+mut cstKinds: Ptr      = 0
+mut cstFlagsArr: Ptr   = 0
+mut cstFirstArr: Ptr   = 0
+mut cstNextArr: Ptr    = 0
+mut cstTokArr: Ptr     = 0
+mut cstTailsArr: Ptr   = 0
+mut cstPoolCap: i64    = 0
+mut cstPoolCount: i64  = 1
+
+fn growCstPoolCol(oldBuf: Ptr, count: i64, nextCap: i64) -> Ptr {
+    let nextBuf: Ptr = mem_alloc(nextCap * 8)
+    if oldBuf != 0 and count > 0 { mem_copy(nextBuf, oldBuf, count * 8) }
+    return nextBuf
+}
+
+fn ensureCstPoolCap(needed: i64) {
+    if cstTokStreams != 0 and needed < cstPoolCap { return }
+    let prevExt: Extent = if root_ext_desc != 0 { extent_push_active(root_ext_desc) } else { 0 }
+    mut nextCap: i64 = if cstPoolCap > 0 { cstPoolCap } else { InitCstPoolCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    cstTokStreams = growCstPoolCol(cstTokStreams, cstPoolCount, nextCap)
+    cstCounts     = growCstPoolCol(cstCounts, cstPoolCount, nextCap)
+    cstCaps       = growCstPoolCol(cstCaps, cstPoolCount, nextCap)
+    cstKinds      = growCstPoolCol(cstKinds, cstPoolCount, nextCap)
+    cstFlagsArr   = growCstPoolCol(cstFlagsArr, cstPoolCount, nextCap)
+    cstFirstArr   = growCstPoolCol(cstFirstArr, cstPoolCount, nextCap)
+    cstNextArr    = growCstPoolCol(cstNextArr, cstPoolCount, nextCap)
+    cstTokArr     = growCstPoolCol(cstTokArr, cstPoolCount, nextCap)
+    cstTailsArr   = growCstPoolCol(cstTailsArr, cstPoolCount, nextCap)
+    cstPoolCap    = nextCap
+    if prevExt != 0 { extent_pop_active(prevExt) }
+}
+
+// Reuse permanent handle slots after an LSP scratch-extent reset.
+share fn resetCstPool() {
+    ensureCstPoolCap(1)
+    cstPoolCount = 1
+}
+
+share fn newCstTree(tokens: Ptr, cap: i64) -> Ptr {
+    ensureCstPoolCap(cstPoolCount)
+    let tree: Ptr = cstPoolCount
+    cstPoolCount += 1
+
+    mut size: i64 = cap
+    if size < MinTreeCap { size = MinTreeCap }
+    let kinds: Ptr = mem_alloc(size)
+    let flags: Ptr = mem_alloc(size)
+    let first: Ptr = mem_alloc(size * 4)
+    let next: Ptr  = mem_alloc(size * 4)
+    let tok: Ptr   = mem_alloc(size * 4)
+    let tails: Ptr = mem_alloc(size * 4)
+    mem_zero(tails, size * 4)
+
+    set8(kinds, NodeError)
+    set8(flags, 0)
+    set32(first, 0)
+    set32(next, 0)
+    set32(tok, 0)
+
+    set64(cstTokStreams + tree * 8, tokens)
+    set64(cstCounts + tree * 8, 1)
+    set64(cstCaps + tree * 8, size)
+    set64(cstKinds + tree * 8, kinds)
+    set64(cstFlagsArr + tree * 8, flags)
+    set64(cstFirstArr + tree * 8, first)
+    set64(cstNextArr + tree * 8, next)
+    set64(cstTokArr + tree * 8, tok)
+    set64(cstTailsArr + tree * 8, tails)
+    return tree
+}
+
+share fn cstTokens(tree: Ptr) -> Ptr {
+    if tree <= 0 or tree >= cstPoolCount { return 0 }
+    return get64(cstTokStreams + tree * 8)
+}
+
+share fn cstCount(tree: Ptr) -> i64 {
+    if tree <= 0 or tree >= cstPoolCount { return 0 }
+    return get64(cstCounts + tree * 8)
+}
+
+fn growCstNodes(tree: Ptr, needed: i64) {
+    let count: i64 = get64(cstCounts + tree * 8)
+    mut nextCap: i64 = get64(cstCaps + tree * 8)
+    if nextCap < MinTreeCap { nextCap = MinTreeCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+
+    let nextKinds: Ptr = mem_alloc(nextCap)
+    let nextFlags: Ptr = mem_alloc(nextCap)
+    let nextFirst: Ptr = mem_alloc(nextCap * 4)
+    let nextNext: Ptr  = mem_alloc(nextCap * 4)
+    let nextTok: Ptr   = mem_alloc(nextCap * 4)
+    let nextTails: Ptr = mem_alloc(nextCap * 4)
+    mem_zero(nextTails, nextCap * 4)
+    if count > 0 {
+        mem_copy(nextKinds, get64(cstKinds + tree * 8), count)
+        mem_copy(nextFlags, get64(cstFlagsArr + tree * 8), count)
+        mem_copy(nextFirst, get64(cstFirstArr + tree * 8), count * 4)
+        mem_copy(nextNext, get64(cstNextArr + tree * 8), count * 4)
+        mem_copy(nextTok, get64(cstTokArr + tree * 8), count * 4)
+        mem_copy(nextTails, get64(cstTailsArr + tree * 8), count * 4)
+    }
+    set64(cstCaps + tree * 8, nextCap)
+    set64(cstKinds + tree * 8, nextKinds)
+    set64(cstFlagsArr + tree * 8, nextFlags)
+    set64(cstFirstArr + tree * 8, nextFirst)
+    set64(cstNextArr + tree * 8, nextNext)
+    set64(cstTokArr + tree * 8, nextTok)
+    set64(cstTailsArr + tree * 8, nextTails)
+}
+
+share fn allocCstNode(tree: Ptr, kind: i64, flags: i64, tok: TokenId) -> CstNode {
+    if tree <= 0 or tree >= cstPoolCount { return 0 }
+    let idx: i64 = get64(cstCounts + tree * 8)
+    if idx >= get64(cstCaps + tree * 8) { growCstNodes(tree, idx) }
+    set8(get64(cstKinds + tree * 8) + idx, kind)
+    set8(get64(cstFlagsArr + tree * 8) + idx, flags)
+    set32(get64(cstFirstArr + tree * 8) + idx * 4, 0)
+    set32(get64(cstNextArr + tree * 8) + idx * 4, 0)
+    set32(get64(cstTokArr + tree * 8) + idx * 4, tok)
+    set32(get64(cstTailsArr + tree * 8) + idx * 4, 0)
+    set64(cstCounts + tree * 8, idx + 1)
+    return idx
+}
+
+share fn cstKind(tree: Ptr, node: CstNode) -> i64 {
+    if node <= 0 or node >= cstCount(tree) { return NodeError }
+    return get8(get64(cstKinds + tree * 8) + node)
+}
+
+share fn cstFlags(tree: Ptr, node: CstNode) -> i64 {
+    if node <= 0 or node >= cstCount(tree) { return 0 }
+    return get8(get64(cstFlagsArr + tree * 8) + node)
+}
+
+share fn setCstFlags(tree: Ptr, node: CstNode, flags: i64) {
+    if node <= 0 or node >= cstCount(tree) { return }
+    set8(get64(cstFlagsArr + tree * 8) + node, flags)
+}
+
+share fn cstFirst(tree: Ptr, node: CstNode) -> CstNode {
+    if node <= 0 or node >= cstCount(tree) { return 0 }
+    return get32(get64(cstFirstArr + tree * 8) + node * 4)
+}
+
+share fn cstNext(tree: Ptr, node: CstNode) -> CstNode {
+    if node <= 0 or node >= cstCount(tree) { return 0 }
+    return get32(get64(cstNextArr + tree * 8) + node * 4)
+}
+
+share fn cstTok(tree: Ptr, node: CstNode) -> TokenId {
+    if node <= 0 or node >= cstCount(tree) { return 0 }
+    return get32(get64(cstTokArr + tree * 8) + node * 4)
+}
+
+share fn cstSpan(tree: Ptr, node: CstNode) -> Span64 {
+    return streamSpan(cstTokens(tree), cstTok(tree, node))
+}
+
+// Append `child` to `parent`'s linked child list in O(1) using the tree's tail array
+share fn linkCstChildTail(tree: Ptr, parent: CstNode, child: CstNode) {
+    if parent <= 0 or child <= 0 or tree <= 0 or tree >= cstPoolCount { return }
+    let tails: Ptr = get64(cstTailsArr + tree * 8)
+    let prev: CstNode = get32(tails + parent * 4)
+    if prev == 0 {
+        set32(get64(cstFirstArr + tree * 8) + parent * 4, child)
+    } else {
+        set32(get64(cstNextArr + tree * 8) + prev * 4, child)
+    }
+    set32(tails + parent * 4, child)
+}
+
+share fn cstChildCount(tree: Ptr, node: CstNode) -> i64 {
+    mut total: i64 = 0
+    mut child: CstNode = cstFirst(tree, node)
+    while child != 0 {
+        total += 1
+        child = cstNext(tree, child)
+    }
+    return total
+}
+
+share fn cstNthChild(tree: Ptr, node: CstNode, index: i64) -> CstNode {
+    mut cur: i64 = 0
+    mut child: CstNode = cstFirst(tree, node)
+    while child != 0 {
+        if cur == index { return child }
+        cur += 1
+        child = cstNext(tree, child)
+    }
+    return 0
+}
+
+mut hashBuf: Ptr     = 0
+mut hashPos: i64     = 0
+mut hashCap: ByteLen = 0
+
+fn growHashBuf(need: i64) {
+    while hashPos + need >= hashCap {
+        let nextCap: ByteLen = hashCap * 2
+        let next: Ptr = mem_alloc(nextCap)
+        mem_copy(next, hashBuf, hashPos)
+        hashBuf = next
+        hashCap = nextCap
+    }
+}
+
+fn putHashByte(val: i64) {
+    growHashBuf(1)
+    set8(hashBuf + hashPos, val)
+    hashPos += 1
+}
+
+fn putHashInt(val: i64) {
+    growHashBuf(8)
+    set64(hashBuf + hashPos, val)
+    hashPos += 8
+}
+
+fn putHashBytes(ptr: Ptr, len: ByteLen) {
+    if len <= 0 { return }
+    growHashBuf(len)
+    mem_copy(hashBuf + hashPos, ptr, len)
+    hashPos += len
+}
+
+// Recursively serialize a CST subtree into bytes (optionally skipping function bodies)
+fn encodeNode(tree: Ptr, node: CstNode, skipBodies: bool) {
+    if node <= 0 { return }
+    let kind: i64    = cstKind(tree, node)
+    let flags: i64   = cstFlags(tree, node)
+    let tok: TokenId = cstTok(tree, node)
+    let tokens: Ptr  = cstTokens(tree)
+    let tokKind: i64 = streamKind(tokens, tok)
+
+    putHashByte(kind)
+    putHashByte(flags)
+    putHashByte(tokKind)
+
+    if tokKind == TokIdent or tokKind == TokStr or tokKind == TokStrHead or tokKind == TokStrMid or
+        tokKind == TokStrTail {
+        let id: InternId = streamVal(tokens, tok)
+        let len: ByteLen = internLen(id)
+        putHashInt(len)
+        putHashBytes(internPtr(id), len)
+    } else if tokKind == TokInt or tokKind == TokFloat or tokKind == TokChar {
+        putHashInt(streamVal(tokens, tok))
+        putHashByte(streamUnit(tokens, tok))
+    }
+
+    mut child: CstNode = cstFirst(tree, node)
+    while child != 0 {
+        if skipBodies and kind == NodeFnDecl and cstKind(tree, child) == NodeBlock {
+            putHashByte(HashSkipBody)
+        } else {
+            encodeNode(tree, child, skipBodies)
+        }
+        child = cstNext(tree, child)
+    }
+    putHashByte(HashEndNode)
+}
+
+// Hash a CST subtree into a 32-byte BLAKE3 digest for incremental query cutoffs
+share fn hashCstNode(tree: Ptr, root: CstNode, skipBodies: bool, out32: Ptr) {
+    hashCap = InitHashCap
+    hashBuf = mem_alloc(hashCap)
+    hashPos = 0
+    encodeNode(tree, root, skipBodies)
+    let tag: Ptr = if skipBodies { "crux.cst.skel.v1" } else { "crux.cst.full.v1" }
+    blake3_domain(tag, hashBuf, hashPos, out32)
+}
+
+// Hash only public `share` declarations and `share summon` re-exports (body-free)
+share fn hashPublicInterface(tree: Ptr, out32: Ptr) {
+    hashCap = InitHashCap
+    hashBuf = mem_alloc(hashCap)
+    hashPos = 0
+    mut item: CstNode = cstFirst(tree, 1)
+    while item != 0 {
+        if (cstFlags(tree, item) & CstFlagShare) != 0 {
+            encodeNode(tree, item, true)
+        }
+        item = cstNext(tree, item)
+    }
+    blake3_domain("crux.mod.iface.v1", hashBuf, hashPos, out32)
+}

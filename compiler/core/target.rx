@@ -1,0 +1,180 @@
+// Canonical compile-time target triple, feature flags, and `summon when` evaluation.
+
+summon bootstrap/core/bytes
+summon parse/cst
+
+const MaxFeatures: i64 = 64
+
+share mut activeTargetTriple: Ptr = "x86_64-linux-none"
+share mut activeTargetArch: Ptr   = "x86_64"
+share mut activeTargetOs: Ptr     = "linux"
+share mut activeTargetAbi: Ptr    = "none"
+share mut activeTargetEnv: Ptr    = "host"
+
+mut featureList: Ptr    = 0
+mut featureCount: i64   = 0
+mut cpuFeatList: Ptr    = 0
+mut cpuFeatCount: i64   = 0
+
+fn copySliceZ(ptr: Ptr, len: i64) -> Ptr {
+    let out: Ptr = mem_alloc(len + 1)
+    if len > 0 { mem_copy(out, ptr, len) }
+    set8(out + len, 0)
+    return out
+}
+
+// Normalize common target architecture aliases (`arm64` == `aarch64`, `x64` == `x86_64`)
+fn archMatches(active: Ptr, query: Ptr) -> bool {
+    if str_eq(active, query) { return true }
+    if (str_eq(active, "aarch64") or str_eq(active, "arm64")) and
+       (str_eq(query, "aarch64") or str_eq(query, "arm64")) { return true }
+    if (str_eq(active, "x86_64") or str_eq(active, "x64") or str_eq(active, "amd64")) and
+       (str_eq(query, "x86_64") or str_eq(query, "x64") or str_eq(query, "amd64")) { return true }
+    if (str_eq(active, "wasm32") or str_eq(active, "wasm")) and
+       (str_eq(query, "wasm32") or str_eq(query, "wasm")) { return true }
+    return false
+}
+
+// Parse a canonical triple (`arch-os-abi`) into normalized components
+share fn setCompileTarget(triple: Ptr) {
+    if triple == 0 or str_len(triple) == 0 {
+        activeTargetTriple = "x86_64-linux-none"
+    } else {
+        activeTargetTriple = triple
+    }
+
+    let len: i64 = str_len(activeTargetTriple)
+    mut d1: i64 = -1
+    mut d2: i64 = -1
+    for i of 0..len {
+        if get8(activeTargetTriple + i) == '-' {
+            if d1 < 0 { d1 = i }
+            else if d2 < 0 { d2 = i }
+        }
+    }
+
+    if d1 < 0 {
+        activeTargetArch = activeTargetTriple
+        activeTargetOs   = activeTargetTriple
+        activeTargetAbi  = "none"
+    } else if d2 < 0 {
+        activeTargetArch = copySliceZ(activeTargetTriple, d1)
+        activeTargetOs   = copySliceZ(activeTargetTriple + d1 + 1, len - d1 - 1)
+        activeTargetAbi  = "none"
+    } else {
+        activeTargetArch = copySliceZ(activeTargetTriple, d1)
+        activeTargetOs   = copySliceZ(activeTargetTriple + d1 + 1, d2 - d1 - 1)
+        activeTargetAbi  = copySliceZ(activeTargetTriple + d2 + 1, len - d2 - 1)
+    }
+
+    if str_eq(activeTargetArch, "wasm32") or str_eq(activeTargetOs, "wasi") or str_eq(activeTargetOs, "wasm") {
+        activeTargetEnv = "wasm"
+    } else if str_eq(activeTargetOs, "uefi") {
+        activeTargetEnv = "uefi"
+    } else if str_eq(activeTargetOs, "none") or str_eq(activeTargetArch, "avr") or str_eq(activeTargetArch, "msp430") {
+        activeTargetEnv = "baremetal"
+    } else {
+        activeTargetEnv = "host"
+    }
+}
+
+share fn resetCompileFeatures() {
+    if featureList == 0 {
+        featureList = mem_alloc(MaxFeatures * 8)
+        cpuFeatList = mem_alloc(MaxFeatures * 8)
+    }
+    featureCount = 0
+    cpuFeatCount = 0
+}
+
+share fn addCompileFeature(name: Ptr) {
+    if featureList == 0 { resetCompileFeatures() }
+    if name == 0 or featureCount >= MaxFeatures { return }
+    for i of 0..featureCount {
+        if str_eq(get64(featureList + i * 8), name) { return }
+    }
+    set64(featureList + featureCount * 8, name)
+    featureCount += 1
+}
+
+share fn addCpuFeature(name: Ptr) {
+    if cpuFeatList == 0 { resetCompileFeatures() }
+    if name == 0 or cpuFeatCount >= MaxFeatures { return }
+    for i of 0..cpuFeatCount {
+        if str_eq(get64(cpuFeatList + i * 8), name) { return }
+    }
+    set64(cpuFeatList + cpuFeatCount * 8, name)
+    cpuFeatCount += 1
+}
+
+share fn hasCompileFeature(name: Ptr) -> bool {
+    if featureList == 0 or name == 0 { return false }
+    for i of 0..featureCount {
+        if str_eq(get64(featureList + i * 8), name) { return true }
+    }
+    return false
+}
+
+share fn hasCpuFeature(name: Ptr) -> bool {
+    if cpuFeatList == 0 or name == 0 { return false }
+    for i of 0..cpuFeatCount {
+        if str_eq(get64(cpuFeatList + i * 8), name) { return true }
+    }
+    return false
+}
+
+fn evalTargetPred(tree: Ptr, pred: CstNode) -> bool {
+    let tokens: Ptr = cstTokens(tree)
+    let keyId: InternId = streamVal(tokens, cstTok(tree, pred))
+    let keyStr: Ptr = internPtr(keyId)
+    let valNode: CstNode = cstFirst(tree, pred)
+
+    if valNode == 0 {
+        // Bare shorthand like `target(wasm)`, `target(linux)`, `target(windows)`, `target(arm64)`
+        if str_eq(keyStr, "wasm") or str_eq(keyStr, "wasm32") {
+            return str_eq(activeTargetEnv, "wasm") or str_eq(activeTargetArch, "wasm32") or
+                str_eq(activeTargetOs, "wasi")
+        }
+        if str_eq(keyStr, "unix") {
+            return str_eq(activeTargetOs, "linux") or str_eq(activeTargetOs, "macos") or
+                   str_eq(activeTargetOs, "freebsd") or str_eq(activeTargetOs, "openbsd") or
+                   str_eq(activeTargetOs, "android")
+        }
+        return str_eq(activeTargetOs, keyStr) or archMatches(activeTargetArch, keyStr) or
+               str_eq(activeTargetEnv, keyStr) or str_eq(activeTargetAbi, keyStr)
+    }
+
+    let valId: InternId = streamVal(tokens, cstTok(tree, valNode))
+    let valStr: Ptr = internPtr(valId)
+    if str_eq(keyStr, "os")      { return str_eq(activeTargetOs, valStr) }
+    if str_eq(keyStr, "arch")    { return archMatches(activeTargetArch, valStr) }
+    if str_eq(keyStr, "abi")     { return str_eq(activeTargetAbi, valStr) }
+    if str_eq(keyStr, "env")     { return str_eq(activeTargetEnv, valStr) }
+    if str_eq(keyStr, "cpu") or str_eq(keyStr, "cpu_feature") { return hasCpuFeature(valStr) }
+    if str_eq(keyStr, "feature") { return hasCompileFeature(valStr) }
+    return false
+}
+
+// Evaluate `summon when target(...)` or `summon when feature(...)` deterministically
+share fn evalSummonCond(tree: Ptr, condNode: CstNode) -> bool {
+    if condNode == 0 { return true }
+    let tokens: Ptr = cstTokens(tree)
+    let condName: Ptr = internPtr(streamVal(tokens, cstTok(tree, condNode)))
+
+    if str_eq(condName, "feature") {
+        let pred: CstNode = cstFirst(tree, condNode)
+        if pred == 0 { return false }
+        let featName: Ptr = internPtr(streamVal(tokens, cstTok(tree, pred)))
+        return hasCompileFeature(featName)
+    }
+    if str_eq(condName, "target") {
+        mut pred: CstNode = cstFirst(tree, condNode)
+        if pred == 0 { return false }
+        while pred != 0 {
+            if not evalTargetPred(tree, pred) { return false }
+            pred = cstNext(tree, pred)
+        }
+        return true
+    }
+    return false
+}

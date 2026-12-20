@@ -1,0 +1,62 @@
+summon bootstrap/core/bytes
+summon core/types
+
+// Standard compiler exit codes
+share const ExitOk: ExitCode       = 0
+share const ExitFail: ExitCode     = 1
+share const ExitIo: ExitCode       = 2
+share const ExitLex: ExitCode      = 10
+share const ExitParse: ExitCode    = 11
+share const ExitSema: ExitCode     = 12
+share const ExitSec: ExitCode      = 13
+share const ExitCodegen: ExitCode  = 14
+share const ExitEia: ExitCode      = 15
+share const ExitRxd: ExitCode      = 17
+share const ExitUsage: ExitCode    = 64
+share const ExitInternal: ExitCode = 70
+
+// Default POSIX file permissions (0644 and 0755)
+share const FileModeData: i64 = 420
+share const FileModeExec: i64 = 493
+
+share const HexBufLen: ByteLen = 65
+
+share fn argAt(argv: Ptr, idx: i64) -> Ptr {
+    return get64(argv + idx * 8)
+}
+
+// Concatenate two null-terminated strings
+share fn concatStr(first: Ptr, second: Ptr) -> Ptr {
+    let lenA: ByteLen = str_len(first)
+    let lenB: ByteLen = str_len(second)
+    let out: Ptr = mem_alloc(lenA + lenB + 1)
+    mem_copy(out, first, lenA)
+    mem_copy(out + lenA, second, lenB)
+    set8(out + lenA + lenB, 0)
+    return out
+}
+
+share fn makeArgv2(arg0: Ptr, arg1: Ptr) -> Ptr {
+    let args: Ptr = mem_alloc(24)
+    set64(args + 0, arg0)
+    set64(args + 8, arg1)
+    set64(args + 16, 0)
+    return args
+}
+
+share fn stripPrefix(arg: Ptr, prefix: Ptr) -> Ptr {
+    if not str_starts_with(arg, prefix) {
+        return 0
+    }
+    return arg + str_len(prefix)
+}
+
+share fn makeTempPath(prefix: Ptr) -> Ptr {
+    let raw: Ptr = mem_alloc(8)
+    let hex: Ptr = mem_alloc(17)
+    if os_random_bytes(raw, 8) != 8 {
+        return 0
+    }
+    bytes_to_hex(raw, 8, hex)
+    return concatStr(prefix, hex)
+}

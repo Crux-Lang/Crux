@@ -1,0 +1,464 @@
+summon ./tokens
+summon ./scan
+
+fn fileExists(path: Ptr) -> bool {
+    let fd: FileDesc = os_open_read(path)
+    if fd < 0 { return false }
+    os_close(fd)
+    return true
+}
+
+fn isDotDot(ptr: Ptr, len: i64) -> bool {
+    return len == 2 and get8(ptr) == '.' and get8(ptr + 1) == '.'
+}
+
+fn joinSegments(segs: Ptr, lens: Ptr, count: i64, abs: bool, cap: i64) -> Ptr {
+    let out: Ptr = mem_alloc(cap + 8)
+    mut pos: i64 = 0
+    if abs {
+        set8(out, '/')
+        pos = 1
+    }
+    for k of 0..count {
+        if k > 0 {
+            set8(out + pos, '/')
+            pos += 1
+        }
+        let seg: Ptr = get64(segs + k * 8)
+        let slen: i64 = get64(lens + k * 8)
+        mem_copy(out + pos, seg, slen)
+        pos += slen
+    }
+    if pos == 0 {
+        set8(out, '.')
+        pos = 1
+    }
+    set8(out + pos, 0)
+    return out
+}
+
+// Collapse redundant slashes, ".", and ".." in path
+share fn normPath(raw: Ptr) -> Ptr {
+    let len: ByteLen = str_len(raw)
+    let abs: bool = len > 0 and get8(raw) == '/'
+    let segs: Ptr = mem_alloc(128 * 8)
+    let lens: Ptr = mem_alloc(128 * 8)
+    mut depth: i64 = 0
+    mut pos: i64 = if abs { 1 } else { 0 }
+
+    while pos < len {
+        while pos < len and get8(raw + pos) == '/' { pos += 1 }
+        if pos >= len { break }
+        let start: i64 = pos
+        while pos < len and get8(raw + pos) != '/' { pos += 1 }
+        let slen: i64 = pos - start
+
+        if slen == 1 and get8(raw + start) == '.' { continue }
+        if isDotDot(raw + start, slen) {
+            if depth > 0 and not isDotDot(get64(segs + (depth - 1) * 8), get64(lens + (depth - 1) * 8)) {
+                depth -= 1
+                continue
+            }
+            if abs { continue }
+        }
+        if depth < 128 {
+            set64(segs + depth * 8, raw + start)
+            set64(lens + depth * 8, slen)
+            depth += 1
+        }
+    }
+    return joinSegments(segs, lens, depth, abs, len)
+}
+
+fn dirOfPath(path: Ptr) -> Ptr {
+    let len: ByteLen = str_len(path)
+    mut last: i64 = -1
+    for i of 0..len {
+        if get8(path + i) == '/' { last = i }
+    }
+    if last < 0 {
+        let empty: Ptr = mem_alloc(2)
+        set8(empty, 0)
+        return empty
+    }
+    let dir: Ptr = mem_alloc(last + 2)
+    mem_copy(dir, path, last + 1)
+    set8(dir + last + 1, 0)
+    return dir
+}
+
+fn joinDirPath(dir: Ptr, rel: Ptr) -> Ptr {
+    let dlen: ByteLen = str_len(dir)
+    let rlen: ByteLen = str_len(rel)
+    if dlen == 0 { return normPath(rel) }
+    let tmp: Ptr = mem_alloc(dlen + rlen + 4)
+    mem_copy(tmp, dir, dlen)
+    mut pos: i64 = dlen
+    if get8(dir + dlen - 1) != '/' {
+        set8(tmp + pos, '/')
+        pos += 1
+    }
+    mem_copy(tmp + pos, rel, rlen)
+    set8(tmp + pos + rlen, 0)
+    return normPath(tmp)
+}
+
+fn isFileSeen(path: Ptr) -> bool {
+    for i of 0..lexSeenCount {
+        if str_eq(get64(lexSeen + i * 8), path) { return true }
+    }
+    return false
+}
+
+fn markFileSeen(path: Ptr) -> i64 {
+    if lexSeenCount >= LexMaxFiles { return -1 }
+    let fid: i64 = lexSeenCount
+    set64(lexSeen + fid * 8, path)
+    lexSeenCount += 1
+    return fid
+}
+
+fn skipInlineSpace(buf: Ptr, pos: i64, end: i64) -> i64 {
+    mut cur: i64 = pos
+    while cur < end {
+        let ch: i64 = get8(buf + cur)
+        if ch == ' ' or ch == '\t' or ch == '\r' { cur += 1 }
+        else { break }
+    }
+    return cur
+}
+
+fn skipSummonWs(buf: Ptr, pos: i64, len: ByteLen) -> i64 {
+    mut cur: i64 = pos
+    while cur < len {
+        let ch: i64 = get8(buf + cur)
+        if ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r' or ch == ';' or ch == ',' {
+            cur += 1
+            continue
+        }
+        if ch == '/' and cur + 1 < len {
+            let nxt: i64 = get8(buf + cur + 1)
+            if nxt == '/' {
+                cur = skipLineCommentLex(buf, len, cur)
+                continue
+            }
+            if nxt == '*' {
+                mut d: i64 = 1
+                cur += 2
+                while cur < len and d > 0 {
+                    if get8(buf + cur) == '/' and cur + 1 < len and get8(buf + cur + 1) == '*' { d += 1 cur += 2 }
+                    else if get8(buf + cur) == '*' and cur + 1 < len and get8(buf + cur + 1) == '/' { d -= 1 cur += 2 }
+                    else { cur += 1 }
+                }
+                continue
+            }
+        }
+        break
+    }
+    return cur
+}
+
+fn isPathChar(ch: i64) -> bool {
+    return isLexAlpha(ch) or isLexDigit(ch) or ch == '/' or ch == '.' or ch == '@' or ch == '_' or ch == '-'
+}
+
+fn skipIdentWord(buf: Ptr, pos: i64, len: ByteLen) -> i64 {
+    mut cur: i64 = pos
+    while cur < len and (isLexAlpha(get8(buf + cur)) or isLexDigit(get8(buf + cur)) or get8(buf + cur) == '_') {
+        cur += 1
+    }
+    return cur
+}
+
+fn skipBalanced(buf: Ptr, pos: i64, len: ByteLen, openCh: i64, closeCh: i64) -> i64 {
+    if pos >= len or get8(buf + pos) != openCh { return pos }
+    mut cur: i64 = pos + 1
+    mut depth: i64 = 1
+    while cur < len and depth > 0 {
+        let ch: i64 = get8(buf + cur)
+        if ch == '"' {
+            cur += 1
+            while cur < len and get8(buf + cur) != '"' {
+                if get8(buf + cur) == '\\' { cur += 2 } else { cur += 1 }
+            }
+            if cur < len { cur += 1 }
+            continue
+        }
+        if ch == openCh { depth += 1 }
+        else if ch == closeCh { depth -= 1 }
+        cur += 1
+    }
+    return cur
+}
+
+fn skipWithCapsRaw(buf: Ptr, pos: i64, len: ByteLen) -> i64 {
+    mut cur: i64 = skipInlineSpace(buf, pos, len)
+    let wend: i64 = skipIdentWord(buf, cur, len)
+    if not word_eq(buf, cur, wend - cur, "with") { return pos }
+    cur = skipInlineSpace(buf, wend, len)
+    while cur < len {
+        cur = skipIdentWord(buf, cur, len)
+        if cur < len and get8(buf + cur) == '.' {
+            cur = skipIdentWord(buf, cur + 1, len)
+        }
+        cur = skipInlineSpace(buf, cur, len)
+        if cur < len and get8(buf + cur) == ',' {
+            cur = skipInlineSpace(buf, cur + 1, len)
+            continue
+        }
+        break
+    }
+    return cur
+}
+
+fn joinPrefixAndSeg(prefix: Ptr, buf: Ptr, start: i64, slen: i64) -> Ptr {
+    if slen == 1 and get8(buf + start) == '.' {
+        if prefix != 0 { return prefix }
+        return ""
+    }
+    let hasSlash: bool = bufHasSlash(buf, start, slen)
+    mut plen: i64 = if prefix != 0 { str_len(prefix) } else { 0 }
+    let out: Ptr = mem_alloc(plen + slen + 8)
+    mut p: i64 = 0
+    if plen > 0 {
+        mem_copy(out, prefix, plen)
+        p = plen
+        set8(out + p, '/')
+        p += 1
+    }
+    for k of 0..slen {
+        let ch: i64 = get8(buf + start + k)
+        if ch == '.' and not hasSlash and plen == 0 {
+            set8(out + p, '/')
+        } else {
+            set8(out + p, ch)
+        }
+        p += 1
+    }
+    set8(out + p, 0)
+    return out
+}
+
+fn bufHasSlash(buf: Ptr, start: i64, slen: i64) -> bool {
+    for k of 0..slen {
+        if get8(buf + start + k) == '/' { return true }
+    }
+    return false
+}
+
+fn appendRxExt(modPath: Ptr) -> Ptr {
+    let mlen: ByteLen = str_len(modPath)
+    let rel: Ptr = mem_alloc(mlen + 4)
+    mem_copy(rel, modPath, mlen)
+    set8(rel + mlen, '.')
+    set8(rel + mlen + 1, 'r')
+    set8(rel + mlen + 2, 'x')
+    set8(rel + mlen + 3, 0)
+    return rel
+}
+
+fn resolveModulePath(curDir: Ptr, rel: Ptr) -> Ptr {
+    let tries: Ptr = mem_alloc(7 * 8)
+    set64(tries + 0,  joinDirPath(curDir, rel))
+    set64(tries + 8,  joinDirPath(lexRootDir, rel))
+    set64(tries + 16, normPath(rel))
+    set64(tries + 24, joinDirPath(joinDirPath(lexRootDir, ".."), rel))
+    set64(tries + 32, joinDirPath(joinDirPath(curDir, ".."), rel))
+    set64(tries + 40, joinDirPath(joinDirPath(curDir, "../.."), rel))
+    set64(tries + 48, joinDirPath(joinDirPath(lexRootDir, "../.."), rel))
+    for i of 0..7 {
+        let cand: Ptr = get64(tries + i * 8)
+        if fileExists(cand) { return cand }
+    }
+    return 0
+}
+
+fn scanSummonEntry(buf: Ptr, pos: i64, len: ByteLen, fid: i64, curDir: Ptr, prefix: Ptr, outNextPos: Ptr) -> i64 {
+    mut cur: i64 = skipSummonWs(buf, pos, len)
+    let pStart: i64 = cur
+    while cur < len and isPathChar(get8(buf + cur)) {
+        if get8(buf + cur) == '/' and cur + 1 < len and (get8(buf + cur + 1) == '/' or get8(buf + cur + 1) == '*') {
+            break
+        }
+        cur += 1
+    }
+    let pLen: i64 = cur - pStart
+    if pLen <= 0 {
+        set64(outNextPos, cur)
+        return 0
+    }
+
+    // Legacy `summon a, b from mod` check on the same line
+    mut scanFrom: i64 = cur
+    mut modPath: Ptr = 0
+    if prefix == 0 {
+        while scanFrom < len and get8(buf + scanFrom) != '\n' and get8(buf + scanFrom) != '{' and get8(buf + scanFrom) != '[' and get8(buf + scanFrom) != ';' {
+            if isLexAlpha(get8(buf + scanFrom)) {
+                let ws: i64 = scanFrom
+                let we: i64 = skipIdentWord(buf, ws, len)
+                if word_eq(buf, ws, we - ws, "from") {
+                    let ms: i64 = skipInlineSpace(buf, we, len)
+                    mut me: i64 = ms
+                    while me < len and isPathChar(get8(buf + me)) { me += 1 }
+                    modPath = joinPrefixAndSeg(0, buf, ms, me - ms)
+                    cur = me
+                    break
+                }
+                scanFrom = we
+                continue
+            }
+            scanFrom += 1
+        }
+    }
+    if modPath == 0 {
+        modPath = joinPrefixAndSeg(prefix, buf, pStart, pLen)
+    }
+
+    // Skip optional `with ...`, `=> alias` / `as alias`, `[...]`, trailing `with ...`
+    cur = skipWithCapsRaw(buf, cur, len)
+    cur = skipInlineSpace(buf, cur, len)
+    if cur + 1 < len and get8(buf + cur) == '=' and get8(buf + cur + 1) == '>' {
+        cur = skipIdentWord(buf, skipInlineSpace(buf, cur + 2, len), len)
+    } else if cur < len and isLexAlpha(get8(buf + cur)) {
+        let we: i64 = skipIdentWord(buf, cur, len)
+        if word_eq(buf, cur, we - cur, "as") {
+            cur = skipIdentWord(buf, skipInlineSpace(buf, we, len), len)
+        }
+    }
+    cur = skipInlineSpace(buf, cur, len)
+    if cur < len and get8(buf + cur) == '[' {
+        cur = skipBalanced(buf, cur, len, '[', ']')
+    }
+    cur = skipWithCapsRaw(buf, cur, len)
+    cur = skipInlineSpace(buf, cur, len)
+
+    // Nested directory prefix group `{ ... }`
+    if cur < len and get8(buf + cur) == '{' {
+        cur += 1
+        let rc: i64 = scanSummonGroup(buf, cur, len, fid, curDir, modPath, outNextPos)
+        return rc
+    }
+
+    let target: Ptr = resolveModulePath(curDir, appendRxExt(modPath))
+    if target == 0 {
+        lexErrSpan = lexMakeSpan(fid, pStart)
+        lexErrLen = pLen
+        set64(outNextPos, cur)
+        return LexErrIo
+    }
+    let rc: i64 = loadFileTree(target)
+    set64(outNextPos, cur)
+    return rc
+}
+
+fn scanSummonGroup(buf: Ptr, pos: i64, len: ByteLen, fid: i64, curDir: Ptr, prefix: Ptr, outNextPos: Ptr) -> i64 {
+    mut cur: i64 = pos
+    let nextBox: Ptr = mem_alloc(8)
+    while cur < len {
+        cur = skipSummonWs(buf, cur, len)
+        if cur >= len { break }
+        if get8(buf + cur) == '}' {
+            cur += 1
+            break
+        }
+        let before: i64 = cur
+        let rc: i64 = scanSummonEntry(buf, cur, len, fid, curDir, prefix, nextBox)
+        if rc != 0 { return rc }
+        cur = get64(nextBox)
+        if cur <= before { cur += 1 }
+    }
+    set64(outNextPos, cur)
+    return 0
+}
+
+// Pre-scan file for summon directives and load dependencies first
+fn scanSummons(buf: Ptr, len: ByteLen, fid: i64, curDir: Ptr) -> i64 {
+    let nextBox: Ptr = mem_alloc(8)
+    mut pos: i64 = 0
+    mut depth: i64 = 0
+
+    while pos < len {
+        let ch: i64 = get8(buf + pos)
+        if depth > 0 {
+            if ch == '/' and pos + 1 < len and get8(buf + pos + 1) == '*' { depth += 1 pos += 2 continue }
+            if ch == '*' and pos + 1 < len and get8(buf + pos + 1) == '/' { depth -= 1 pos += 2 continue }
+            pos += 1
+            continue
+        }
+        if ch == '/' and pos + 1 < len {
+            let next: i64 = get8(buf + pos + 1)
+            if next == '/' {
+                pos = skipLineCommentLex(buf, len, pos)
+                continue
+            }
+            if next == '*' {
+                depth = 1
+                pos += 2
+                continue
+            }
+        }
+        if ch == '"' {
+            pos += 1
+            while pos < len and get8(buf + pos) != '"' {
+                if get8(buf + pos) == '\\' { pos += 2 } else { pos += 1 }
+            }
+            if pos < len { pos += 1 }
+            continue
+        }
+        if ch == '\'' {
+            pos += 1
+            if pos < len and get8(buf + pos) == '\\' { pos += 2 } else if pos < len { pos += 1 }
+            if pos < len and get8(buf + pos) == '\'' { pos += 1 }
+            continue
+        }
+        if isLexAlpha(ch) {
+            let start: i64 = pos
+            while pos < len and (isLexAlpha(get8(buf + pos)) or isLexDigit(get8(buf + pos))) { pos += 1 }
+            if word_eq(buf, start, pos - start, "summon") {
+                mut cur: i64 = skipInlineSpace(buf, pos, len)
+                // Optional `when target(...)` / `feature(...)`
+                let we: i64 = skipIdentWord(buf, cur, len)
+                if word_eq(buf, cur, we - cur, "when") {
+                    cur = skipInlineSpace(buf, we, len)
+                    cur = skipIdentWord(buf, cur, len)
+                    cur = skipBalanced(buf, cur, len, '(', ')')
+                    cur = skipInlineSpace(buf, cur, len)
+                }
+                cur = skipWithCapsRaw(buf, cur, len)
+                cur = skipInlineSpace(buf, cur, len)
+                mut rc: i64 = 0
+                if cur < len and get8(buf + cur) == '{' {
+                    rc = scanSummonGroup(buf, cur + 1, len, fid, curDir, 0, nextBox)
+                } else {
+                    rc = scanSummonEntry(buf, cur, len, fid, curDir, 0, nextBox)
+                }
+                if rc != 0 { return rc }
+                pos = get64(nextBox)
+                continue
+            }
+            continue
+        }
+        pos += 1
+    }
+    return 0
+}
+
+share fn loadFileTree(path: Ptr) -> i64 {
+    let norm: Ptr = normPath(path)
+    if lexRootDir == 0 { lexRootDir = dirOfPath(norm) }
+    if isFileSeen(norm) { return 0 }
+    let fid: i64 = markFileSeen(norm)
+    if fid < 0 { return LexErrCap }
+
+    let buf: Ptr = read_whole_file(norm)
+    if buf == 0 { return LexErrIo }
+    let flen: ByteLen = io_last_len
+    set64(lexFileBufs + fid * 8, buf)
+    set64(lexFileLens + fid * 8, flen)
+
+    let rc: i64 = scanSummons(buf, flen, fid, dirOfPath(norm))
+    if rc != 0 { return rc }
+
+    lexCurFile = fid
+    return scanBuffer(buf, flen)
+}

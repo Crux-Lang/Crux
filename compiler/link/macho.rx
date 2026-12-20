@@ -1,0 +1,290 @@
+summon {
+    ssa/builders
+    eia/contract
+    ./machofixups
+    ./unwind
+}
+
+// NOTE: emits an ad-hoc SHA-256 CodeDirectory; distribution on macOS still needs Apple codesign.
+share const MachoPage: i64       = 16384
+share const MachoVmBase: i64     = 0x100000000
+share const MachoMagic64: i64    = 0xFEEDFACF
+share const MachoCpuArm64: i64   = 0x0100000C
+share const MachoCpuX64: i64     = 0x01000007
+share const MachoExec: i64       = 2
+share const MachoFlagsPie: i64   = 0x00200085
+share const LcSegment64: i64     = 0x19
+share const LcLoadDylinker: i64  = 0x0E
+share const LcLoadDylib: i64     = 0x0C
+share const LcBuildVersion: i64  = 0x32
+share const LcCodeSig: i64       = 0x1D
+share const LcMain: i64          = 0x80000028
+share const LcChainedFixups: i64 = 0x80000034
+share const SegCmdSize: i64      = 72
+share const Sect64Size: i64      = 80
+share const ProtRead: i64        = 1
+share const ProtReadWrite: i64   = 3
+share const ProtReadExec: i64    = 5
+
+// Round an offset or size up to a power-of-two alignment.
+share fn machoAlign(val: i64, align: i64) -> i64 {
+    return (val + align - 1) & (-align)
+}
+
+// Write a big-endian 32-bit integer for Mach-O CodeDirectory records.
+fn putBe32(dst: Ptr, val: i64) {
+    set8(dst + 0, (val >> 24) & 255)
+    set8(dst + 1, (val >> 16) & 255)
+    set8(dst + 2, (val >> 8) & 255)
+    set8(dst + 3, val & 255)
+}
+
+share fn writeSegment(
+    img: Ptr, off: i64, name: Ptr, len: i64, vmaddr: i64, vmsize: i64, fileoff: i64, filesize: i64, prot: i64,
+    sects: i64
+) -> i64 {
+    set32(img + off + 0, LcSegment64)
+    set32(img + off + 4, SegCmdSize + sects * Sect64Size)
+    mem_copy(img + off + 8, name, len)
+    set64(img + off + 24, vmaddr)
+    set64(img + off + 32, vmsize)
+    set64(img + off + 40, fileoff)
+    set64(img + off + 48, filesize)
+    set32(img + off + 56, prot)
+    set32(img + off + 60, prot)
+    set32(img + off + 64, sects)
+    return off + SegCmdSize
+}
+
+// Write one 80-byte Mach-O 64-bit section descriptor.
+share fn writeSection(
+    img: Ptr, off: i64, name: Ptr, nameLen: i64, seg: Ptr, segLen: i64, addr: i64, size: i64, fileOff: i64,
+    alignPow: i64, flags: i64
+) -> i64 {
+    mem_copy(img + off + 0, name, nameLen)
+    mem_copy(img + off + 16, seg, segLen)
+    set64(img + off + 32, addr)
+    set64(img + off + 40, size)
+    set32(img + off + 48, fileOff)
+    set32(img + off + 52, alignPow)
+    set32(img + off + 64, flags)
+    return off + Sect64Size
+}
+
+// Patch PC-relative relocations for ARM64 or x86-64 Mach-O code.
+share fn patchMachoRelocs(arm64: bool, textVa: i64, roVa: i64, dataVa: i64) {
+    for i of 0..mcRelCnt {
+        let rec: Ptr  = mcRels + i * 24
+        let kind: i64 = get64(rec + McRlKind)
+        let off: i64  = get64(rec + McRlOff)
+        let tgt: i64  = get64(rec + McRlTgt)
+        mut dstVa: i64 = dataVa + tgt * 8
+        if kind == McRelCall or kind == McRelFaddr {
+            dstVa = textVa + get64(mcFnOffs + tgt * 8)
+        } else if kind == McRelRodata {
+            dstVa = roVa + tgt
+        }
+        if arm64 {
+            let pcVa: i64 = textVa + off
+            if kind == McRelCall {
+                mcPatch4(off, 0x94000000 | (((dstVa - pcVa) >> 2) & 0x03FFFFFF))
+            } else {
+                let pages: i64 = ((dstVa & -4096) - (pcVa & -4096)) >> 12
+                let rd: i64 = get32(mcText + off) & 31
+                mcPatch4(off, 0x90000000 | ((pages & 3) << 29) | (((pages >> 2) & 0x7FFFF) << 5) | rd)
+                mcPatch4(off + 4, 0x91000000 | ((dstVa & 4095) << 10) | (rd << 5) | rd)
+            }
+        } else {
+            mcPatch4(off, dstVa - (textVa + off + 4))
+        }
+    }
+}
+
+share fn writeCodeSig(img: Ptr, csOff: i64, slots: i64, sbLen: i64, cdLen: i64) {
+    let sb: Ptr = img + csOff
+    putBe32(sb + 0, 0xFADE0CC0)
+    putBe32(sb + 4, sbLen)
+    putBe32(sb + 8, 1)
+    putBe32(sb + 12, 0)
+    putBe32(sb + 16, 20)
+    let cd: Ptr = sb + 20
+    putBe32(cd + 0, 0xFADE0C02)
+    putBe32(cd + 4, cdLen)
+    putBe32(cd + 8, 0x20400)
+    putBe32(cd + 12, 0x20002)
+    putBe32(cd + 16, 96)
+    putBe32(cd + 20, 88)
+    putBe32(cd + 24, 0)
+    putBe32(cd + 28, slots)
+    putBe32(cd + 32, csOff)
+    set8(cd + 36, 32)
+    set8(cd + 37, 2)
+    set8(cd + 39, 12)
+    mem_copy(cd + 88, "crux", 5)
+}
+
+share fn writeMachoTailCmds(
+    img: Ptr, startPos: i64, leOff: i64, fixLen: i64, textOff: i64, csOff: i64, csSz: i64
+) -> i64 {
+    mut pos: i64 = startPos
+    set32(img + pos + 0, LcLoadDylinker)
+    set32(img + pos + 4, 32)
+    set32(img + pos + 8, 12)
+    mem_copy(img + pos + 12, "/usr/lib/dyld", 14)
+    pos += 32
+
+    set32(img + pos + 0, LcLoadDylib)
+    set32(img + pos + 4, 56)
+    set32(img + pos + 8, 24)
+    set32(img + pos + 16, 0x05470000)
+    set32(img + pos + 20, 0x00010000)
+    mem_copy(img + pos + 24, "/usr/lib/libSystem.B.dylib", 27)
+    pos += 56
+
+    set32(img + pos + 0, LcBuildVersion)
+    set32(img + pos + 4, 24)
+    set32(img + pos + 8, 1)
+    set32(img + pos + 12, 0x000E0000)
+    set32(img + pos + 16, 0x000E0000)
+    pos += 24
+
+    set32(img + pos + 0, LcChainedFixups)
+    set32(img + pos + 4, 16)
+    set32(img + pos + 8, leOff)
+    set32(img + pos + 12, fixLen)
+    pos += 16
+
+    set32(img + pos + 0, LcMain)
+    set32(img + pos + 4, 24)
+    set64(img + pos + 8, textOff)
+    pos += 24
+
+    set32(img + pos + 0, LcCodeSig)
+    set32(img + pos + 4, 16)
+    set32(img + pos + 8, csOff)
+    set32(img + pos + 12, csSz)
+    return pos + 16
+}
+
+share mut machoOutLen: ByteLen = 0
+share mut machoFixupsLen: i64  = 0
+
+// Link the current machine code into a macOS Mach-O 64 executable.
+share fn linkMacho64(arm64: bool) -> Ptr {
+    mut isa: i64 = EIA_ISA_X64
+    if arm64 {
+        isa = EIA_ISA_ARM64
+    }
+    let eiaBlob: Ptr = emitIrContract(isa, 1, 0)
+    let eiaLen: i64  = eiaOutLen
+
+    let textOff: i64 = 4096
+    mut textLen: i64 = 16
+    if mcLen > 0 {
+        textLen = mcLen
+    }
+    let roOff: i64 = machoAlign(textOff + textLen, 16)
+    mut roLen: i64 = 8
+    if irRodataLen > 0 {
+        roLen = irRodataLen
+    }
+    let uwOff: i64     = machoAlign(roOff + roLen, 8)
+    let uwBuf: Ptr     = mem_alloc(64)
+    let uwLen: i64     = emitMachoUnwind(textOff, textLen, arm64, uwBuf)
+    let textSegSz: i64 = machoAlign(uwOff + uwLen, MachoPage)
+
+    let dataOff: i64 = textSegSz
+    mut dataLen: i64 = 16
+    if irGlobCount > 0 {
+        dataLen = irGlobCount * 8
+    }
+    let dataSegSz: i64 = machoAlign(dataLen, MachoPage)
+    let dcOff: i64     = dataOff + dataSegSz
+    let dcSegSz: i64   = MachoPage
+    let eiaOff: i64    = dcOff + dcSegSz
+    let eiaSegSz: i64  = machoAlign(eiaLen, MachoPage)
+
+    let leOff: i64  = eiaOff + eiaSegSz
+    let fixBuf: Ptr = mem_alloc(512)
+    let gotBuf: Ptr = mem_alloc(128)
+    let fixRes: MachoFixups = emitMachoFixups(
+        CSL_GRP_CORE | CSL_GRP_STDIO, 3, dcOff, MachoPage, fixBuf, gotBuf
+    )
+    let fixLen: i64 = fixRes.len
+    let nsyms: i64  = fixRes.symCount
+    machoFixupsLen  = fixLen
+
+    let csOff: i64    = machoAlign(leOff + fixLen, 16)
+    let slots: i64    = (csOff + 4095) / 4096
+    let cdLen: i64    = 96 + slots * 32
+    let sbLen: i64    = 20 + cdLen
+    let csSz: i64     = machoAlign(sbLen, 16)
+    let total: i64    = csOff + csSz
+    let leFileSz: i64 = total - leOff
+    let leVmSz: i64   = machoAlign(leFileSz, MachoPage)
+
+    patchMachoRelocs(arm64, MachoVmBase + textOff, MachoVmBase + roOff, MachoVmBase + dataOff)
+    let img: Ptr = mem_alloc(total)
+    mem_zero(img, total)
+
+    let cmdsSz: i64 = SegCmdSize * 6 + Sect64Size * 2 + 32 + 56 + 24 + 16 + 24 + 16
+    set32(img + 0, MachoMagic64)
+    mut cpuType: i64 = MachoCpuX64
+    mut cpuSub: i64 = 3
+    if arm64 {
+        cpuType = MachoCpuArm64
+        cpuSub = 0
+    }
+    set32(img + 4, cpuType)
+    set32(img + 8, cpuSub)
+    set32(img + 12, MachoExec)
+    set32(img + 16, 12)
+    set32(img + 20, cmdsSz)
+    set32(img + 24, MachoFlagsPie)
+
+    mut pos: i64 = 32
+    pos = writeSegment(
+        img, pos, "__PAGEZERO", 10, 0, MachoVmBase, 0, 0, 0, 0
+    )
+    pos = writeSegment(
+        img, pos, "__TEXT", 6, MachoVmBase, textSegSz, 0, textSegSz, ProtReadExec, 1
+    )
+    pos = writeSection(img, pos, "__text", 6, "__TEXT", 6, MachoVmBase + textOff, textLen, textOff, 4, 0x80000400)
+    pos = writeSegment(
+        img, pos, "__DATA", 6, MachoVmBase + dataOff, dataSegSz, dataOff, dataSegSz, ProtReadWrite, 0
+    )
+    pos = writeSegment(
+        img, pos, "__DATA_CONST", 12, MachoVmBase + dcOff, dcSegSz, dcOff, dcSegSz, ProtReadWrite, 1
+    )
+    pos = writeSection(img, pos, "__got", 5, "__DATA_CONST", 12, MachoVmBase + dcOff, nsyms * 8, dcOff, 3, 6)
+    pos = writeSegment(
+        img, pos, "__EIA", 5, MachoVmBase + eiaOff, eiaSegSz, eiaOff, eiaLen, ProtRead, 0
+    )
+    pos = writeSegment(
+        img, pos, "__LINKEDIT", 10, MachoVmBase + leOff, leVmSz, leOff, leFileSz, ProtRead, 0
+    )
+    writeMachoTailCmds(img, pos, leOff, fixLen, textOff, csOff, csSz)
+
+    if mcLen > 0 {
+        mem_copy(img + textOff, mcText, mcLen)
+    }
+    if irRodataLen > 0 {
+        mem_copy(img + roOff, irRodataBuf, irRodataLen)
+    }
+    mem_copy(img + uwOff, uwBuf, uwLen)
+    for i of 0..irGlobCount {
+        mut val: i64 = irGlobInitVal(i)
+        if irGlobIsString(i) {
+            val = MachoVmBase + roOff + val
+        }
+        set64(img + dataOff + i * 8, val)
+    }
+    mem_copy(img + dcOff, gotBuf, nsyms * 8)
+    mem_copy(img + eiaOff, eiaBlob, eiaLen)
+    mem_copy(img + leOff, fixBuf, fixLen)
+    writeCodeSig(img, csOff, slots, sbLen, cdLen)
+    eiaSealContainer(img, total)
+
+    machoOutLen = total
+    return img
+}

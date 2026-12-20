@@ -1,0 +1,539 @@
+summon parse/stmt
+
+share fn parseStructDecl(flags: i64) -> CstNode {
+    let kwTok: TokenId = expect(TokStruct, "expected 'struct'")
+    let node: CstNode = makeNode(NodeStructDecl, flags, kwTok)
+    addChild(node, makeNode(NodeIdent, CstFlagNone, expect(TokIdent, "expected struct name")))
+    if atKind(TokLt) {
+        addChild(node, parseGenericParams())
+    }
+    if eat(TokColon) {
+        addChild(node, parseSpecList())
+    }
+
+    expect(TokLBrace, "expected open-brace opening struct body")
+    while not atEof() and not atKind(TokRBrace) {
+        let before: TokenId = parsePos
+        mut fieldFlags: i64 = CstFlagNone
+        if eat(TokShare) { fieldFlags |= CstFlagShare }
+        if eat(TokMut)   { fieldFlags |= CstFlagMut }
+        let field: CstNode = makeNode(NodeFieldDecl, fieldFlags, expect(TokIdent, "expected struct field name"))
+        expect(TokColon, "expected ':' after struct field name")
+        addChild(field, parseType())
+        if eat(TokEq) {
+            addChild(field, parseExpr())
+        }
+        addChild(node, field)
+        eat(TokComma)
+        if parsePos == before {
+            advance()
+        }
+    }
+    expect(TokRBrace, "expected close-brace closing struct body")
+    return node
+}
+
+fn parseEnumVariant() -> CstNode {
+    let variant: CstNode = makeNode(NodeVariantDecl, CstFlagNone, expect(TokIdent, "expected enum variant name"))
+    if eat(TokLParen) {
+        while not atEof() and not atKind(TokRParen) {
+            addChild(variant, parseType())
+            if not eat(TokComma) {
+                break
+            }
+        }
+        expect(TokRParen, "expected ')' closing variant payload")
+    } else if eat(TokLBrace) {
+        while not atEof() and not atKind(TokRBrace) {
+            let before: TokenId = parsePos
+            let field: CstNode = makeNode(NodeFieldDecl, CstFlagNone, expect(TokIdent, "expected variant field name"))
+            expect(TokColon, "expected ':' after variant field name")
+            addChild(field, parseType())
+            addChild(variant, field)
+            eat(TokComma)
+            if parsePos == before {
+                advance()
+            }
+        }
+        expect(TokRBrace, "expected close-brace closing struct variant")
+    } else if eat(TokEq) {
+        addChild(variant, parseExpr())
+    }
+    return variant
+}
+
+share fn parseEnumDecl(flags: i64) -> CstNode {
+    let kwTok: TokenId = expect(TokEnum, "expected 'enum'")
+    let node: CstNode = makeNode(NodeEnumDecl, flags, kwTok)
+    addChild(node, makeNode(NodeIdent, CstFlagNone, expect(TokIdent, "expected enum name")))
+    if atKind(TokLt) {
+        addChild(node, parseGenericParams())
+    }
+
+    expect(TokLBrace, "expected open-brace opening enum body")
+    while not atEof() and not atKind(TokRBrace) {
+        let before: TokenId = parsePos
+        addChild(node, parseEnumVariant())
+        eat(TokComma)
+        if parsePos == before {
+            advance()
+        }
+    }
+    expect(TokRBrace, "expected close-brace closing enum body")
+    return node
+}
+
+share fn parseSpecDecl(flags: i64) -> CstNode {
+    let kwTok: TokenId = expect(TokSpec, "expected 'spec'")
+    let savedPos: TokenId = parsePos
+    let targetType: CstNode = parseType()
+    if eat(TokColon) {
+        let implNode: CstNode = makeNode(NodeSpecImpl, flags, kwTok)
+        addChild(implNode, targetType)
+        addChild(implNode, parseSpecList())
+        return implNode
+    }
+
+    parsePos = savedPos
+    let node: CstNode = makeNode(NodeSpecDecl, flags, kwTok)
+    addChild(node, makeNode(NodeIdent, CstFlagNone, expect(TokIdent, "expected spec name")))
+    if atKind(TokLt) {
+        addChild(node, parseGenericParams())
+    }
+    expect(TokLBrace, "expected open-brace opening spec body")
+    while not atEof() and not atKind(TokRBrace) {
+        let before: TokenId = parsePos
+        addChild(node, parseFnHeader(CstFlagNone, true))
+        eat(TokSemi)
+        if parsePos == before {
+            syncStmt()
+            if parsePos == before {
+                advance()
+            }
+        }
+    }
+    expect(TokRBrace, "expected close-brace closing spec body")
+    return node
+}
+
+share fn parseAliasDecl(flags: i64) -> CstNode {
+    let kwTok: TokenId = expect(TokAlias, "expected 'alias'")
+    let node: CstNode = makeNode(NodeAliasDecl, flags, kwTok)
+    addChild(node, makeNode(NodeIdent, CstFlagNone, expect(TokIdent, "expected alias name")))
+    if atKind(TokLt) {
+        addChild(node, parseGenericParams())
+    }
+    expect(TokEq, "expected '=' in alias declaration")
+    addChild(node, parseTypeOrFallible())
+    return node
+}
+
+share fn parseGlobalDecl(flags: i64, isMut: bool) -> CstNode {
+    let kwTok: TokenId = advance()
+    let kind: i64 = if isMut { NodeGlobalMut } else { NodeConstDecl }
+    let node: CstNode = makeNode(kind, flags, kwTok)
+    addChild(node, makeNode(NodeIdent, CstFlagNone, expect(TokIdent, "expected global constant or variable name")))
+    if eat(TokColon) {
+        addChild(node, parseTypeOrFallible())
+    }
+    expect(TokEq, "expected '=' in const/global declaration")
+    addChild(node, parseExpr())
+    return node
+}
+
+fn parseCapItem() -> CstNode {
+    let first: TokenId = expect(TokIdent, "expected capability name after 'with'")
+    let item: CstNode = makeNode(NodeCapItem, CstFlagNone, first)
+    if eat(TokDot) {
+        let sub: TokenId = expect(TokIdent, "expected sub-capability name after '.'")
+        addChild(item, makeNode(NodeIdent, CstFlagNone, sub))
+    }
+    return item
+}
+
+fn parseWithClause() -> CstNode {
+    let kwTok: TokenId = expect(TokWith, "expected 'with'")
+    let clause: CstNode = makeNode(NodeWithClause, CstFlagNone, kwTok)
+    addChild(clause, parseCapItem())
+    while eat(TokComma) {
+        addChild(clause, parseCapItem())
+    }
+    return clause
+}
+
+fn parseModPath(allowSelf: bool) -> CstNode {
+    // Scoped external package path: @org/pkg[/sub...]
+    if atKind(TokAt) {
+        advance()
+        let orgTok: TokenId = expect(TokIdent, "expected scope name after '@'")
+        let path: CstNode = makeNode(NodeModPath, PathFlagScoped | PathFlagSlash, orgTok)
+        expect(TokSlash, "expected '/' after '@org' package scope")
+        let pkgTok: TokenId = expect(TokIdent, "expected package name after '@org/'")
+        addChild(path, makeNode(NodeIdent, CstFlagNone, pkgTok))
+        while eat(TokSlash) {
+            let seg: TokenId = expect(TokIdent, "expected module path segment after '/'")
+            addChild(path, makeNode(NodeIdent, CstFlagNone, seg))
+        }
+        return path
+    }
+
+    // Current-dir relative (`./foo/bar`) or parent-module reference (`.` inside nested group)
+    if atKind(TokDot) {
+        let dotTok: TokenId = advance()
+        if eat(TokSlash) {
+            if allowSelf {
+                emitDiag(
+                    "E-MOD-006", DiagExitSyn, streamSpan(parseTokens, dotTok),
+                    "nested group entry cannot start with './'",
+                    "write child segment name or bare '.' for the parent module", 0, 0
+                )
+            }
+            let first: TokenId = expect(TokIdent, "expected module segment after './'")
+            let path: CstNode = makeNode(NodeModPath, PathFlagRelCur | PathFlagSlash, first)
+            while eat(TokSlash) {
+                let seg: TokenId = expect(TokIdent, "expected module path segment after '/'")
+                addChild(path, makeNode(NodeIdent, CstFlagNone, seg))
+            }
+            return path
+        }
+        if not allowSelf {
+            emitDiag(
+                "E-MOD-006", DiagExitSyn, streamSpan(parseTokens, dotTok), "'.' requires an enclosing module group",
+                "use './name' for a sibling module or place '.' inside a summon group", 0, 0
+            )
+        }
+        return makeNode(NodeModPath, PathFlagSelf | PathFlagSlash, dotTok)
+    }
+
+    // Parent-dir relative (`../strbuf`, `../../shared/types`)
+    if atKind(TokDotDot) {
+        let firstUp: TokenId = advance()
+        if allowSelf {
+            emitDiag(
+                "E-MOD-006", DiagExitSyn, streamSpan(parseTokens, firstUp),
+                "nested group entry cannot start with '../'", "place relative paths at the top level of summon", 0, 0
+            )
+        }
+        let path: CstNode = makeNode(NodeModPath, PathFlagRelParent | PathFlagSlash, firstUp)
+        expect(TokSlash, "expected '/' after '..' in relative module path")
+        while atKind(TokDotDot) {
+            let upTok: TokenId = advance()
+            addChild(path, makeNode(NodeIdent, CstFlagNone, upTok))
+            expect(TokSlash, "expected '/' after '..' in relative module path")
+        }
+        let seg0: TokenId = expect(TokIdent, "expected module segment after '../'")
+        addChild(path, makeNode(NodeIdent, CstFlagNone, seg0))
+        while eat(TokSlash) {
+            let seg: TokenId = expect(TokIdent, "expected module path segment after '/'")
+            addChild(path, makeNode(NodeIdent, CstFlagNone, seg))
+        }
+        return path
+    }
+
+    let first: TokenId = expect(TokIdent, "expected module path identifier")
+    if atKind(TokSlash) and not hasNewline() {
+        let path: CstNode = makeNode(NodeModPath, PathFlagSlash, first)
+        while atKind(TokSlash) and not hasNewline() {
+            advance()
+            let seg: TokenId = expect(TokIdent, "expected module path segment after '/'")
+            addChild(path, makeNode(NodeIdent, CstFlagNone, seg))
+        }
+        return path
+    }
+
+    let path: CstNode = makeNode(NodeModPath, CstFlagNone, first)
+    while atKind(TokDot) and not hasNewline() and peekAt(1) == TokIdent {
+        advance()
+        let seg: TokenId = expect(TokIdent, "expected module path segment after '.'")
+        addChild(path, makeNode(NodeIdent, CstFlagNone, seg))
+    }
+    return path
+}
+
+fn parseSummonPickList() -> CstNode {
+    let openTok: TokenId = expect(TokLBrack, "expected '[' opening selective summon list")
+    let list: CstNode = makeNode(NodeSummonList, CstFlagNone, openTok)
+
+    while not atEof() and not atKind(TokRBrack) {
+        let before: TokenId = parsePos
+        if atKind(TokStar) {
+            let starTok: TokenId = advance()
+            emitDiag(
+                "E-MOD-004", DiagExitSyn, streamSpan(parseTokens, starTok),
+                "wildcard '[*]' imports are not allowed in Crux",
+                "use qualified 'summon mod => m' or list explicit symbols '[a, b]'", "*", 1
+            )
+            eat(TokComma)
+            continue
+        }
+        let symTok: TokenId = expect(TokIdent, "expected exported symbol name in '[ ... ]'")
+        let pick: CstNode = makeNode(NodeSummonPick, CstFlagNone, symTok)
+        if eat(TokDot) {
+            let varTok: TokenId = expect(TokIdent, "expected enum variant name after '.'")
+            addChild(pick, makeNode(NodeSummonVar, CstFlagNone, varTok))
+        }
+        if eat(TokFatArrow) or eat(TokAs) {
+            let aliasTok: TokenId = expect(TokIdent, "expected alias identifier after '=>'")
+            addChild(pick, makeNode(NodeIdent, CstFlagNone, aliasTok))
+        }
+        addChild(list, pick)
+        if not eat(TokComma) {
+            break
+        }
+        if parsePos == before {
+            advance()
+        }
+    }
+    expect(TokRBrack, "expected ']' closing selective summon list")
+    return list
+}
+
+fn parseSummonCond() -> CstNode {
+    expect(TokWhen, "expected 'when'")
+    let condTok: TokenId = expect(TokIdent, "expected 'target' or 'feature' after 'summon when'")
+    let cond: CstNode = makeNode(NodeSummonCond, CstFlagNone, condTok)
+    expect(TokLParen, "expected '(' after condition name")
+    while not atEof() and not atKind(TokRParen) {
+        let before: TokenId = parsePos
+        if atKind(TokStr) {
+            let strTok: TokenId = advance()
+            addChild(cond, makeNode(NodeTargetPred, CstFlagNone, strTok))
+        } else {
+            let keyTok: TokenId = expect(TokIdent, "expected target predicate key or name")
+            let pred: CstNode = makeNode(NodeTargetPred, CstFlagNone, keyTok)
+            if eat(TokColon) {
+                if atKind(TokStr) or atKind(TokIdent) {
+                    let valTok: TokenId = advance()
+                    addChild(pred, makeNode(NodeIdent, CstFlagNone, valTok))
+                } else {
+                    parseError("E-SYN-002", "expected target predicate value after ':'", "example: target(os: linux)")
+                }
+            }
+            addChild(cond, pred)
+        }
+        if not eat(TokComma) {
+            break
+        }
+        if parsePos == before {
+            advance()
+        }
+    }
+    expect(TokRParen, "expected ')' closing summon condition")
+    return cond
+}
+
+fn parseSummonGroup(allowSelf: bool, flags: i64) -> CstNode {
+    let openTok: TokenId = expect(TokLBrace, "expected open-brace opening summon group")
+    let grp: CstNode = makeNode(NodeSummonGroup, flags, openTok)
+    while not atEof() and not atKind(TokRBrace) {
+        while eat(TokSemi) {}
+        if atKind(TokRBrace) or atEof() { break }
+        let before: TokenId = parsePos
+        addChild(grp, parseSummonEntry(allowSelf, flags))
+        eat(TokSemi)
+        eat(TokComma)
+        if parsePos == before {
+            advance()
+        }
+    }
+    expect(TokRBrace, "expected close-brace closing summon group")
+    return grp
+}
+
+fn parseSummonEntry(allowSelf: bool, flags: i64) -> CstNode {
+    let startTok: TokenId = parsePos
+    let entry: CstNode = makeNode(NodeSummonEntry, flags, startTok)
+    let path: CstNode = parseModPath(allowSelf)
+    addChild(entry, path)
+
+    if atKind(TokWith) and not hasNewline() {
+        addChild(entry, parseWithClause())
+    }
+    mut hasAlias: bool = false
+    mut aliasTok: TokenId = 0
+    if (atKind(TokFatArrow) or atKind(TokAs)) and not hasNewline() {
+        advance()
+        aliasTok = expect(TokIdent, "expected module alias identifier after '=>'")
+        addChild(entry, makeNode(NodeIdent, CstFlagNone, aliasTok))
+        hasAlias = true
+    }
+    if atKind(TokLBrack) and not hasNewline() {
+        addChild(entry, parseSummonPickList())
+    }
+    if atKind(TokWith) and not hasNewline() {
+        addChild(entry, parseWithClause())
+    }
+    if atKind(TokLBrace) and not hasNewline() {
+        if hasAlias {
+            emitDiag(
+                "E-MOD-007", DiagExitSyn, streamSpan(parseTokens, aliasTok),
+                "directory prefix group cannot have a '=>' alias",
+                "bind the parent module inside the group with '. => alias'", 0, 0
+            )
+        }
+        addChild(entry, parseSummonGroup(true, flags))
+    }
+    return entry
+}
+
+// Look ahead on the current line to check if legacy `summon a, b from mod` is used
+fn hasFromKeyword() -> bool {
+    mut scan: i64 = 0
+    while scan < 32 {
+        let kind: i64 = peekAt(scan)
+        if kind == TokEof or kind == TokSemi or kind == TokSlash or kind == TokLBrack or kind == TokLBrace {
+            return false
+        }
+        if scan > 0 and streamHasNewline(parseTokens, parsePos + scan) { return false }
+        if kind == TokFrom { return true }
+        scan += 1
+    }
+    return false
+}
+
+fn parseSummon(flags: i64) -> CstNode {
+    let kwTok: TokenId = expect(TokSummon, "expected 'summon'")
+    let node: CstNode = makeNode(NodeSummon, flags, kwTok)
+
+    if atKind(TokWhen) {
+        addChild(node, parseSummonCond())
+    }
+    if atKind(TokWith) {
+        addChild(node, parseWithClause())
+    }
+    if atKind(TokLBrace) {
+        addChild(node, parseSummonGroup(false, flags))
+        return node
+    }
+
+    if hasFromKeyword() {
+        let list: CstNode = makeNode(NodeSummonList, CstFlagNone, parsePos)
+        addChild(list, makeNode(NodeSummonPick, CstFlagNone, expect(TokIdent, "expected imported symbol name")))
+        while eat(TokComma) {
+            addChild(
+                list, makeNode(NodeSummonPick, CstFlagNone, expect(TokIdent, "expected imported symbol name after ','"))
+            )
+        }
+        addChild(node, list)
+        expect(TokFrom, "expected 'from' in selective summon")
+        addChild(node, parseModPath(false))
+        if eat(TokAs) or eat(TokFatArrow) {
+            addChild(node, makeNode(NodeIdent, CstFlagNone, expect(TokIdent, "expected alias identifier")))
+        }
+        return node
+    }
+
+    addChild(node, parseSummonEntry(false, flags))
+    return node
+}
+
+fn parseParams() -> CstNode {
+    let openTok: TokenId = expect(TokLParen, "expected '(' for parameter list")
+    let list: CstNode = makeNode(NodeParamList, CstFlagNone, openTok)
+    while not atEof() and not atKind(TokRParen) {
+        mut flags: i64 = CstFlagNone
+        if eat(TokMut) {
+            flags |= CstFlagMut
+        }
+        let param: CstNode = makeNode(NodeParam, flags, expect(TokIdent, "expected parameter name"))
+        expect(TokColon, "expected ':' after parameter name")
+        addChild(param, parseType())
+        addChild(list, param)
+        if not eat(TokComma) {
+            break
+        }
+    }
+    expect(TokRParen, "expected ')' closing parameter list")
+    return list
+}
+
+share fn parseFnHeader(flagsIn: i64, sigOnly: bool) -> CstNode {
+    mut flags: i64 = flagsIn
+    if eat(TokBake) { flags |= CstFlagBake }
+    if eat(TokMut)  { flags |= CstFlagMut }
+    let fnTok: TokenId = expect(TokFn, "expected 'fn'")
+    let kind: i64 = if sigOnly { NodeFnSig } else { NodeFnDecl }
+    let node: CstNode = makeNode(kind, flags, fnTok)
+
+    let firstId: TokenId = expect(TokIdent, "expected function or receiver type name")
+    if eat(TokDot) {
+        setCstFlags(parseTree, node, flags | CstFlagHasRecv)
+        addChild(node, makeNode(NodeTyName, CstFlagNone, firstId))
+        addChild(node, makeNode(NodeIdent, CstFlagNone, expect(TokIdent, "expected method name after '.'")))
+    } else {
+        addChild(node, makeNode(NodeIdent, CstFlagNone, firstId))
+    }
+
+    if atKind(TokLt) {
+        addChild(node, parseGenericParams())
+    }
+    addChild(node, parseParams())
+    if atKind(TokWith) {
+        addChild(node, parseWithClause())
+    }
+
+    if atKind(TokArrow) or atKind(TokBang) {
+        let ret: CstNode = makeNode(NodeReturnSpec, CstFlagNone, parsePos)
+        if eat(TokArrow) { addChild(ret, parseType()) }
+        if eat(TokBang)  { addChild(ret, parseErrorUnion()) }
+        addChild(node, ret)
+    }
+    if atKind(TokWith) {
+        addChild(node, parseWithClause())
+    }
+    if not sigOnly {
+        addChild(node, parseBlock())
+    }
+    return node
+}
+
+fn parseTopItem(flags: i64) -> CstNode {
+    let kind: i64 = peekKind()
+    if kind == TokFn or kind == TokBake or (kind == TokMut and peekAt(1) == TokFn) {
+        return parseFnHeader(flags, false)
+    }
+    if kind == TokStruct { return parseStructDecl(flags) }
+    if kind == TokEnum   { return parseEnumDecl(flags) }
+    if kind == TokSpec   { return parseSpecDecl(flags) }
+    if kind == TokAlias  { return parseAliasDecl(flags) }
+    if kind == TokConst  { return parseGlobalDecl(flags, false) }
+    if kind == TokMut    { return parseGlobalDecl(flags, true) }
+    return 0
+}
+
+share fn parseModule(tokens: Ptr) -> Ptr {
+    let tree: Ptr = initParser(tokens)
+    let root: CstNode = makeNode(NodeModule, CstFlagNone, 0)
+
+    while not atEof() {
+        while eat(TokSemi) {}
+        if atEof() { break }
+
+        let before: TokenId = parsePos
+        mut flags: i64 = CstFlagNone
+        if eat(TokShare) {
+            flags |= CstFlagShare
+        }
+        if peekKind() == TokSummon {
+            addChild(root, parseSummon(flags))
+            continue
+        }
+        let item: CstNode = parseTopItem(flags)
+        if item != 0 {
+            addChild(root, item)
+        } else {
+            addChild(
+                root,
+                parseError(
+                    "E-SYN-002", "expected top-level declaration",
+                    "valid items: summon, fn, struct, enum, spec, alias, const"
+                )
+            )
+            syncItem()
+            if parsePos == before and not atEof() {
+                advance()
+            }
+        }
+    }
+    return tree
+}

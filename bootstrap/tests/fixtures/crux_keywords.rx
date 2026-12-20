@@ -1,0 +1,58 @@
+summon crux_kw_mod
+summon crux_kw_mod
+
+fn runChecks(s: secret i64, t: taint i64) -> Word {
+    mut acc: Word = applyMode(CalcMode.Add, 10, 5)
+    acc += applyMode(CalcMode.Sub, 20, 7)
+    acc += applyMode(CalcMode.Mul, 3, 4)
+
+    for i of 0..5 {
+        acc += i
+    }
+    acc -= 2
+    acc *= 2
+    acc |= 1
+    acc &= 255
+    acc ^= 6
+
+    let mask: Word = (~0) & 7
+    acc += mask
+
+    let cleanT: Word = bless_clean(t)
+    let pubS: Word = release_secret(s)
+    let chosen: Word = ct_select(1, pubS, cleanT)
+    let other: Word = ct_select(0, pubS, cleanT)
+    if chosen != pubS { return 1 }
+    if other != cleanT { return 2 }
+
+    mut cleaned: i64 = 0
+    with secret extent vault(cap: 4096) {
+        after { cleaned += 1 }
+        let p: i64 = release_secret(vault) + 64
+        unchecked {
+            store64(p, chosen)
+            acc += load64(p)
+        }
+        ct_zero(p, 8)
+        mut wiped: i64 = 1
+        unchecked { wiped = load64(p) }
+        if wiped != 0 { return 3 }
+    }
+    if cleaned != 1 { return 4 }
+
+    with extent arena(cap: 4096) {
+        let q: i64 = arena + 64
+        unchecked {
+            store64(q, cleaned + other)
+            acc += load64(q)
+        }
+    }
+
+    say(acc)
+    if acc == 250 { return 0 }
+    return 9
+}
+
+fn main() -> i64 {
+    return runChecks(40, 99)
+}

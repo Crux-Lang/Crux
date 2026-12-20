@@ -1,0 +1,175 @@
+summon bootstrap/core/bytes
+summon ./osabi
+
+share alias FileCap = i64
+
+share struct FileMeta {
+    size: ByteLen,
+    mode: i64
+}
+
+// Open intent flags forwarded from bootstrap OS ABI.
+share const IntentRead:  i64 = OpenRead
+share const IntentWrite: i64 = OpenWrite
+share const IntentCreat: i64 = OpenCreate
+share const IntentTrunc: i64 = OpenTrunc
+
+// Standard negative OS error codes.
+share const OsOk:             i64 = 0
+share const OsErrPerm:        i64 = -1
+share const OsErrNoent:       i64 = -2
+share const OsErrIntr:        i64 = -4
+share const OsErrIo:          i64 = -5
+share const OsErrBadf:        i64 = -9
+share const OsErrAgain:       i64 = -11
+share const OsErrNomem:       i64 = -12
+share const OsErrAcces:       i64 = -13
+share const OsErrExist:       i64 = -17
+share const OsErrInval:       i64 = -22
+share const OsErrUnsupported: i64 = -95
+
+// Supported CPU architecture IDs.
+share const CslArchX64:  i64 = ABI_ISA_X64
+share const CslArchA64:  i64 = ABI_ISA_ARM64
+share const CslArchRv64: i64 = ABI_ISA_RV64
+
+// Linux clone3 argument block layout (88 bytes).
+share const Clone3ArgsBytes:   i64 = 88
+share const Clone3FlagPidfd:   i64 = 0x1000
+share const Clone3FlagClearSh: i64 = 0x100000000
+share const Clone3Sigchld:     i64 = 17
+share const Clone3OffFlags:    i64 = 0
+share const Clone3OffPidfd:    i64 = 8
+share const Clone3OffExitSig:  i64 = 32
+share const Clone3OffStack:    i64 = 40
+share const Clone3OffStackSz:  i64 = 48
+
+// Look up the Linux syscall number for an architecture and operation ID.
+share fn cslLinuxNr(arch: i64, op: i64) -> i64 {
+    return linuxSyscallNr(arch, op)
+}
+
+share fn cslOpenFlagsFor(subOs: i64, intent: i64) -> i64 {
+    return encodeOpenFlags(subOs, intent)
+}
+
+share fn cslLppinCheck(reachMask: i64, authMask: i64, subOs: i64) -> i64 {
+    return enforceWireCaps(reachMask, authMask, subOs)
+}
+
+// Fill an 88-byte Linux clone3 argument buffer.
+share fn cslBuildClone3Args(outBuf: Ptr, pidfdPtr: Ptr, stackPtr: Ptr, stackSize: ByteLen) -> i64 {
+    mem_zero(outBuf, Clone3ArgsBytes)
+    set64(outBuf + Clone3OffFlags, Clone3FlagPidfd | Clone3FlagClearSh)
+    set64(outBuf + Clone3OffPidfd, pidfdPtr)
+    set64(outBuf + Clone3OffExitSig, Clone3Sigchld)
+    set64(outBuf + Clone3OffStack, stackPtr)
+    set64(outBuf + Clone3OffStackSz, stackSize)
+    return Clone3ArgsBytes
+}
+
+share fn cslErrnoToOsErr(rc: i64) -> i64 {
+    if rc >= 0 {
+        return OsOk
+    }
+    if rc == -1 or rc == -2 or rc == -4 or rc == -5 or rc == -9 {
+        return rc
+    }
+    if rc == -11 or rc == -12 or rc == -13 or rc == -17 or rc == -22 {
+        return rc
+    }
+    return OsErrIo
+}
+
+share fn cslOpen(path: Ptr, intent: i64, mode: i64) -> FileCap {
+    if (intent & IntentWrite) != 0 {
+        return os_open_write(path, mode)
+    }
+    if (intent & IntentRead) != 0 {
+        return os_open_read(path)
+    }
+    return OsErrInval
+}
+
+share fn cslRead(cap: FileCap, buf: Ptr, len: ByteLen) -> ByteLen {
+    if cap < 0 or len < 0 {
+        return OsErrInval
+    }
+    return os_read(cap, buf, len)
+}
+
+share fn cslWrite(cap: FileCap, buf: Ptr, len: ByteLen) -> ByteLen {
+    if cap < 0 or len < 0 {
+        return OsErrInval
+    }
+    return os_write(cap, buf, len)
+}
+
+share fn cslClose(cap: FileCap) -> i64 {
+    if cap < 0 {
+        return OsErrBadf
+    }
+    return cslErrnoToOsErr(os_close(cap))
+}
+
+share fn cslStatMeta(path: Ptr) -> FileMeta ! i64 {
+    let rawStat: Ptr = mem_alloc(144)
+    let size: ByteLen = os_stat_size(path, rawStat)
+    if size < 0 {
+        fail OsErrNoent
+    }
+    let unpacked: Ptr = mem_alloc(32)
+    unpackStat(ABI_OS_LINUX, ABI_ISA_X64, rawStat, unpacked)
+    return FileMeta {
+        size: size,
+        mode: get64(unpacked + 0)
+    }
+}
+
+share fn cslUnlink(path: Ptr) -> i64 {
+    return cslErrnoToOsErr(os_unlink(path))
+}
+
+share fn cslMkdir(path: Ptr, mode: i64) -> i64 {
+    return cslErrnoToOsErr(os_mkdir(path, mode))
+}
+
+share fn cslGetcwd(buf: Ptr, cap: ByteLen) -> i64 {
+    return os_getcwd(buf, cap)
+}
+
+share fn cslMemAllocRw(size: ByteLen) -> Ptr {
+    return os_mem_alloc_rw(size)
+}
+
+share fn cslMemFree(ptr: Ptr, size: ByteLen) -> i64 {
+    return cslErrnoToOsErr(os_mem_free(ptr, size))
+}
+
+share fn cslJitAlloc(size: ByteLen) -> Ptr {
+    return os_jit_alloc(size)
+}
+
+// Switch JIT memory from writable to executable.
+share fn cslJitSealExec(ptr: Ptr, size: ByteLen) -> i64 {
+    return cslErrnoToOsErr(os_jit_seal_exec(ptr, size))
+}
+
+share fn cslRandomBytes(buf: Ptr, len: ByteLen) -> ByteLen {
+    return os_random_bytes(buf, len)
+}
+
+share fn cslClockMonoNs() -> i64 {
+    let ts: Ptr = mem_alloc(16)
+    return os_clock_mono_ns(ts)
+}
+
+share fn cslSpawnWait(exePath: Ptr, argv: Ptr) -> ExitCode {
+    let status: Ptr = mem_alloc(8)
+    return os_spawn_wait_buf(exePath, argv, status)
+}
+
+// Terminate the current process with an exit code.
+share fn cslExit(code: ExitCode) -> ExitCode {
+    return os_exit(code)
+}

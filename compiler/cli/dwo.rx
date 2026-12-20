@@ -1,0 +1,85 @@
+// CLI command for Split DWARF v5 (.dwo) emission using real compiled addresses and source lines.
+
+summon ./build
+summon dwarf
+
+struct FnDebugLoc {
+    fileIdx: i64,
+    line:    i64
+}
+
+fn resolveFnLoc(mut dwo: DwoBuilder, nameId: InternId) -> FnDebugLoc {
+    for si of 0..skelFnCount {
+        if skelFnName(si) == nameId {
+            let fid: FileId = skelFnFile(si)
+            let path: Ptr = sourcePath(fid)
+            mut fileIdx: i64 = 0
+            if path != 0 {
+                fileIdx = dwo.addFile(path)
+            }
+            let tree: Ptr = skelFnTree(si)
+            let body: CstNode = skelFnBody(si)
+            if tree != 0 and body != 0 {
+                let sp: Span64 = cstSpan(tree, body)
+                let loc: DiagLoc = resolveDiagLoc(fid, spanOffset(sp))
+                if loc.line > 0 {
+                    return FnDebugLoc { fileIdx: fileIdx, line: loc.line }
+                }
+            }
+            return FnDebugLoc { fileIdx: fileIdx, line: 1 }
+        }
+    }
+    return FnDebugLoc { fileIdx: 0, line: 1 }
+}
+
+share fn cmdDwo(src: Ptr, out: Ptr) -> ExitCode {
+    let status: ExitCode = lowerToIr(src, false)
+    if status != ExitOk { return status }
+    runReleaseOptPipeline()
+    if not compileReleaseX64Module() {
+        put_err("FAIL: x86-64 codegen error during .dwo emission\n")
+        return ExitCodegen
+    }
+    let img: Ptr = linkElf64X64()
+    if img == 0 {
+        put_err("FAIL: ELF64 link error during .dwo emission\n")
+        return ExitCodegen
+    }
+
+    mut dwo: DwoBuilder = dwoNew(src)
+    mut emitted: i64 = 0
+    for fnId of 0..irFnCount {
+        let codeLen: i64 = get64(mcFnLens + fnId * 8)
+        if codeLen <= 0 { continue }
+        let nameId: InternId = irFnName(fnId)
+        let name: Ptr = internPtr(nameId)
+        if name != 0 {
+            let lowPc: i64 = elfLastTextVa + get64(mcFnOffs + fnId * 8)
+            let loc: FnDebugLoc = resolveFnLoc(dwo, nameId)
+            if dwo.addFnFile(name, loc.fileIdx, lowPc, codeLen, loc.line) < 0 {
+                put_err("FAIL: DWARF function table overflow\n")
+                return ExitInternal
+            }
+            emitted += 1
+        }
+    }
+    let elfOut: DwoOutput = dwo.emitElf(62)
+    if not dwoVerify(elfOut.data, elfOut.len) {
+        put_err("FAIL: Split DWARF v5 verification failed\n")
+        return ExitInternal
+    }
+    if not write_whole_file(out, elfOut.data, elfOut.len, FileModeData) {
+        put_err("FAIL: cannot write .dwo file\n")
+        return ExitIo
+    }
+    put_str("dwo ok: ")
+    put_str(out)
+    put_str(" bytes=")
+    put_int(elfOut.len)
+    put_str(" fns=")
+    put_int(emitted)
+    put_str(" files=")
+    put_int(dwo.fileCount)
+    put_str("\n")
+    return ExitOk
+}

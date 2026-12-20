@@ -1,0 +1,148 @@
+summon seed/sema/env
+
+fn checkVarExpr(node: AstNode) -> i64 {
+    let name: Ptr = astGet(node, AstName)
+    let len: ByteLen = astGet(node, AstNameLen)
+    let loc: i64 = findLocal(name, len)
+    if loc >= 0 { return get64(semaLocals + loc * SymSize + SymType) }
+
+    let glob: i64 = findGlobal(name, len)
+    if glob >= 0 { return get64(semaGlobals + glob * SymSize + SymType) }
+
+    semaFail("E-RES-001", SemaErrUndefVar, node, "undefined variable", "declare it with 'let' or 'mut' before use", name, len)
+    return TyI64
+}
+
+// Infer unary operator result type
+fn checkUnaryExpr(node: AstNode) -> i64 {
+    let op: i64 = astGet(node, AstOp)
+    let sub: i64 = checkExprType(astGet(node, AstA))
+    if op == Tok.Not { return TyBool | typeSecBits(sub) }
+    return sub
+}
+
+// Infer binary operator result type and block secret div/mod
+fn checkBinaryExpr(node: AstNode) -> i64 {
+    let op: i64 = astGet(node, AstOp)
+    let lhs: i64 = checkExprType(astGet(node, AstA))
+    let rhs: i64 = checkExprType(astGet(node, AstB))
+    if (op == Tok.Slash or op == Tok.Percent) and (typeIsSecret(lhs) or typeIsSecret(rhs)) {
+        semaFail("E-SEC-002", SemaErrSecDiv, node, "cannot divide or take modulo on secret value", "avoid '/' and '%' on secrets or declassify with 'release_secret(...)'", 0, 0)
+    }
+    let sec: i64 = typeSecBits(lhs) | typeSecBits(rhs)
+    if op == Tok.Eq or op == Tok.Ne or op == Tok.Lt or op == Tok.Le or op == Tok.Gt or op == Tok.Ge or op == Tok.And or op == Tok.Or {
+        return TyBool | sec
+    }
+    if op == Tok.Shl or op == Tok.Shr {
+        if typeIsLit(lhs) { return combineTypes(lhs, TyI64) | sec }
+        return typeConcrete(lhs) | sec
+    }
+    return combineTypes(lhs, rhs)
+}
+
+// Infer if-expression type and block secret branching
+fn checkIfExpr(node: AstNode) -> i64 {
+    let ct: bool = astGet(node, AstOp) != 0
+    let cond: i64 = checkExprType(astGet(node, AstA))
+    let yes: i64 = checkExprType(astGet(node, AstB))
+    let alt: i64 = checkExprType(astGet(node, AstC))
+    if not ct and typeIsSecret(cond) {
+        semaFail("E-SEC-001", SemaErrSecBranch, astGet(node, AstA), "cannot branch on secret value in 'if' expression", "use 'ct_select(cond, a, b)' or 'release_secret(x)'", 0, 0)
+    }
+    return combineTypes(yes, alt) | typeSecBits(cond)
+}
+
+fn checkUserCall(node: AstNode, idx: i64, name: Ptr, len: ByteLen) -> i64 {
+    let entry: Ptr = semaFuncs + idx * FnSize
+    if astGet(node, AstExtra) != get64(entry + FnParamCount) {
+        semaFail("E-TYP-002", SemaErrArity, node, "wrong number of arguments in call to", "match the function parameter count", name, len)
+    }
+    mut arg: AstNode = astGet(node, AstA)
+    mut param: AstNode = get64(entry + FnParams)
+    while arg != 0 {
+        let argTy: i64 = checkExprType(arg)
+        if param != 0 {
+            checkSecFlow(argTy, astGet(param, AstType), arg, "secret value cannot flow into public argument", "tainted value cannot flow into clean argument")
+            param = astGet(param, AstNext)
+        }
+        arg = astGet(arg, AstNext)
+    }
+    return get64(entry + FnRetType)
+}
+
+// Check arguments passed to public I/O or raw syscall sinks
+fn checkSinkArgs(first: AstNode, isSay: bool, isSys: bool) -> i64 {
+    mut arg: AstNode = first
+    while arg != 0 {
+        let ty: i64 = checkExprType(arg)
+        if isSay {
+            if typeIsSecret(ty) {
+                semaFail("E-SEC-003", SemaErrSecLeak, arg, "secret value escapes to 'say'", "declassify with 'release_secret(...)' before printing", 0, 0)
+            }
+            if typeIsTaint(ty) {
+                semaFail("E-SEC-004", SemaErrTaint, arg, "tainted value passed to 'say'", "sanitize with 'bless_clean(...)' before printing", 0, 0)
+            }
+        } else if isSys {
+            if typeIsSecret(ty) {
+                semaFail("E-SEC-003", SemaErrSecLeak, arg, "secret value passed to 'syscall'", "declassify with 'release_secret(...)' first", 0, 0)
+            }
+            if typeIsTaint(ty) {
+                semaFail("E-SEC-004", SemaErrTaint, arg, "tainted value passed to 'syscall'", "sanitize with 'bless_clean(...)' before syscall", 0, 0)
+            }
+        }
+        arg = astGet(arg, AstNext)
+    }
+    return 0
+}
+
+fn checkBuiltinCall(node: AstNode, name: Ptr, len: ByteLen) -> i64 {
+    let ret: i64 = builtinRetType(name, len)
+    if ret < 0 {
+        semaFail("E-RES-002", SemaErrUndefFn, node, "undefined function", "define it or summon the module that exports it", name, len)
+    }
+    let isSay: bool = word_eq(name, 0, len, "say")
+    let isSys: bool = word_eq(name, 0, len, "syscall")
+    checkSinkArgs(astGet(node, AstA), isSay, isSys)
+    if ret < 0 { return TyI64 }
+    return ret
+}
+
+// Infer call expression return type and check arguments
+fn checkCallExpr(node: AstNode) -> i64 {
+    let name: Ptr = astGet(node, AstName)
+    let len: ByteLen = astGet(node, AstNameLen)
+    let idx: i64 = findFunc(name, len)
+    if idx >= 0 { return checkUserCall(node, idx, name, len) }
+    return checkBuiltinCall(node, name, len)
+}
+
+fn stripDeclassFlags(node: AstNode, ty: i64) -> i64 {
+    let flags: i64 = astGet(node, AstType)
+    mut out: i64 = ty
+    if (flags & TyReleaseBit) != 0 { out = out & (TySecretBit ^ -1) }
+    if (flags & TyBlessBit) != 0 { out = out & (TyTaintBit ^ -1) }
+    return out
+}
+
+// Infer expression type and enforce security qualifier rules
+share fn checkExprType(node: AstNode) -> i64 {
+    if node == 0 { return TyI64 }
+    let kind: i64 = astGet(node, AstKind)
+    mut ty: i64 = TyI64
+
+    if kind == Ast.Int {
+        ty = astGet(node, AstType)
+        if (ty & 0xFFFFF) == 0 and astGet(node, AstVal) == 0 { ty = TyI64 }
+    } else if kind == Ast.Var {
+        ty = checkVarExpr(node)
+    } else if kind == Ast.Unary {
+        ty = checkUnaryExpr(node)
+    } else if kind == Ast.Bin {
+        ty = checkBinaryExpr(node)
+    } else if kind == Ast.IfExpr {
+        ty = checkIfExpr(node)
+    } else if kind == Ast.Call {
+        ty = checkCallExpr(node)
+    }
+    return stripDeclassFlags(node, ty)
+}

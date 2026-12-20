@@ -1,0 +1,391 @@
+// Experimental TI MSP430 16-bit MCU backend translating SSA IR to 16-bit MSP430 words.
+//
+// Lives in `contrib/` as a community/experimental microcontroller target outside the core
+// self-hosted compiler matrix. Uses r1 (SP), r4 (FP), and r12-r15 for arguments/scratch.
+
+summon compiler/ssa/builders
+summon compiler/codegen/mc
+
+share const MspSp: i64  = 1
+share const MspFp: i64  = 4
+share const MspR12: i64 = 12
+share const MspR13: i64 = 13
+share const MspR14: i64 = 14
+share const MspR15: i64 = 15
+
+const MspMaxInst: i64  = 32768
+const MspMaxBlk: i64   = 4096
+const MspMaxPatch: i64 = 8192
+
+share mut mspSlotOff: Ptr = 0
+share mut mspBlkOffs: Ptr = 0
+share mut mspJpOff: Ptr   = 0
+share mut mspJpTgt: Ptr   = 0
+share mut mspJpCond: Ptr  = 0
+share mut mspJpCnt: i64   = 0
+
+share fn mspInit() {
+    if mspSlotOff == 0 {
+        mspSlotOff = mem_alloc(MspMaxInst * 8)
+        mspBlkOffs = mem_alloc(MspMaxBlk * 8)
+        mspJpOff   = mem_alloc(MspMaxPatch * 8)
+        mspJpTgt   = mem_alloc(MspMaxPatch * 8)
+        mspJpCond  = mem_alloc(MspMaxPatch * 8)
+    }
+}
+
+share fn mspW(v: i64) {
+    mcEmit1(v & 255)
+    mcEmit1((v >> 8) & 255)
+}
+
+share fn mspRR(op: i64, src: i64, dst: i64) {
+    mspW(((op & 15) << 12) | ((src & 15) << 8) | (dst & 15))
+}
+
+share fn mspImm(op: i64, imm: i64, dst: i64) {
+    mspW(((op & 15) << 12) | 0x0030 | (dst & 15))
+    mspW(imm)
+}
+
+share fn mspLdIdx(src: i64, off: i64, dst: i64) {
+    mspW(0x4010 | ((src & 15) << 8) | (dst & 15))
+    mspW(off)
+}
+
+share fn mspStIdx(src: i64, dst: i64, off: i64) {
+    mspW(0x4080 | ((src & 15) << 8) | (dst & 15))
+    mspW(off)
+}
+
+share fn mspRecJp(pOff: i64, tgt: BlockId, cond: i64) {
+    if mspJpCnt < MspMaxPatch {
+        set64(mspJpOff + mspJpCnt * 8, pOff)
+        set64(mspJpTgt + mspJpCnt * 8, tgt)
+        set64(mspJpCond + mspJpCnt * 8, cond)
+        mspJpCnt += 1
+    }
+}
+
+share fn mspLoadRef(reg: i64, ref: SsaRef) {
+    let tag: i64 = refTag(ref)
+    if tag == RefTagNone {
+        mspImm(4, 0, reg)
+        return
+    }
+    if tag == RefTagParam {
+        mspLdIdx(MspFp, 4 + refIdx(ref) * 2, reg)
+        return
+    }
+    if tag == RefTagInst {
+        let id: InstId = refIdx(ref)
+        if instOp(id) == OpIConst {
+            mspImm(4, instImm(id), reg)
+            return
+        }
+        let off: i64 = get64(mspSlotOff + id * 8)
+        if off > 0 {
+            mspLdIdx(MspFp, -off, reg)
+            return
+        }
+    }
+    mspImm(4, 0, reg)
+}
+
+share fn mspStoreInst(id: InstId, reg: i64) {
+    let off: i64 = get64(mspSlotOff + id * 8)
+    if off > 0 {
+        mspStIdx(reg, MspFp, -off)
+        return
+    }
+}
+
+fn mspEmitCmp(id: InstId, a: SsaRef, b: SsaRef, jccOp: i64) {
+    mspLoadRef(MspR12, a)
+    mspLoadRef(MspR13, b)
+    mspRR(9, MspR13, MspR12)
+    mspImm(4, 1, MspR12)
+    mspW(jccOp | 2)
+    mspImm(4, 0, MspR12)
+    mspStoreInst(id, MspR12)
+}
+
+fn mspEmitBinAlu(id: InstId, a: SsaRef, b: SsaRef, mspOp: i64) {
+    mspLoadRef(MspR12, a)
+    mspLoadRef(MspR13, b)
+    mspRR(mspOp, MspR13, MspR12)
+    mspStoreInst(id, MspR12)
+}
+
+share fn mspEmitInst(id: InstId) {
+    let op: i64 = instOp(id)
+    let a: SsaRef = instA(id)
+    let b: SsaRef = instB(id)
+    let c: SsaRef = instC(id)
+    let imm: i64 = instImm(id)
+
+    when op {
+        OpNop => { return }
+        OpIConst | OpFConst => {
+            mspImm(4, imm, MspR12)
+            mspStoreInst(id, MspR12)
+            return
+        }
+        OpSConst | OpGAddr | OpFAddr => {
+            mspW(0x4030 | MspR12)
+            let pOff: i64 = mcLen
+            mspW(0)
+            let kind: i64 = if op == OpSConst { McRelRodata } else if op == OpGAddr { McRelData } else { McRelFaddr }
+            mcAddRel(kind, pOff, imm)
+            mspStoreInst(id, MspR12)
+            return
+        }
+        OpAlloca => {
+            let ptrOff: i64 = get64(mspSlotOff + id * 8)
+            mut sz: i64 = (imm + 1) & (-2)
+            if sz < 2 { sz = 2 }
+            mspRR(4, MspFp, MspR12)
+            mspImm(8, ptrOff + sz, MspR12)
+            mspStoreInst(id, MspR12)
+            return
+        }
+        OpCopy => {
+            mspLoadRef(MspR12, a)
+            mspStoreInst(id, MspR12)
+            return
+        }
+        OpLoad64 | OpLoad32 | OpLoad8 => {
+            mspLoadRef(MspR13, a)
+            if op == OpLoad8 { mspW(0x4D6C) } else { mspW(0x4D2C) }
+            mspStoreInst(id, MspR12)
+            return
+        }
+        OpStore64 | OpStore32 | OpStore8 => {
+            mspLoadRef(MspR13, a)
+            mspLoadRef(MspR12, b)
+            if op == OpStore8 {
+                mspW(0x4CC0 | MspR13)
+                mspW(0)
+            } else {
+                mspStIdx(MspR12, MspR13, 0)
+            }
+            return
+        }
+        OpAdd => {
+            mspEmitBinAlu(id, a, b, 5)
+            return
+        }
+        OpSub => {
+            mspEmitBinAlu(id, a, b, 8)
+            return
+        }
+        OpAnd => {
+            mspEmitBinAlu(id, a, b, 15)
+            return
+        }
+        OpOr  => {
+            mspEmitBinAlu(id, a, b, 13)
+            return
+        }
+        OpXor => {
+            mspEmitBinAlu(id, a, b, 14)
+            return
+        }
+        OpMul => {
+            mspLoadRef(MspR13, a)
+            mspLoadRef(MspR14, b)
+            mspImm(4, 0, MspR12)
+            mspImm(4, 16, MspR15)
+            mspW(0xC312)
+            mspW(0x100E)
+            mspW(0x2801)
+            mspRR(5, MspR13, MspR12)
+            mspRR(5, MspR13, MspR13)
+            mspImm(8, 1, MspR15)
+            mspW(0x23F8)
+            mspStoreInst(id, MspR12)
+            return
+        }
+        OpShl | OpAShr | OpLShr => {
+            mspLoadRef(MspR12, a)
+            mspLoadRef(MspR13, b)
+            mspImm(15, 15, MspR13)
+            mspImm(9, 0, MspR13)
+            mspW(0x2404)
+            if op == OpShl {
+                mspRR(5, MspR12, MspR12)
+            } else if op == OpAShr {
+                mspW(0x1100 | MspR12)
+            } else {
+                mspW(0xC312)
+                mspW(0x1000 | MspR12)
+            }
+            mspImm(8, 1, MspR13)
+            mspW(0x23FB)
+            mspStoreInst(id, MspR12)
+            return
+        }
+        OpNeg => {
+            mspLoadRef(MspR13, a)
+            mspImm(4, 0, MspR12)
+            mspRR(8, MspR13, MspR12)
+            mspStoreInst(id, MspR12)
+            return
+        }
+        OpBNot => {
+            mspLoadRef(MspR12, a)
+            mspImm(14, 0xFFFF, MspR12)
+            mspStoreInst(id, MspR12)
+            return
+        }
+        OpLNot => {
+            mspLoadRef(MspR12, a)
+            mspImm(9, 0, MspR12)
+            mspImm(4, 1, MspR12)
+            mspW(0x2402)
+            mspImm(4, 0, MspR12)
+            mspStoreInst(id, MspR12)
+            return
+        }
+        OpEq  => {
+            mspEmitCmp(id, a, b, 0x2400)
+            return
+        }
+        OpNe  => {
+            mspEmitCmp(id, a, b, 0x2000)
+            return
+        }
+        OpSLt => {
+            mspEmitCmp(id, a, b, 0x3800)
+            return
+        }
+        OpSGe => {
+            mspEmitCmp(id, a, b, 0x3400)
+            return
+        }
+        OpULt => {
+            mspEmitCmp(id, a, b, 0x2800)
+            return
+        }
+        OpSGt | OpSLe | OpULe => {
+            let jcc: i64 = if op == OpSGt { 0x3800 } else if op == OpSLe { 0x3400 } else { 0x2C00 }
+            mspEmitCmp(id, b, a, jcc)
+            return
+        }
+        OpCall | OpICall => {
+            mut ai: i64 = b - 1
+            while ai >= 0 {
+                mspLoadRef(MspR12, irArgAt(a, ai))
+                mspW(0x1200 | MspR12)
+                ai -= 1
+            }
+            if op == OpCall {
+                mspW(0x12B0)
+                let pOff: i64 = mcLen
+                mspW(0)
+                mcAddRel(McRelCall, pOff, imm)
+            } else {
+                mspLoadRef(MspR13, c)
+                mspW(0x1280 | MspR13)
+            }
+            if b > 0 { mspImm(5, b * 2, MspSp) }
+            mspStoreInst(id, MspR12)
+            return
+        }
+        OpJmp => {
+            let pOff: i64 = mcLen
+            mspW(0x3C00)
+            mspRecJp(pOff, imm, 0x3C00)
+            return
+        }
+        OpBr => {
+            mspLoadRef(MspR12, a)
+            mspImm(9, 0, MspR12)
+            let pElse: i64 = mcLen
+            mspW(0x2400)
+            mspRecJp(pElse, c, 0x2400)
+            let pThen: i64 = mcLen
+            mspW(0x3C00)
+            mspRecJp(pThen, b, 0x3C00)
+            return
+        }
+        OpRet | OpRetErr => {
+            if not isNoneRef(a) { mspLoadRef(MspR12, a) } else { mspImm(4, 0, MspR12) }
+            mspRR(4, MspFp, MspSp)
+            mspW(0x4130 | MspFp)
+            mspW(0x4130)
+            return
+        }
+        OpTrap | OpSpawnExit => {
+            mspW(0xC232)
+            mspW(0x3FFF)
+            return
+        }
+        _ => { return }
+    }
+}
+
+fn mspCompileFn(fnId: FnId) {
+    let bStart: BlockId = irFnBlockStart(fnId)
+    let bEnd: BlockId = bStart + irFnBlockCount(fnId)
+    mut curOff: i64 = 0
+    for blk of bStart..bEnd {
+        mut id: InstId = blockHead(blk)
+        while id != 0 {
+            let op: i64 = instOp(id)
+            if op == OpAlloca {
+                curOff += 2
+                set64(mspSlotOff + id * 8, curOff)
+                mut sz: i64 = (instImm(id) + 1) & (-2)
+                if sz < 2 { sz = 2 }
+                curOff += sz
+            } else if not isTermOp(op) and op != OpStore64 and op != OpStore32 and
+                      op != OpStore8 and op != OpWipe and op != OpNop {
+                curOff += 2
+                set64(mspSlotOff + id * 8, curOff)
+            } else {
+                set64(mspSlotOff + id * 8, 0)
+            }
+            id = instNext(id)
+        }
+    }
+    mcSetFnOff(fnId, mcLen)
+    mspJpCnt = 0
+    mspW(0x1200 | MspFp)
+    mspRR(4, MspSp, MspFp)
+    if curOff > 0 { mspImm(8, curOff, MspSp) }
+
+    for blk of bStart..bEnd {
+        set64(mspBlkOffs + blk * 8, mcLen)
+        mut id: InstId = blockHead(blk)
+        while id != 0 {
+            mspEmitInst(id)
+            id = instNext(id)
+        }
+    }
+
+    for pi of 0..mspJpCnt {
+        let pOff: i64 = get64(mspJpOff + pi * 8)
+        let tgt: i64 = get64(mspBlkOffs + get64(mspJpTgt + pi * 8) * 8)
+        let base: i64 = get64(mspJpCond + pi * 8)
+        let wOff: i64 = ((tgt - (pOff + 2)) >> 1) & 0x3FF
+        set16(mcText + pOff, base | wOff)
+    }
+}
+
+share fn compileMsp430Module() -> bool {
+    mspInit()
+    mcReset()
+    if irEntryFn < 0 { return false }
+    mspImm(4, 0x2000, MspSp)
+    mspW(0x12B0)
+    let callOff: i64 = mcLen
+    mspW(0)
+    mcAddRel(McRelCall, callOff, irEntryFn)
+    mspW(0xC232)
+    mspW(0x3FFF)
+    for fnId of 0..irFnCount {
+        mspCompileFn(fnId)
+    }
+    return true
+}

@@ -1,0 +1,22 @@
+summon {
+    ./core
+    ./pkg
+    ./registry
+}
+
+fn main() -> ExitCode {
+    extent_init(67108864)
+    runToolsCoreTests()
+    runToolsPkgTests()
+    runToolsRegistryTests()
+
+    put_str("crux-tools: ")
+    put_int(tPass)
+    put_str(" passed, ")
+    put_int(tFail)
+    put_str(" failed\n")
+    if tFail > 0 {
+        return 1
+    }
+    return 0
+}

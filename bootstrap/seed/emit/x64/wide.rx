@@ -1,0 +1,124 @@
+// 1024-bit memory copy, sign/zero widening, and arbitrary bit-width normalization helpers (x86-64).
+
+summon ./enc
+
+// Copy 128 bytes (16 qwords) from [rsi] to [rdi].
+share fn x64EmitCopy128() -> i64 {
+    let start: i64 = emitLen
+    x64MovRcxImm32(16)                                         // mov rcx, 16
+    let loop: i64 = emitLen
+    emitByte(0x4C) emitByte(0x8B) emitByte(0x16)               // mov r10, [rsi]
+    emitByte(0x4C) emitByte(0x89) emitByte(0x17)               // mov [rdi], r10
+    emitByte(0x48) emitByte(0x83) emitByte(0xC6) emitByte(0x08) // add rsi, 8
+    emitByte(0x48) emitByte(0x83) emitByte(0xC7) emitByte(0x08) // add rdi, 8
+    emitByte(0x48) emitByte(0xFF) emitByte(0xC9)               // dec rcx
+    x64JccTo(X64CcNe, loop)
+    x64Ret()
+    return start
+}
+
+// Widen 64-bit RSI into 1024-bit buffer at RDI (sign-extending if RDX != 0).
+share fn x64EmitWiden1024() -> i64 {
+    let start: i64 = emitLen
+    emitByte(0x48) emitByte(0x89) emitByte(0x37)               // mov [rdi], rsi (low limb)
+    x64ZeroRax()                                               // fill = 0
+    emitByte(0x48) emitByte(0x85) emitByte(0xD2)               // test rdx, rdx
+    let skip: i64 = x64Jcc(X64CcEq)
+    emitByte(0x48) emitByte(0x89) emitByte(0xF0)               // mov rax, rsi
+    emitByte(0x48) emitByte(0xC1) emitByte(0xF8) emitByte(0x3F) // sar rax, 63 (sign mask)
+    patchRel32(skip, emitLen)
+    emitByte(0x48) emitByte(0x83) emitByte(0xC7) emitByte(0x08) // add rdi, 8
+    x64MovRcxImm32(15)                                         // mov rcx, 15
+    let loop: i64 = emitLen
+    emitByte(0x48) emitByte(0x89) emitByte(0x07)               // mov [rdi], rax
+    emitByte(0x48) emitByte(0x83) emitByte(0xC7) emitByte(0x08) // add rdi, 8
+    emitByte(0x48) emitByte(0xFF) emitByte(0xC9)               // dec rcx
+    x64JccTo(X64CcNe, loop)
+    x64Ret()
+    return start
+}
+
+// Mask or sign-extend the partial boundary limb at [rdi + r8*8] to r9 low bits.
+fn x64EmitNormPartial() -> i64 {
+    emitByte(0x4A) emitByte(0x8B) emitByte(0x04) emitByte(0xC7) // mov rax, [rdi + r8*8]
+    x64MovRcxImm32(64)                                         // mov rcx, 64
+    emitByte(0x4C) emitByte(0x29) emitByte(0xC9)               // sub rcx, r9 (64 - remBits)
+    emitByte(0x48) emitByte(0xD3) emitByte(0xE0)               // shl rax, cl
+    emitByte(0x48) emitByte(0x85) emitByte(0xD2)               // test rdx, rdx
+    let sgn: i64 = x64Jcc(X64CcNe)
+    emitByte(0x48) emitByte(0xD3) emitByte(0xE8)               // shr rax, cl (unsigned zero-ext)
+    emitByte(0x4A) emitByte(0x89) emitByte(0x04) emitByte(0xC7) // mov [rdi + r8*8], rax
+    x64ZeroRax()                                               // upper fill = 0
+    emitByte(0x49) emitByte(0xFF) emitByte(0xC0)               // inc r8
+    let fill: i64 = x64Jmp()
+
+    patchRel32(sgn, emitLen)
+    emitByte(0x48) emitByte(0xD3) emitByte(0xF8)               // sar rax, cl (signed sign-ext)
+    emitByte(0x4A) emitByte(0x89) emitByte(0x04) emitByte(0xC7) // mov [rdi + r8*8], rax
+    emitByte(0x48) emitByte(0xC1) emitByte(0xF8) emitByte(0x3F) // sar rax, 63 (upper sign fill)
+    emitByte(0x49) emitByte(0xFF) emitByte(0xC0)               // inc r8
+    return fill
+}
+
+// Normalize 1024-bit value at RDI to RSI bits (signed if RDX != 0).
+share fn x64EmitNorm1024() -> i64 {
+    let start: i64 = emitLen
+    emitByte(0x48) emitByte(0x81) emitByte(0xFE) emitU32(1024) // cmp rsi, 1024
+    let doneFull: i64 = x64Jcc(X64CcEq)
+    x64ZeroRax()
+    emitByte(0x48) emitByte(0x85) emitByte(0xF6)               // test rsi, rsi (u0 -> all zero)
+    let nonZero: i64 = x64Jcc(X64CcNe)
+    emitByte(0x4D) emitByte(0x31) emitByte(0xC0)               // xor r8, r8
+    let fill0: i64 = x64Jmp()
+
+    patchRel32(nonZero, emitLen)
+    emitByte(0x49) emitByte(0x89) emitByte(0xF0)               // mov r8, rsi
+    emitByte(0x49) emitByte(0xC1) emitByte(0xE8) emitByte(0x06) // shr r8, 6 (full limb count)
+    emitByte(0x49) emitByte(0x89) emitByte(0xF1)               // mov r9, rsi
+    emitByte(0x49) emitByte(0x83) emitByte(0xE1) emitByte(0x3F) // and r9, 63 (rem bits)
+    emitByte(0x4D) emitByte(0x85) emitByte(0xC9)               // test r9, r9
+    let hasRem: i64 = x64Jcc(X64CcNe)
+
+    emitByte(0x48) emitByte(0x85) emitByte(0xD2)               // test rdx, rdx
+    let fill1: i64 = x64Jcc(X64CcEq)
+    emitByte(0x4A) emitByte(0x8B) emitByte(0x44) emitByte(0xC7) emitByte(0xF8) // mov rax, [rdi + r8*8 - 8]
+    emitByte(0x48) emitByte(0xC1) emitByte(0xF8) emitByte(0x3F) // sar rax, 63 (sign fill)
+    let fill2: i64 = x64Jmp()
+
+    patchRel32(hasRem, emitLen)
+    let fill3: i64 = x64EmitNormPartial()
+
+    let loop: i64 = emitLen
+    patchRel32(fill0, loop)
+    patchRel32(fill1, loop)
+    patchRel32(fill2, loop)
+    patchRel32(fill3, loop)
+    emitByte(0x49) emitByte(0x83) emitByte(0xF8) emitByte(0x10) // cmp r8, 16
+    let doneFill: i64 = x64Jcc(X64CcGe)
+    emitByte(0x4A) emitByte(0x89) emitByte(0x04) emitByte(0xC7) // mov [rdi + r8*8], rax
+    emitByte(0x49) emitByte(0xFF) emitByte(0xC0)               // inc r8
+    x64JmpTo(loop)
+
+    let done: i64 = emitLen
+    patchRel32(doneFull, done)
+    patchRel32(doneFill, done)
+    x64Ret()
+    return start
+}
+
+// Byte-by-byte copy of RDX bytes from [RSI] to [RDI].
+share fn x64EmitCopyBytes() -> i64 {
+    let start: i64 = emitLen
+    emitByte(0x48) emitByte(0x85) emitByte(0xD2)               // test rdx, rdx
+    let done: i64 = x64Jcc(X64CcEq)
+    let loop: i64 = emitLen
+    emitByte(0x8A) emitByte(0x06)                              // mov al, [rsi]
+    emitByte(0x88) emitByte(0x07)                              // mov [rdi], al
+    emitByte(0x48) emitByte(0xFF) emitByte(0xC6)               // inc rsi
+    emitByte(0x48) emitByte(0xFF) emitByte(0xC7)               // inc rdi
+    emitByte(0x48) emitByte(0xFF) emitByte(0xCA)               // dec rdx
+    x64JccTo(X64CcNe, loop)
+    patchRel32(done, emitLen)
+    x64Ret()
+    return start
+}

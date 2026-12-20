@@ -1,0 +1,101 @@
+// 12 built-in mutation attack self-tests for W128 CFG and ELF W^X checks
+
+summon ./cfg
+summon ./elf
+
+share fn w128MakeDiamond(blocks: i64, sigs: i64, holes: i64) -> i64 {
+    mem_zero(holes, 4 * 16)
+    w128HashSemInst(1, 0, 0, 1, 2, 1, 5, -8, 0, 0, sigs + 0)
+    w128HashSemInst(2, 1, 0, 0, 0, 0, 5, -8, 0, 0, sigs + 32)
+    w128HashSemInst(3, 0, 0, 1, 2, 1, 5, -8, 0, 0, sigs + 64)
+    w128HashSemInst(4, 0, 0, 0, 0, 0, 5, 0, 0, 0, sigs + 96)
+
+    w128InitBlock(blocks + 0 * W128_SIZE, 0, 0, 16, W128_FLAG_CFI, -16, 1, 2)
+    w128InitBlock(blocks + 1 * W128_SIZE, 1, 16, 12, 0, 0, 3, W128_NO_SUCC)
+    w128InitBlock(blocks + 2 * W128_SIZE, 2, 28, 12, 0, 0, 3, W128_NO_SUCC)
+    w128InitBlock(blocks + 3 * W128_SIZE, 3, 40, 8, W128_FLAG_EXIT, 16, W128_NO_SUCC, W128_NO_SUCC)
+
+    for i of 0..4 {
+        w128SetSig(blocks + i * W128_SIZE, sigs + i * 32)
+        w128SetHoleHash(blocks + i * W128_SIZE, holes + i * 16)
+    }
+    return 0
+}
+
+share fn w128Run12Attacks() -> i64 {
+    let blocks: i64 = mem_alloc(4 * W128_SIZE)
+    let sigs: i64 = mem_alloc(4 * 32)
+    let holes: i64 = mem_alloc(4 * 16)
+    let badH: i64 = mem_alloc(32)
+    mut caught: i64 = 0
+
+    w128MakeDiamond(blocks, sigs, holes)
+    if w128VerifyCfg(blocks, 4, sigs, holes) != W128_OK { return 0 }
+
+    w128MakeDiamond(blocks, sigs, holes)
+    w128HashSemInst(2, 2, 0, 0, 0, 0, 5, -8, 0, 0, badH)
+    w128SetSig(blocks + 1 * W128_SIZE, badH)
+    if w128VerifyCfg(blocks, 4, sigs, holes) == W128_ERR_SIG_HASH { caught += 1 }
+
+    w128MakeDiamond(blocks, sigs, holes)
+    w128HashSemInst(1, 0, 0, 1, 2, 2, 5, -8, 0, 0, badH)
+    w128SetSig(blocks + 0 * W128_SIZE, badH)
+    if w128VerifyCfg(blocks, 4, sigs, holes) == W128_ERR_SIG_HASH { caught += 1 }
+
+    w128MakeDiamond(blocks, sigs, holes)
+    w128HashSemInst(3, 0, 0, 2, 1, 1, 5, -8, 0, 0, badH)
+    w128SetSig(blocks + 2 * W128_SIZE, badH)
+    if w128VerifyCfg(blocks, 4, sigs, holes) == W128_ERR_SIG_HASH { caught += 1 }
+
+    w128MakeDiamond(blocks, sigs, holes)
+    w128HashSemInst(1, 0, 0, 1, 2, 1, 5, -16, 0, 0, badH)
+    w128SetSig(blocks + 0 * W128_SIZE, badH)
+    if w128VerifyCfg(blocks, 4, sigs, holes) == W128_ERR_SIG_HASH { caught += 1 }
+
+    w128MakeDiamond(blocks, sigs, holes)
+    set32(blocks + 1 * W128_SIZE + 16, -8 & 0xFFFFFFFF)
+    if w128VerifyCfg(blocks, 4, sigs, holes) == W128_ERR_STACK_MERGE { caught += 1 }
+
+    w128MakeDiamond(blocks, sigs, holes)
+    set32(blocks + 1 * W128_SIZE + 16, -8 & 0xFFFFFFFF)
+    set32(blocks + 1 * W128_SIZE + 24, 1)
+    if w128VerifyCfg(blocks, 4, sigs, holes) == W128_ERR_STACK_MERGE { caught += 1 }
+
+    w128MakeDiamond(blocks, sigs, holes)
+    set32(blocks + 3 * W128_SIZE + 16, 8)
+    if w128VerifyCfg(blocks, 4, sigs, holes) == W128_ERR_STACK_EXIT { caught += 1 }
+
+    w128MakeDiamond(blocks, sigs, holes)
+    set32(blocks + 2 * W128_SIZE + 20, 99)
+    if w128VerifyCfg(blocks, 4, sigs, holes) == W128_ERR_SUCC_OOB { caught += 1 }
+
+    w128MakeDiamond(blocks, sigs, holes)
+    set8(blocks + 0 * W128_SIZE + 120, 1)
+    if w128VerifyCfg(blocks, 4, sigs, holes) == W128_ERR_RESERVED { caught += 1 }
+
+    w128MakeDiamond(blocks, sigs, holes)
+    set32(blocks + 0 * W128_SIZE + 12, 0x8000)
+    if w128VerifyCfg(blocks, 4, sigs, holes) == W128_ERR_FLAGS { caught += 1 }
+
+    w128MakeDiamond(blocks, sigs, holes)
+    set8(blocks + 2 * W128_SIZE + 96, 0xAB)
+    if w128VerifyCfg(blocks, 4, sigs, holes) == W128_ERR_HOLE_HASH { caught += 1 }
+
+    let elf: i64 = mem_alloc(512)
+    mem_zero(elf, 512)
+    set8(elf, 0x7F)
+    set8(elf + 1, 'E')
+    set8(elf + 2, 'L')
+    set8(elf + 3, 'F')
+    set8(elf + 4, 2)
+    set8(elf + 5, 1)
+    set16(elf + 18, 62)
+    set64(elf + 32, 64)
+    set16(elf + 54, 56)
+    set16(elf + 56, 2)
+    set32(elf + 64 + 0, 1)
+    set32(elf + 64 + 4, 7)
+    if w128VerifyElfBuf(elf, 512) == W128_ERR_ELF_WX { caught += 1 }
+
+    return caught
+}

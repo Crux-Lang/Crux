@@ -1,0 +1,487 @@
+// JSON-RPC 2.0 Language Server stdio transport, extent-scoped document store, and analysis cache.
+//
+// Memory model:
+//   - Each open document owns its own dedicated `Extent`, freed on `didChange` / `didClose`.
+//   - Compiler analysis runs inside a resettable `lspAnalysisExt` (256 MiB virtual mmap, demand-paged)
+//     and caches results by `(uri, version)` so hover/definition/symbols/completion avoid re-parsing.
+//   - Per-message JSON decoding and wire encoding run inside a resettable `lspReqExt` (16 MiB).
+//
+// LIMITATION: `didChange` currently advertises `textDocumentSync: 1` (full-document sync).
+// Incremental range patches are left for a later pass once workspace-wide multi-file caching lands.
+
+summon ./features
+
+const LspInitBuf: ByteLen      = 65536
+const LspChunk: ByteLen        = 4096
+const LspAnalysisCap: ByteLen  = 268435456
+const LspReqCap: ByteLen       = 16777216
+const LspDocInitCap: i64       = 32
+
+struct LspDoc {
+    uri:     Ptr,
+    uriLen:  ByteLen,
+    text:    Ptr,
+    textLen: ByteLen,
+    version: i64,
+    ext:     Extent
+}
+
+mut docUris: Ptr       = 0
+mut docUriLens: Ptr    = 0
+mut docTexts: Ptr      = 0
+mut docTextLens: Ptr   = 0
+mut docVersions: Ptr   = 0
+mut docExts: Ptr       = 0
+mut docCount: i64      = 0
+mut docCap: i64        = 0
+mut nextDocSeq: i64    = 1
+
+mut lspAnalysisExt: Extent = 0
+mut lspReqExt: Extent      = 0
+mut cacheValid: bool       = false
+mut cacheUri: Ptr          = 0
+mut cacheVer: i64          = -1
+
+fn docAt(idx: i64) -> LspDoc {
+    return LspDoc {
+        uri:     get64(docUris + idx * 8),
+        uriLen:  get64(docUriLens + idx * 8),
+        text:    get64(docTexts + idx * 8),
+        textLen: get64(docTextLens + idx * 8),
+        version: get64(docVersions + idx * 8),
+        ext:     get64(docExts + idx * 8)
+    }
+}
+
+fn docFind(uri: Ptr) -> i64 {
+    for i of 0..docCount {
+        if str_eq(get64(docUris + i * 8), uri) {
+            return i
+        }
+    }
+    return -1
+}
+
+fn growDocCol(oldBuf: Ptr, count: i64, nextCap: i64) -> Ptr {
+    let nextBuf: Ptr = mem_alloc(nextCap * 8)
+    if oldBuf != 0 and count > 0 { mem_copy(nextBuf, oldBuf, count * 8) }
+    return nextBuf
+}
+
+fn ensureDocCapacity() {
+    if docUris != 0 and docCount < docCap { return }
+    let prevExt: Extent = extent_push_active(root_ext_desc)
+    let nextCap: i64 = if docCap == 0 { LspDocInitCap } else { docCap * 2 }
+    docUris     = growDocCol(docUris, docCount, nextCap)
+    docUriLens  = growDocCol(docUriLens, docCount, nextCap)
+    docTexts    = growDocCol(docTexts, docCount, nextCap)
+    docTextLens = growDocCol(docTextLens, docCount, nextCap)
+    docVersions = growDocCol(docVersions, docCount, nextCap)
+    docExts     = growDocCol(docExts, docCount, nextCap)
+    docCap = nextCap
+    extent_pop_active(prevExt)
+}
+
+fn docStore(uri: Ptr, uriLen: ByteLen, text: Ptr, textLen: ByteLen, ver: i64) -> i64 {
+    mut idx: i64 = docFind(uri)
+    if idx < 0 {
+        ensureDocCapacity()
+        idx = docCount
+        docCount += 1
+        set64(docExts + idx * 8, 0)
+    }
+
+    let oldExt: Extent = get64(docExts + idx * 8)
+    if oldExt != 0 { extent_free(oldExt) }
+
+    let docExt: Extent = extent_new(uriLen + textLen + 4096)
+    let savedUri: Ptr = extent_try_alloc(docExt, uriLen + 1)
+    let savedTxt: Ptr = extent_try_alloc(docExt, textLen + 1)
+    if uriLen > 0 { mem_copy(savedUri, uri, uriLen) }
+    set8(savedUri + uriLen, 0)
+    if textLen > 0 { mem_copy(savedTxt, text, textLen) }
+    set8(savedTxt + textLen, 0)
+
+    let effectiveVer: i64 = if ver >= 0 { ver } else { nextDocSeq }
+    nextDocSeq += 1
+
+    set64(docUris + idx * 8, savedUri)
+    set64(docUriLens + idx * 8, uriLen)
+    set64(docTexts + idx * 8, savedTxt)
+    set64(docTextLens + idx * 8, textLen)
+    set64(docVersions + idx * 8, effectiveVer)
+    set64(docExts + idx * 8, docExt)
+    return idx
+}
+
+fn docRemove(uri: Ptr) -> bool {
+    let idx: i64 = docFind(uri)
+    if idx < 0 { return false }
+    let oldExt: Extent = get64(docExts + idx * 8)
+    if oldExt != 0 { extent_free(oldExt) }
+    if cacheValid and cacheUri != 0 and str_eq(cacheUri, uri) {
+        cacheValid = false
+        cacheUri = 0
+        cacheVer = -1
+    }
+    let last: i64 = docCount - 1
+    if idx < last {
+        set64(docUris + idx * 8, get64(docUris + last * 8))
+        set64(docUriLens + idx * 8, get64(docUriLens + last * 8))
+        set64(docTexts + idx * 8, get64(docTexts + last * 8))
+        set64(docTextLens + idx * 8, get64(docTextLens + last * 8))
+        set64(docVersions + idx * 8, get64(docVersions + last * 8))
+        set64(docExts + idx * 8, get64(docExts + last * 8))
+    }
+    docCount = last
+    return true
+}
+
+fn ensureDocAnalyzed(docIdx: i64, force: bool) {
+    let doc: LspDoc = docAt(docIdx)
+    if not force and cacheValid and cacheVer == doc.version and
+       cacheUri != 0 and str_eq(cacheUri, doc.uri) {
+        return
+    }
+
+    let prevExt: Extent = extent_push_active(lspAnalysisExt)
+    extent_reset(lspAnalysisExt)
+    lspAnalyzeDoc(doc.uri, doc.text, doc.textLen)
+
+    cacheUri = mem_alloc(doc.uriLen + 1)
+    if doc.uriLen > 0 { mem_copy(cacheUri, doc.uri, doc.uriLen) }
+    set8(cacheUri + doc.uriLen, 0)
+    cacheVer = doc.version
+    cacheValid = true
+
+    extent_pop_active(prevExt)
+}
+
+fn publishEmptyDiags(uri: Ptr, uriLen: ByteLen) {
+    wireReset()
+    wireOpen()
+    wireStr("\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":")
+    wireOpen()
+    wireStr("\"uri\":")
+    wireJsonStr(uri, uriLen)
+    wireStr(",\"diagnostics\":[]")
+    wireClose()
+    wireClose()
+    wireSend()
+}
+
+fn publishDocState(docIdx: i64) {
+    ensureDocAnalyzed(docIdx, true)
+    let doc: LspDoc = docAt(docIdx)
+
+    wireReset()
+    wireOpen()
+    wireStr("\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":")
+    wireOpen()
+    wireStr("\"uri\":")
+    wireJsonStr(doc.uri, doc.uriLen)
+    wireStr(",\"diagnostics\":[")
+    mut emitted: i64 = 0
+    for i of 0..diagCount() {
+        let rec: DiagRecord = diagAt(i)
+        let loc: DiagLoc = resolveDiagLoc(0, spanOffset(rec.span))
+        let line0: i64 = if loc.line > 0 { loc.line - 1 } else { 0 }
+        let col0: i64  = if loc.col > 0 { loc.col - 1 } else { 0 }
+        let sev: i64   = when rec.severity {
+            DiagSeverity.Warning => { 2 }
+            _                    => { 1 }
+        }
+        wireDiagEntry(
+            emitted == 0, line0, col0, spanLen(rec.span), sev,
+            rec.code, rec.message, rec.hint, rec.symbol, rec.symbolLen
+        )
+        emitted += 1
+    }
+    if capZeroAbiErr {
+        wireDiagEntry(
+            emitted == 0, capZeroAbiLine, 0, 1, 1, "E-OS-002",
+            "raw syscall forbidden inside zero-ABI scope",
+            "use a portable std/rt wrapper instead", 0, 0
+        )
+        emitted += 1
+    }
+    wireStr("]")
+    wireClose()
+    wireClose()
+    wireSend()
+
+    let capLabel: Ptr = formatLspCaps(capMask)
+    wireReset()
+    wireOpen()
+    wireStr("\"jsonrpc\":\"2.0\",\"method\":\"crux/osCapabilities\",\"params\":")
+    wireOpen()
+    wireStr("\"uri\":")
+    wireJsonStr(doc.uri, doc.uriLen)
+    wireStr(",\"mask\":")
+    wireInt(capMask)
+    wireStr(",\"capabilities\":")
+    wireJsonStr(capLabel, str_len(capLabel))
+    wireStr(",\"osCalls\":")
+    wireInt(capOsCalls)
+    wireStr(",\"rawSyscalls\":")
+    wireInt(capRawSyscalls)
+    wireStr(",\"wxChecks\":")
+    wireInt(capWxChecks)
+    wireClose()
+    wireClose()
+    wireSend()
+}
+
+fn sendInitResponse(reqId: i64) {
+    wireReset()
+    wireOpen()
+    wireStr("\"jsonrpc\":\"2.0\",\"id\":")
+    wireInt(reqId)
+    wireStr(",\"result\":")
+    wireOpen()
+    wireStr("\"serverInfo\":")
+    wireOpen()
+    wireStr("\"name\":\"crux-lsp\",\"version\":\"0.1.0\"")
+    wireClose()
+    wireStr(",\"capabilities\":")
+    wireOpen()
+    wireStr("\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,")
+    wireStr("\"documentSymbolProvider\":true,\"documentFormattingProvider\":true,")
+    wireStr("\"codeActionProvider\":true,\"completionProvider\":")
+    wireOpen()
+    wireStr("\"triggerCharacters\":[\".\",\"/\",\"[\",\"_\"]")
+    wireClose()
+    wireStr(",\"semanticTokensProvider\":")
+    wireOpen()
+    wireStr("\"full\":true,\"legend\":")
+    wireOpen()
+    wireStr("\"tokenTypes\":[\"function\",\"struct\",\"enum\",\"variable\",\"parameter\",")
+    wireStr("\"keyword\",\"number\",\"string\",\"comment\",\"operator\",\"type\"],")
+    wireStr("\"tokenModifiers\":[\"declaration\",\"readonly\",\"secret\",\"tainted\",")
+    wireStr("\"unchecked\",\"bakePure\",\"osContract\"]")
+    wireClose()
+    wireClose()
+    wireClose()
+    wireClose()
+    wireClose()
+    wireSend()
+}
+
+fn sendResultPrefix(reqId: i64) {
+    wireReset()
+    wireOpen()
+    wireStr("\"jsonrpc\":\"2.0\",\"id\":")
+    wireInt(reqId)
+    wireStr(",\"result\":")
+}
+
+fn sendMethodNotFound(reqId: i64) {
+    wireReset()
+    wireOpen()
+    wireStr("\"jsonrpc\":\"2.0\",\"id\":")
+    wireInt(reqId)
+    wireStr(",\"error\":")
+    wireOpen()
+    wireStr("\"code\":-32601,\"message\":\"method not found\"")
+    wireClose()
+    wireClose()
+    wireSend()
+}
+
+fn handleCodeAction(reqId: i64, body: Ptr, bodyLen: ByteLen) {
+    let expCode: JsonText  = jsonStr(body, bodyLen, "explainCode", false)
+    let labelStr: JsonText = jsonStr(body, bodyLen, "code", false)
+    mut code: Ptr = expCode.ptr
+    mut clen: ByteLen = expCode.len
+    if code == 0 and labelStr.ptr != 0 {
+        code = labelStr.ptr
+        clen = labelStr.len
+    }
+    sendResultPrefix(reqId)
+    wireByte('[')
+    if code != 0 {
+        let label: Ptr = if labelStr.ptr != 0 and labelStr.len > 0 and not str_eq(labelStr.ptr, code) {
+            labelStr.ptr
+        } else {
+            diagFriendlyLabel(code)
+        }
+        let titleSb: Ptr = sbNew(64)
+        sbPushCstr(titleSb, "How to fix (")
+        sbPushCstr(titleSb, label)
+        sbPushByte(titleSb, ')')
+        wireOpen()
+        wireStr("\"title\":")
+        wireJsonStr(sbPtr(titleSb), sbLen(titleSb))
+        wireStr(",\"kind\":\"quickfix\",\"command\":")
+        wireOpen()
+        wireStr("\"title\":\"How to fix\",\"command\":\"crux.explainError\",\"arguments\":[")
+        wireJsonStr(code, clen)
+        wireStr("]")
+        wireClose()
+        wireClose()
+    }
+    wireByte(']')
+    wireClose()
+    wireSend()
+}
+
+fn handleDocRequest(method: Ptr, reqId: i64, uri: JsonText, body: Ptr, bodyLen: ByteLen) -> bool {
+    let idx: i64 = docFind(uri.ptr)
+    if idx < 0 { return false }
+    let doc: LspDoc = docAt(idx)
+
+    if str_eq(method, "textDocument/formatting") {
+        sendResultPrefix(reqId)
+        wireFormatEdits(doc.text, doc.textLen)
+        wireClose()
+        wireSend()
+        return true
+    }
+    if str_eq(method, "textDocument/semanticTokens/full") {
+        sendResultPrefix(reqId)
+        wireSemanticTokens(doc.text, doc.textLen)
+        wireClose()
+        wireSend()
+        return true
+    }
+
+    ensureDocAnalyzed(idx, false)
+
+    if str_eq(method, "textDocument/documentSymbol") {
+        sendResultPrefix(reqId)
+        wireDocumentSymbols()
+        wireClose()
+        wireSend()
+        return true
+    }
+    if str_eq(method, "textDocument/hover") {
+        let line: i64 = jsonInt(body, bodyLen, "line", false, 0)
+        let col: i64  = jsonInt(body, bodyLen, "character", false, 0)
+        sendResultPrefix(reqId)
+        wireHover(doc.text, doc.textLen, line, col)
+        wireClose()
+        wireSend()
+        return true
+    }
+    if str_eq(method, "textDocument/definition") {
+        let line: i64 = jsonInt(body, bodyLen, "line", false, 0)
+        let col: i64  = jsonInt(body, bodyLen, "character", false, 0)
+        sendResultPrefix(reqId)
+        wireDefinition(uri.ptr, uri.len, doc.text, doc.textLen, line, col)
+        wireClose()
+        wireSend()
+        return true
+    }
+    if str_eq(method, "textDocument/completion") {
+        sendResultPrefix(reqId)
+        wireCompletion()
+        wireClose()
+        wireSend()
+        return true
+    }
+    return false
+}
+
+fn handleMessage(body: Ptr, bodyLen: ByteLen) -> bool {
+    let method: JsonText = jsonStr(body, bodyLen, "method", true)
+    let reqId: i64       = jsonInt(body, bodyLen, "id", true, -1)
+    if method.ptr == 0 { return false }
+
+    if str_eq(method.ptr, "initialize") {
+        sendInitResponse(reqId)
+        return false
+    }
+    if str_eq(method.ptr, "initialized") { return false }
+    if str_eq(method.ptr, "shutdown") {
+        sendResultPrefix(reqId)
+        wireStr("null")
+        wireClose()
+        wireSend()
+        return false
+    }
+    if str_eq(method.ptr, "exit") { return true }
+
+    let uri: JsonText = jsonStr(body, bodyLen, "uri", false)
+    if str_eq(method.ptr, "textDocument/didOpen") or str_eq(method.ptr, "textDocument/didChange") {
+        let text: JsonText = jsonStr(body, bodyLen, "text", false)
+        let ver: i64 = jsonInt(body, bodyLen, "version", false, -1)
+        if uri.ptr != 0 and text.ptr != 0 {
+            publishDocState(docStore(uri.ptr, uri.len, text.ptr, text.len, ver))
+        }
+        return false
+    }
+    if str_eq(method.ptr, "textDocument/didClose") {
+        if uri.ptr != 0 {
+            docRemove(uri.ptr)
+            publishEmptyDiags(uri.ptr, uri.len)
+        }
+        return false
+    }
+    if str_eq(method.ptr, "textDocument/didSave") { return false }
+    if str_eq(method.ptr, "textDocument/codeAction") {
+        handleCodeAction(reqId, body, bodyLen)
+        return false
+    }
+    if uri.ptr != 0 and handleDocRequest(method.ptr, reqId, uri, body, bodyLen) {
+        return false
+    }
+    if reqId >= 0 { sendMethodNotFound(reqId) }
+    return false
+}
+
+share fn cmdLsp() -> ExitCode {
+    lspInitPermanentPools()
+    lspAnalysisExt = extent_new(LspAnalysisCap)
+    lspReqExt = extent_new(LspReqCap)
+
+    mut cap: ByteLen = LspInitBuf
+    mut bufExt: Extent = extent_new(cap + 4096)
+    mut buf: Ptr = extent_try_alloc(bufExt, cap)
+    mut len: ByteLen = 0
+    let chunk: Ptr = mem_alloc(LspChunk)
+
+    while true {
+        while len > 0 {
+            let frame: RpcFrame = readFrame(buf, len)
+            if frame.status == -1 { break }
+            if frame.status <= 0 {
+                len = 0
+                break
+            }
+            let prevExt: Extent = extent_push_active(lspReqExt)
+            extent_reset(lspReqExt)
+            let quit: bool = handleMessage(frame.body, frame.bodyLen)
+            extent_pop_active(prevExt)
+
+            let rem: ByteLen = len - frame.status
+            if rem > 0 { mem_copy(buf, buf + frame.status, rem) }
+            len = rem
+            if quit {
+                extent_free(bufExt)
+                extent_free(lspReqExt)
+                extent_free(lspAnalysisExt)
+                return ExitOk
+            }
+        }
+        let got: ByteLen = os_read(0, chunk, LspChunk)
+        if got <= 0 {
+            extent_free(bufExt)
+            extent_free(lspReqExt)
+            extent_free(lspAnalysisExt)
+            return ExitOk
+        }
+        if len + got + 1 > cap {
+            let nextCap: ByteLen = (len + got + 1) * 2
+            let nextExt: Extent = extent_new(nextCap + 4096)
+            let nextBuf: Ptr = extent_try_alloc(nextExt, nextCap)
+            if len > 0 { mem_copy(nextBuf, buf, len) }
+            extent_free(bufExt)
+            bufExt = nextExt
+            buf = nextBuf
+            cap = nextCap
+        }
+        mem_copy(buf + len, chunk, got)
+        len += got
+    }
+    return ExitOk
+}

@@ -1,0 +1,253 @@
+summon core/bytes
+
+const ShaMask32: i64 = 0xFFFFFFFF
+
+fn shaIv(i: i64) -> i64 {
+    when i {
+        0 => { return 0x6A09E667 },
+        1 => { return 0xBB67AE85 },
+        2 => { return 0x3C6EF372 },
+        3 => { return 0xA54FF53A },
+        4 => { return 0x510E527F },
+        5 => { return 0x9B05688C },
+        6 => { return 0x1F83D9AB },
+        _ => { return 0x5BE0CD19 },
+    }
+    return 0
+}
+
+// Round constants 0..15
+fn shaConst0To15(i: i64) -> i64 {
+    when i {
+        0  => { return 0x428A2F98 }, 1  => { return 0x71374491 },
+        2  => { return 0xB5C0FBCF }, 3  => { return 0xE9B5DBA5 },
+        4  => { return 0x3956C25B }, 5  => { return 0x59F111F1 },
+        6  => { return 0x923F82A4 }, 7  => { return 0xAB1C5ED5 },
+        8  => { return 0xD807AA98 }, 9  => { return 0x12835B01 },
+        10 => { return 0x243185BE }, 11 => { return 0x550C7DC3 },
+        12 => { return 0x72BE5D74 }, 13 => { return 0x80DEB1FE },
+        14 => { return 0x9BDC06A7 }, _  => { return 0xC19BF174 },
+    }
+    return 0
+}
+
+// Round constants 16..31
+fn shaConst16To31(i: i64) -> i64 {
+    when i {
+        16 => { return 0xE49B69C1 }, 17 => { return 0xEFBE4786 },
+        18 => { return 0x0FC19DC6 }, 19 => { return 0x240CA1CC },
+        20 => { return 0x2DE92C6F }, 21 => { return 0x4A7484AA },
+        22 => { return 0x5CB0A9DC }, 23 => { return 0x76F988DA },
+        24 => { return 0x983E5152 }, 25 => { return 0xA831C66D },
+        26 => { return 0xB00327C8 }, 27 => { return 0xBF597FC7 },
+        28 => { return 0xC6E00BF3 }, 29 => { return 0xD5A79147 },
+        30 => { return 0x06CA6351 }, _  => { return 0x14292967 },
+    }
+    return 0
+}
+
+// Round constants 32..47
+fn shaConst32To47(i: i64) -> i64 {
+    when i {
+        32 => { return 0x27B70A85 }, 33 => { return 0x2E1B2138 },
+        34 => { return 0x4D2C6DFC }, 35 => { return 0x53380D13 },
+        36 => { return 0x650A7354 }, 37 => { return 0x766A0ABB },
+        38 => { return 0x81C2C92E }, 39 => { return 0x92722C85 },
+        40 => { return 0xA2BFE8A1 }, 41 => { return 0xA81A664B },
+        42 => { return 0xC24B8B70 }, 43 => { return 0xC76C51A3 },
+        44 => { return 0xD192E819 }, 45 => { return 0xD6990624 },
+        46 => { return 0xF40E3585 }, _  => { return 0x106AA070 },
+    }
+    return 0
+}
+
+// Round constants 48..63
+fn shaConst48To63(i: i64) -> i64 {
+    when i {
+        48 => { return 0x19A4C116 }, 49 => { return 0x1E376C08 },
+        50 => { return 0x2748774C }, 51 => { return 0x34B0BCB5 },
+        52 => { return 0x391C0CB3 }, 53 => { return 0x4ED8AA4A },
+        54 => { return 0x5B9CCA4F }, 55 => { return 0x682E6FF3 },
+        56 => { return 0x748F82EE }, 57 => { return 0x78A5636F },
+        58 => { return 0x84C87814 }, 59 => { return 0x8CC70208 },
+        60 => { return 0x90BEFFFA }, 61 => { return 0xA4506CEB },
+        62 => { return 0xBEF9A3F7 }, _  => { return 0xC67178F2 },
+    }
+    return 0
+}
+
+fn shaRoundConst(i: i64) -> i64 {
+    if i < 16 { return shaConst0To15(i) }
+    if i < 32 { return shaConst16To31(i) }
+    if i < 48 { return shaConst32To47(i) }
+    return shaConst48To63(i)
+}
+
+fn shaRotr(v: i64, n: i64) -> i64 {
+    let x: i64 = v & ShaMask32
+    return ((x >> n) | (x << (32 - n))) & ShaMask32
+}
+
+// Message schedule small sigma 0
+fn shaSmallSigma0(x: i64) -> i64 {
+    return shaRotr(x, 7) ^ shaRotr(x, 18) ^ (x >> 3)
+}
+
+// Message schedule small sigma 1
+fn shaSmallSigma1(x: i64) -> i64 {
+    return shaRotr(x, 17) ^ shaRotr(x, 19) ^ (x >> 10)
+}
+
+// Compression big sigma 0
+fn shaBigSigma0(x: i64) -> i64 {
+    return shaRotr(x, 2) ^ shaRotr(x, 13) ^ shaRotr(x, 22)
+}
+
+// Compression big sigma 1
+fn shaBigSigma1(x: i64) -> i64 {
+    return shaRotr(x, 6) ^ shaRotr(x, 11) ^ shaRotr(x, 25)
+}
+
+// Bitwise choose function
+fn shaChoose(e: i64, f: i64, g: i64) -> i64 {
+    return (e & f) ^ ((ShaMask32 ^ e) & g)
+}
+
+// Bitwise majority function
+fn shaMajority(a: i64, b: i64, c: i64) -> i64 {
+    return (a & b) ^ (a & c) ^ (b & c)
+}
+
+// Read big-endian 32-bit word
+share fn s256_get32be(p: Ptr) -> i64 {
+    return (get8(p) << 24) | (get8(p + 1) << 16) | (get8(p + 2) << 8) | get8(p + 3)
+}
+
+// Write big-endian 32-bit word
+share fn s256_set32be(p: Ptr, v: i64) -> i64 {
+    set8(p + 0, (v >> 24) & 255)
+    set8(p + 1, (v >> 16) & 255)
+    set8(p + 2, (v >> 8) & 255)
+    set8(p + 3, v & 255)
+    return 0
+}
+
+// Load 16 big-endian input words
+fn shaLoadBlockWords(w: Ptr, blk: Ptr) -> i64 {
+    for i of 0..16 {
+        set64(w + i * 8, s256_get32be(blk + i * 4))
+    }
+    return 0
+}
+
+fn shaExpandSchedule(w: Ptr, blk: Ptr) -> i64 {
+    shaLoadBlockWords(w, blk)
+    for i of 16..64 {
+        let s0: i64 = shaSmallSigma0(get64(w + (i - 15) * 8) & ShaMask32)
+        let s1: i64 = shaSmallSigma1(get64(w + (i - 2) * 8) & ShaMask32)
+        let v: i64 = (get64(w + (i - 16) * 8) + s0 + get64(w + (i - 7) * 8) + s1) & ShaMask32
+        set64(w + i * 8, v)
+    }
+    return 0
+}
+
+fn shaAddState(h: Ptr, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, hh: i64) -> i64 {
+    set64(h + 0, (get64(h + 0) + a) & ShaMask32)
+    set64(h + 8, (get64(h + 8) + b) & ShaMask32)
+    set64(h + 16, (get64(h + 16) + c) & ShaMask32)
+    set64(h + 24, (get64(h + 24) + d) & ShaMask32)
+    set64(h + 32, (get64(h + 32) + e) & ShaMask32)
+    set64(h + 40, (get64(h + 40) + f) & ShaMask32)
+    set64(h + 48, (get64(h + 48) + g) & ShaMask32)
+    set64(h + 56, (get64(h + 56) + hh) & ShaMask32)
+    return 0
+}
+
+fn shaCompressState(h: Ptr, w: Ptr) -> i64 {
+    mut a: i64 = get64(h + 0)
+    mut b: i64 = get64(h + 8)
+    mut c: i64 = get64(h + 16)
+    mut d: i64 = get64(h + 24)
+    mut e: i64 = get64(h + 32)
+    mut f: i64 = get64(h + 40)
+    mut g: i64 = get64(h + 48)
+    mut hh: i64 = get64(h + 56)
+
+    for i of 0..64 {
+        let t1: i64 = (hh + shaBigSigma1(e) + shaChoose(e, f, g) + shaRoundConst(i) + get64(w + i * 8)) & ShaMask32
+        let t2: i64 = (shaBigSigma0(a) + shaMajority(a, b, c)) & ShaMask32
+        hh = g
+        g = f
+        f = e
+        e = (d + t1) & ShaMask32
+        d = c
+        c = b
+        b = a
+        a = (t1 + t2) & ShaMask32
+    }
+    return shaAddState(h, a, b, c, d, e, f, g, hh)
+}
+
+fn shaCompressBlock(h: Ptr, w: Ptr, blk: Ptr) -> i64 {
+    shaExpandSchedule(w, blk)
+    return shaCompressState(h, w)
+}
+
+fn shaInitState(h: Ptr) -> i64 {
+    for i of 0..8 {
+        set64(h + i * 8, shaIv(i))
+    }
+    return 0
+}
+
+// Pad tail bytes, append length, and compress
+fn shaFinishFinal(h: Ptr, w: Ptr, blk: Ptr, tail: Ptr, rem: ByteLen, totalLen: ByteLen) -> i64 {
+    mem_zero(blk, 64)
+    if rem > 0 { mem_copy(blk, tail, rem) }
+    set8(blk + rem, 0x80)
+    if rem >= 56 {
+        shaCompressBlock(h, w, blk)
+        mem_zero(blk, 64)
+    }
+    let bits: i64 = totalLen * 8
+    s256_set32be(blk + 56, (bits >> 32) & ShaMask32)
+    s256_set32be(blk + 60, bits & ShaMask32)
+    return shaCompressBlock(h, w, blk)
+}
+
+// Serialize 8-word state as big-endian bytes
+fn shaWriteDigest(h: Ptr, out32: Ptr) -> i64 {
+    for i of 0..8 {
+        s256_set32be(out32 + i * 4, get64(h + i * 8))
+    }
+    return 0
+}
+
+share fn sha256_hash(data: Ptr, len: ByteLen, out32: Ptr) -> i64 {
+    if len < 0 { return -1 }
+    with secret extent scratch(cap: 4096) {
+        let prev: Extent = extent_push_active(release_secret(scratch))
+        after { extent_pop_active(prev) }
+
+        let h: Ptr = mem_alloc(64)
+        let w: Ptr = mem_alloc(512)
+        let blk: Ptr = mem_alloc(64)
+        shaInitState(h)
+
+        mut pos: ByteLen = 0
+        while pos + 64 <= len {
+            shaCompressBlock(h, w, data + pos)
+            pos += 64
+        }
+        shaFinishFinal(h, w, blk, data + pos, len - pos, len)
+        shaWriteDigest(h, out32)
+    }
+    return 0
+}
+
+share fn sha256_hex(data: Ptr, len: ByteLen, out65: Ptr) -> i64 {
+    let digest: Ptr = mem_alloc(32)
+    sha256_hash(data, len, digest)
+    bytes_to_hex(digest, 32, out65)
+    return 0
+}

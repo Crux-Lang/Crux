@@ -1,0 +1,194 @@
+summon ./plate
+summon ./parse
+
+fn resetParser(src: Ptr, len: ByteLen) -> i64 {
+    rxdSrc = src
+    rxdLen = len
+    rxdPos = 0
+    rxdErr = RxdOk
+    rxdPeakDepth = 1
+    rxdOutLen = 0
+    rxdNodeCap = NodePoolCap
+    rxdNodes = mem_alloc(rxdNodeCap * NodeSize)
+    rxdNodeCount = 1
+    return 0
+}
+
+fn measureNode(idx: i64, off: i64) -> i64 {
+    let nd: Ptr = rxdNodePtr(idx)
+    let kind: i64 = get64(nd + NodeKind)
+    mut pos: i64 = off
+    when kind {
+        RxdKind.Str => {
+            let slen: i64 = get64(nd + NodeLen)
+            if slen > RxdInlineMaxLen { pos += slen }
+        }
+        RxdKind.Blob => {
+            pos += get64(nd + NodeLen)
+        }
+        RxdKind.Array => {
+            pos = rxdAlign(pos, 8) + get64(nd + NodeLen) * RxdSlotSize
+            mut child: i64 = get64(nd + NodeFirst)
+            while child != 0 {
+                pos = measureNode(child, pos)
+                child = get64(rxdNodePtr(child) + NodeNext)
+            }
+        }
+        RxdKind.Shape => {
+            pos = rxdAlign(pos, 8) + get64(nd + NodeLen) * RxdPairSize
+            mut child: i64 = get64(nd + NodeFirst)
+            while child != 0 {
+                let klen: i64 = get64(rxdNodePtr(child) + NodeKeyLen)
+                if klen > RxdInlineMaxLen { pos += klen }
+                pos = measureNode(child, pos)
+                child = get64(rxdNodePtr(child) + NodeNext)
+            }
+        }
+        _ => {}
+    }
+    return pos
+}
+
+fn measureRootFields(root: i64, start: i64) -> i64 {
+    mut end: i64 = start
+    mut child: i64 = get64(rxdNodePtr(root) + NodeFirst)
+    while child != 0 {
+        let klen: i64 = get64(rxdNodePtr(child) + NodeKeyLen)
+        if klen > RxdInlineMaxLen { end += klen }
+        end = measureNode(child, end)
+        child = get64(rxdNodePtr(child) + NodeNext)
+    }
+    return end
+}
+
+fn copyArenaBytes(src: Ptr, len: ByteLen) -> i64 {
+    let off: i64 = rxdArenaPos
+    if len > 0 { mem_copy(rxdPlate + off, src, len) }
+    rxdArenaPos = off + len
+    return off
+}
+
+fn emitArraySlot(dst: Ptr, nd: Ptr) -> i64 {
+    let count: i64 = get64(nd + NodeLen)
+    let tab: i64 = rxdAlign(rxdArenaPos, 8)
+    rxdArenaPos = tab + count * RxdSlotSize
+    storeSlot(dst, RxdKind.Array, 0, tab, count)
+
+    mut child: i64 = get64(nd + NodeFirst)
+    mut idx: i64 = 0
+    while child != 0 {
+        emitSlot(rxdPlate + tab + idx * RxdSlotSize, child)
+        idx += 1
+        child = get64(rxdNodePtr(child) + NodeNext)
+    }
+    return 0
+}
+
+fn emitShapeSlot(dst: Ptr, nd: Ptr) -> i64 {
+    let count: i64 = get64(nd + NodeLen)
+    let tab: i64 = rxdAlign(rxdArenaPos, 8)
+    rxdArenaPos = tab + count * RxdPairSize
+    storeSlot(dst, RxdKind.Shape, 0, tab, count)
+
+    mut child: i64 = get64(nd + NodeFirst)
+    mut idx: i64 = 0
+    while child != 0 {
+        let cnd: Ptr = rxdNodePtr(child)
+        let kptr: Ptr = get64(cnd + NodeKeyPtr)
+        let klen: ByteLen = get64(cnd + NodeKeyLen)
+        let pair: Ptr = rxdPlate + tab + idx * RxdPairSize
+        if klen <= RxdInlineMaxLen {
+            storeInlineStr(pair, kptr, klen)
+        } else {
+            let koff: i64 = copyArenaBytes(kptr, klen)
+            storeSlot(pair, RxdKind.Str, 0, koff, klen)
+        }
+        emitSlot(pair + RxdSlotSize, child)
+        idx += 1
+        child = get64(cnd + NodeNext)
+    }
+    return 0
+}
+
+fn emitSlot(dst: Ptr, idx: i64) -> i64 {
+    let nd: Ptr = rxdNodePtr(idx)
+    let kind: i64 = get64(nd + NodeKind)
+    when kind {
+        RxdKind.None | RxdKind.Bool | RxdKind.I64 | RxdKind.U64 => {
+            storeSlot(dst, kind, 0, 0, get64(nd + NodeVal))
+        }
+        RxdKind.Str => {
+            let len: ByteLen = get64(nd + NodeLen)
+            let ptr: Ptr = get64(nd + NodeVal)
+            if len <= RxdInlineMaxLen {
+                storeInlineStr(dst, ptr, len)
+            } else {
+                let off: i64 = copyArenaBytes(ptr, len)
+                storeSlot(dst, RxdKind.Str, 0, off, len)
+            }
+        }
+        RxdKind.Blob => {
+            let len: ByteLen = get64(nd + NodeLen)
+            let off: i64 = copyArenaBytes(get64(nd + NodeVal), len)
+            storeSlot(dst, RxdKind.Blob, 0, off, len)
+        }
+        RxdKind.Array => { emitArraySlot(dst, nd) }
+        RxdKind.Shape => { emitShapeSlot(dst, nd) }
+        _ => {}
+    }
+    return 0
+}
+
+fn emitRootFields(root: i64) -> i64 {
+    mut child: i64 = get64(rxdNodePtr(root) + NodeFirst)
+    mut idx: i64 = 0
+    while child != 0 {
+        let cnd: Ptr = rxdNodePtr(child)
+        let kptr: Ptr = get64(cnd + NodeKeyPtr)
+        let klen: ByteLen = get64(cnd + NodeKeyLen)
+        let pair: Ptr = rxdPlate + RxdHeaderSize + idx * RxdPairSize
+        if klen <= RxdInlineMaxLen {
+            storeInlineStr(pair, kptr, klen)
+        } else {
+            let koff: i64 = copyArenaBytes(kptr, klen)
+            storeSlot(pair, RxdKind.Str, 0, koff, klen)
+        }
+        emitSlot(pair + RxdSlotSize, child)
+        idx += 1
+        child = get64(cnd + NodeNext)
+    }
+    return 0
+}
+
+// Parse RXD text and emit BLAKE3-sealed binary plate
+share fn compileRxdText(src: Ptr, len: ByteLen) -> RxdPlate {
+    resetParser(src, len)
+    skipSpaces()
+    if rxdErr != RxdOk { return 0 }
+    if rxdPos >= rxdLen { return rxdFail(RxdErrEmpty) }
+
+    let root: i64 = parseShape(1, false)
+    if rxdErr != RxdOk { return 0 }
+    let fields: i64 = get64(rxdNodePtr(root) + NodeLen)
+    if fields <= 0 { return rxdFail(RxdErrEmpty) }
+
+    let slots: i64 = fields * 2
+    let arena: i64 = rxdAlign(RxdHeaderSize + slots * RxdSlotSize, 64)
+    let end: i64 = measureRootFields(root, arena)
+    let trailer: i64 = rxdAlign(end, 64)
+    let size: ByteLen = trailer + RxdTrailerSize
+
+    rxdPlate = mem_alloc(size)
+    mem_zero(rxdPlate, size)
+    rxdArenaPos = arena
+
+    writePlateHeader(rxdPlate, size, slots, rxdPeakDepth, 0, arena, trailer)
+    emitRootFields(root)
+    blake3_hash(rxdPlate, trailer, rxdPlate + trailer)
+    rxdOutLen = size
+    return rxdPlate
+}
+
+share fn rxdLastErr() -> i64 {
+    return rxdErr
+}

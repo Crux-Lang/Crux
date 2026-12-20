@@ -1,0 +1,207 @@
+summon opt/analysis/loops
+summon opt/cost
+
+const MaxLiveInsts: i64 = 262144
+const MaxLiveBlks: i64  = 8192
+const MaxLiveCalls: i64 = 4096
+
+share mut liveUseCount: Ptr  = 0
+share mut liveUseWeight: Ptr = 0
+share mut liveDefPos: Ptr    = 0
+share mut liveLastUse: Ptr   = 0
+share mut liveCrossCall: Ptr = 0
+share mut liveBlkPress: Ptr  = 0
+share mut liveBlkStart: Ptr  = 0
+share mut liveBlkEnd: Ptr    = 0
+share mut liveTotalPos: i64  = 0
+
+// Lazily allocate reusable liveness arrays
+fn ensureLiveTables() {
+    if liveUseCount != 0 { return }
+    liveUseCount = mem_alloc(MaxLiveInsts * 4)
+    liveUseWeight = mem_alloc(MaxLiveInsts * 8)
+    liveDefPos = mem_alloc(MaxLiveInsts * 4)
+    liveLastUse = mem_alloc(MaxLiveInsts * 4)
+    liveCrossCall = mem_alloc(MaxLiveInsts)
+    liveBlkPress = mem_alloc(MaxLiveBlks * 4)
+    liveBlkStart = mem_alloc(MaxLiveBlks * 4)
+    liveBlkEnd = mem_alloc(MaxLiveBlks * 4)
+}
+
+fn recordLiveUse(ref: SsaRef, pos: i64, weight: i64) {
+    if refTag(ref) != RefTagInst { return }
+    let id: InstId = refIdx(ref)
+    if id <= 0 or id >= MaxLiveInsts { return }
+    set32(liveUseCount + id * 4, get32(liveUseCount + id * 4) + 1)
+    set64(liveUseWeight + id * 8, get64(liveUseWeight + id * 8) + weight)
+    if pos > get32(liveLastUse + id * 4) { set32(liveLastUse + id * 4, pos) }
+}
+
+fn extendLoopLiveness(start: BlockId) {
+    for lid of 0..loopCount {
+        let hdrRel: i64 = loopHeader(lid) - start
+        let hdrStart: i64 = get32(liveBlkStart + hdrRel * 4)
+        mut loopEnd: i64 = hdrStart
+        let count: i64 = loopBlockCount(lid)
+        for k of 0..count {
+            let blkEnd: i64 = get32(liveBlkEnd + (loopBlockAt(lid, k) - start) * 4)
+            if blkEnd > loopEnd { loopEnd = blkEnd }
+        }
+        for ri of 0..domRpoCount {
+            let blk: BlockId = start + domRpoAt(ri)
+            mut id: InstId = blockHead(blk)
+            while id != 0 {
+                if id < MaxLiveInsts {
+                    let defPos: i64 = get32(liveDefPos + id * 4)
+                    let lastUse: i64 = get32(liveLastUse + id * 4)
+                    if defPos < hdrStart and lastUse >= hdrStart and lastUse < loopEnd {
+                        set32(liveLastUse + id * 4, loopEnd)
+                    }
+                }
+                id = instNext(id)
+            }
+        }
+    }
+}
+
+// Sweep interval endpoints to compute per-block peak register pressure and call crossings
+fn computePressureAndCalls(start: BlockId, callPos: Ptr, callCount: i64) {
+    let diff: Ptr = mem_alloc((liveTotalPos + 2) * 4)
+    mem_zero(diff, (liveTotalPos + 2) * 4)
+    for ri of 0..domRpoCount {
+        let blk: BlockId = start + domRpoAt(ri)
+        mut id: InstId = blockHead(blk)
+        while id != 0 {
+            let op: i64 = instOp(id)
+            let needsReg: bool = op != OpNop and op != OpIConst and op != OpFConst and
+                op != OpSConst and op != OpGAddr and op != OpFAddr and op != OpAlloca and op != OpCopy
+            if id < MaxLiveInsts and get32(liveUseCount + id * 4) > 0 {
+                let defPos: i64 = get32(liveDefPos + id * 4)
+                let lastUse: i64 = get32(liveLastUse + id * 4)
+                for ci of 0..callCount {
+                    let cp: i64 = get32(callPos + ci * 4)
+                    if defPos < cp and lastUse > cp {
+                        set8(liveCrossCall + id, 1)
+                        break
+                    }
+                }
+                if needsReg {
+                    if defPos >= 0 and defPos < liveTotalPos {
+                        set32(diff + defPos * 4, get32(diff + defPos * 4) + 1)
+                    }
+                    if lastUse > defPos and lastUse <= liveTotalPos {
+                        set32(diff + lastUse * 4, get32(diff + lastUse * 4) - 1)
+                    } else if defPos + 1 <= liveTotalPos {
+                        set32(diff + (defPos + 1) * 4, get32(diff + (defPos + 1) * 4) - 1)
+                    }
+                }
+            }
+            id = instNext(id)
+        }
+    }
+
+    mut liveNow: i64 = 0
+    for ri of 0..domRpoCount {
+        let rel: i64 = domRpoAt(ri)
+        let sPos: i64 = get32(liveBlkStart + rel * 4)
+        let ePos: i64 = get32(liveBlkEnd + rel * 4)
+        mut peak: i64 = 0
+        for p of sPos..(ePos + 1) {
+            let raw: i64 = get32(diff + p * 4)
+            let delta: i64 = if raw >= 2147483648 { raw - 4294967296 } else { raw }
+            liveNow += delta
+            if liveNow > peak { peak = liveNow }
+        }
+        set32(liveBlkPress + rel * 4, peak)
+    }
+}
+
+share fn analyzeLiveness(fnId: FnId) -> i64 {
+    ensureLiveTables()
+    analyzeLoops(fnId)
+    let start: BlockId = domBlkStart
+    let count: i64 = domBlkCount
+    if count <= 0 or count > MaxLiveBlks { return 0 }
+
+    mut curPos: i64 = 1
+    let callPos: Ptr = mem_alloc(MaxLiveCalls * 4)
+    mut callCount: i64 = 0
+    for ri of 0..domRpoCount {
+        let rel: i64 = domRpoAt(ri)
+        let blk: BlockId = start + rel
+        set32(liveBlkStart + rel * 4, curPos)
+        set32(liveBlkPress + rel * 4, 0)
+        mut id: InstId = blockHead(blk)
+        while id != 0 {
+            if id < MaxLiveInsts {
+                set32(liveUseCount + id * 4, 0)
+                set64(liveUseWeight + id * 8, 0)
+                set32(liveDefPos + id * 4, curPos)
+                set32(liveLastUse + id * 4, curPos)
+                set8(liveCrossCall + id, 0)
+            }
+            let op: i64 = instOp(id)
+            if (op == OpCall or op == OpICall or op == OpSyscall or isSpawnOp(op)) and callCount < MaxLiveCalls {
+                set32(callPos + callCount * 4, curPos)
+                callCount += 1
+            }
+            curPos += 1
+            id = instNext(id)
+        }
+        set32(liveBlkEnd + rel * 4, curPos - 1)
+    }
+    liveTotalPos = curPos
+
+    for ri of 0..domRpoCount {
+        let rel: i64 = domRpoAt(ri)
+        let blk: BlockId = start + rel
+        let weight: i64 = blockExecWeight(loopDepthOf(blk))
+        mut pos: i64 = get32(liveBlkStart + rel * 4)
+        mut id: InstId = blockHead(blk)
+        while id != 0 {
+            let op: i64 = instOp(id)
+            if op == OpCall or op == OpICall or op == OpSyscall {
+                let off: i64 = instA(id)
+                let argc: i64 = instB(id)
+                for k of 0..argc { recordLiveUse(irArgAt(off, k), pos, weight) }
+                if op == OpICall { recordLiveUse(instC(id), pos, weight) }
+            } else if op == OpPhi {
+                let off: i64 = instA(id)
+                let pairs: i64 = instB(id)
+                for k of 0..pairs {
+                    let predRel: i64 = irArgAt(off, k * 2) - start
+                    let usePos: i64 = if predRel >= 0 and
+                        predRel < count { get32(liveBlkEnd + predRel * 4) } else { pos }
+                    recordLiveUse(irArgAt(off, k * 2 + 1), usePos, weight)
+                }
+            } else if op == OpBr {
+                recordLiveUse(instA(id), pos, weight)
+            } else if op != OpNop and op != OpJmp {
+                recordLiveUse(instA(id), pos, weight)
+                recordLiveUse(instB(id), pos, weight)
+                recordLiveUse(instC(id), pos, weight)
+            }
+            pos += 1
+            id = instNext(id)
+        }
+    }
+
+    extendLoopLiveness(start)
+    computePressureAndCalls(start, callPos, callCount)
+    return liveTotalPos
+}
+
+// Liveness query helpers
+share fn blockPressure(blk: BlockId) -> i64 {
+    let rel: i64 = blk - domBlkStart
+    if rel < 0 or rel >= domBlkCount { return 0 }
+    return get32(liveBlkPress + rel * 4)
+}
+
+share fn instUseCount(id: InstId) -> i64 {
+    if id > 0 and id < MaxLiveInsts {
+        return get32(liveUseCount + id * 4)
+    }
+    return 0
+}
+share fn instCrossesCall(id: InstId) -> bool { return id > 0 and id < MaxLiveInsts and get8(liveCrossCall + id) != 0 }

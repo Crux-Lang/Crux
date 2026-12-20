@@ -1,0 +1,693 @@
+// AArch64 (ARM64) native machine-code backend for SSA IR.
+//
+// Follows AAPCS64 (x0-x7 args/results, x29/x30 frame/link, x19-x28 callee-saved) with
+// x9-x15 as scratch temporaries. Unresolved branch offsets are queued in `codegen/mc`
+// and patched in place once every basic block's byte offset is known.
+
+summon ssa/builders
+summon codegen/mc
+
+share const A64SysExitGroup: i64 = 94
+share const A64SysClone: i64     = 220
+share const A64SysWait4: i64     = 260
+
+share const A64InsnBl: i64          = 0x94000000
+share const A64InsnB: i64           = 0x14000000
+share const A64InsnCbnzX9: i64      = 0xB5000009
+share const A64InsnSvc0: i64        = 0xD4000001
+share const A64InsnBrk0: i64        = 0xD4200000
+share const A64InsnBrk1: i64        = 0xD4200020
+share const A64InsnStpFpLr: i64     = 0xA9BF7BFD
+share const A64InsnLdpFpLr: i64     = 0xA8C17BFD
+share const A64InsnRet: i64         = 0xD65F03C0
+share const A64InsnBtiC: i64        = 0xD503245F
+share const A64InsnBlrX11: i64      = 0xD63F0160
+share const A64InsnSubSp4096: i64   = 0xD14007FF
+share const A64InsnStrXzrSp: i64    = 0xF90003FF
+share const A64InsnBlsP20: i64      = 0x540000A9
+share const A64InsnSubSpX16: i64    = 0xCB3063FF
+share const A64InsnAdrpX9: i64      = 0x90000009
+share const A64InsnAddX90: i64      = 0x91000129
+share const A64InsnCbnzX10P8: i64   = 0xB500004A
+share const A64InsnCbzX10P20: i64   = 0xB40000AA
+share const A64InsnCbnzX10M12: i64  = 0xB5FFFFAA
+
+share const A64FopAdd: i64 = 0x1E602800
+share const A64FopSub: i64 = 0x1E603800
+share const A64FopMul: i64 = 0x1E600800
+share const A64FopDiv: i64 = 0x1E601800
+
+share const A64X0: i64  = 0
+share const A64X1: i64  = 1
+share const A64X8: i64  = 8
+share const A64X9: i64  = 9
+share const A64X10: i64 = 10
+share const A64X11: i64 = 11
+share const A64X16: i64 = 16
+share const A64Fp: i64  = 29
+share const A64Lr: i64  = 30
+share const A64Sp: i64  = 31
+share const A64Xzr: i64 = 31
+
+share const A64CcEq: i64 = 0
+share const A64CcNe: i64 = 1
+share const A64CcLo: i64 = 3
+share const A64CcMi: i64 = 4
+share const A64CcLs: i64 = 9
+share const A64CcGe: i64 = 10
+share const A64CcLt: i64 = 11
+share const A64CcGt: i64 = 12
+share const A64CcLe: i64 = 13
+
+share fn a64W(insn: i64) {
+    mcEmit4(insn)
+}
+
+share fn a64Movz(rd: RegId, imm16: i64, hw: i64) {
+    a64W(0xD2800000 | ((hw & 3) << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31))
+}
+
+share fn a64Movk(rd: RegId, imm16: i64, hw: i64) {
+    a64W(0xF2800000 | ((hw & 3) << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31))
+}
+
+share fn a64MovImm64(rd: RegId, val: i64) {
+    let half0: i64 = val & 0xFFFF
+    let half1: i64 = ushr64(val, 16) & 0xFFFF
+    let half2: i64 = ushr64(val, 32) & 0xFFFF
+    let half3: i64 = ushr64(val, 48) & 0xFFFF
+    a64Movz(rd, half0, 0)
+    if half1 != 0 {
+        a64Movk(rd, half1, 1)
+    }
+    if half2 != 0 {
+        a64Movk(rd, half2, 2)
+    }
+    if half3 != 0 {
+        a64Movk(rd, half3, 3)
+    }
+}
+
+fn a64Enc3Reg(base: i64, rd: RegId, rn: RegId, rm: RegId) {
+    a64W(base | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
+}
+
+share fn a64AddRr(rd: RegId, rn: RegId, rm: RegId) { a64Enc3Reg(0x8B000000, rd, rn, rm) }
+share fn a64SubRr(rd: RegId, rn: RegId, rm: RegId) { a64Enc3Reg(0xCB000000, rd, rn, rm) }
+share fn a64MulRr(rd: RegId, rn: RegId, rm: RegId) { a64Enc3Reg(0x9B007C00, rd, rn, rm) }
+share fn a64Sdiv(rd: RegId, rn: RegId, rm: RegId) { a64Enc3Reg(0x9AC00C00, rd, rn, rm) }
+share fn a64Udiv(rd: RegId, rn: RegId, rm: RegId) { a64Enc3Reg(0x9AC00800, rd, rn, rm) }
+share fn a64AndRr(rd: RegId, rn: RegId, rm: RegId) { a64Enc3Reg(0x8A000000, rd, rn, rm) }
+share fn a64OrrRr(rd: RegId, rn: RegId, rm: RegId) { a64Enc3Reg(0xAA000000, rd, rn, rm) }
+share fn a64EorRr(rd: RegId, rn: RegId, rm: RegId) { a64Enc3Reg(0xCA000000, rd, rn, rm) }
+share fn a64OrnRr(rd: RegId, rn: RegId, rm: RegId) { a64Enc3Reg(0xAA200000, rd, rn, rm) }
+share fn a64Lslv(rd: RegId, rn: RegId, rm: RegId) { a64Enc3Reg(0x9AC02000, rd, rn, rm) }
+share fn a64Lsrv(rd: RegId, rn: RegId, rm: RegId) { a64Enc3Reg(0x9AC02400, rd, rn, rm) }
+share fn a64Asrv(rd: RegId, rn: RegId, rm: RegId) { a64Enc3Reg(0x9AC02800, rd, rn, rm) }
+
+share fn a64AddImm(rd: RegId, rn: RegId, imm12: i64) {
+    a64W(0x91000000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31))
+}
+
+share fn a64SubImm(rd: RegId, rn: RegId, imm12: i64) {
+    a64W(0xD1000000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31))
+}
+
+share fn a64Msub(rd: RegId, rn: RegId, rm: RegId, ra: RegId) {
+    a64W(0x9B008000 | ((rm & 31) << 16) | ((ra & 31) << 10) | ((rn & 31) << 5) | (rd & 31))
+}
+
+share fn a64CmpRr(rn: RegId, rm: RegId) {
+    a64W(0xEB00001F | ((rm & 31) << 16) | ((rn & 31) << 5))
+}
+
+share fn a64Cset(rd: RegId, cc: i64) {
+    let inv: i64 = cc ^ 1
+    a64W(0x9A9F07E0 | ((inv & 15) << 12) | (rd & 31))
+}
+
+// Emit csel rd, rn, rm, cc (constant-time conditional select).
+share fn a64Csel(rd: RegId, rn: RegId, rm: RegId, cc: i64) {
+    a64W(0x9A800000 | ((rm & 31) << 16) | ((cc & 15) << 12) | ((rn & 31) << 5) | (rd & 31))
+}
+
+share fn a64Ldr64(rt: RegId, rn: RegId, uoffBytes: i64) {
+    let imm12: i64 = ushr64(uoffBytes, 3) & 0xFFF
+    a64W(0xF9400000 | (imm12 << 10) | ((rn & 31) << 5) | (rt & 31))
+}
+
+share fn a64Str64(rt: RegId, rn: RegId, uoffBytes: i64) {
+    let imm12: i64 = ushr64(uoffBytes, 3) & 0xFFF
+    a64W(0xF9000000 | (imm12 << 10) | ((rn & 31) << 5) | (rt & 31))
+}
+
+share fn a64Ldr32(rt: RegId, rn: RegId) { a64W(0xB9400000 | ((rn & 31) << 5) | (rt & 31)) }
+share fn a64Str32(rt: RegId, rn: RegId) { a64W(0xB9000000 | ((rn & 31) << 5) | (rt & 31)) }
+share fn a64Ldrb(rt: RegId, rn: RegId) { a64W(0x39400000 | ((rn & 31) << 5) | (rt & 31)) }
+share fn a64Strb(rt: RegId, rn: RegId) { a64W(0x39000000 | ((rn & 31) << 5) | (rt & 31)) }
+
+share fn a64LeaFp(rd: RegId, disp: i64) {
+    if disp >= 0 and disp < 4096 {
+        a64AddImm(rd, A64Fp, disp)
+        return
+    }
+    if disp < 0 and (-disp) < 4096 {
+        a64SubImm(rd, A64Fp, -disp)
+        return
+    }
+    a64MovImm64(A64X16, disp)
+    a64AddRr(rd, A64Fp, A64X16)
+}
+
+share fn a64LoadFp(rt: RegId, disp: i64) {
+    a64LeaFp(A64X16, disp)
+    a64Ldr64(rt, A64X16, 0)
+}
+
+share fn a64StoreFp(disp: i64, rt: RegId) {
+    a64LeaFp(A64X16, disp)
+    a64Str64(rt, A64X16, 0)
+}
+
+share fn a64FmovDX(dd: i64, xn: RegId) { a64W(0x9E670000 | ((xn & 31) << 5) | (dd & 31)) }
+share fn a64FmovXD(xd: RegId, dn: i64) { a64W(0x9E660000 | ((dn & 31) << 5) | (xd & 31)) }
+share fn a64FopD(bits: i64, dd: i64, dn: i64, dm: i64) { a64Enc3Reg(bits, dd, dn, dm) }
+share fn a64FcmpD(dn: i64, dm: i64) { a64W(0x1E602000 | ((dm & 31) << 16) | ((dn & 31) << 5)) }
+share fn a64ScvtfDX(dd: i64, xn: RegId) { a64W(0x9E620000 | ((xn & 31) << 5) | (dd & 31)) }
+share fn a64FcvtzsXD(xd: RegId, dn: i64) { a64W(0x9E780000 | ((dn & 31) << 5) | (xd & 31)) }
+
+// Emit standard AArch64 function epilogue restoring sp, fp, and lr.
+share fn a64EmitEpilogue() {
+    a64AddImm(A64Sp, A64Fp, 0)
+    a64W(A64InsnLdpFpLr)
+    a64W(A64InsnRet)
+}
+
+share fn a64LoadRef(dst: RegId, ref: SsaRef) {
+    let tag: i64 = refTag(ref)
+    let idx: i64 = refIdx(ref)
+    if tag == RefTagNone {
+        a64Movz(dst, 0, 0)
+        return
+    }
+    if tag == RefTagParam {
+        if idx < 8 {
+            a64LoadFp(dst, -((idx + 1) * 8))
+            return
+        }
+        a64LoadFp(dst, 16 + (idx - 8) * 8)
+        return
+    }
+    a64LoadFp(dst, -mcSlotOffAt(idx))
+}
+
+share fn a64StoreInst(id: InstId, src: RegId) {
+    let off: i64 = mcSlotOffAt(id)
+    if off > 0 {
+        a64StoreFp(-off, src)
+    }
+}
+
+share fn a64LoadPair(a: SsaRef, b: SsaRef) {
+    a64LoadRef(A64X9, a)
+    a64LoadRef(A64X10, b)
+}
+
+fn a64CmpCc(op: i64) -> i64 {
+    when op {
+        OpEq  => { return A64CcEq }
+        OpNe  => { return A64CcNe }
+        OpSLt => { return A64CcLt }
+        OpSLe => { return A64CcLe }
+        OpSGt => { return A64CcGt }
+        OpSGe => { return A64CcGe }
+        OpULt => { return A64CcLo }
+        OpULe => { return A64CcLs }
+        _     => { return A64CcEq }
+    }
+}
+
+share fn a64EmitAluMem(id: InstId, op: i64, a: SsaRef, b: SsaRef, c: SsaRef, imm: i64) -> bool {
+    when op {
+        OpNop => {
+            return true
+        }
+        OpIConst | OpFConst => {
+            a64MovImm64(A64X9, imm)
+            a64StoreInst(id, A64X9)
+            return true
+        }
+        OpSConst | OpGAddr | OpFAddr => {
+            let patchOff: i64 = mcLen
+            a64W(A64InsnAdrpX9)
+            a64W(A64InsnAddX90)
+            mut relKind: i64 = McRelFaddr
+            if op == OpSConst {
+                relKind = McRelRodata
+            } else if op == OpGAddr {
+                relKind = McRelData
+            }
+            mcAddRel(relKind, patchOff, imm)
+            a64StoreInst(id, A64X9)
+            return true
+        }
+        OpAlloca => {
+            let ptrOff: i64 = mcSlotOffAt(id)
+            mut size: i64 = (imm + 7) & (-8)
+            if size < 8 {
+                size = 8
+            }
+            a64LeaFp(A64X9, -(ptrOff + size))
+            a64StoreInst(id, A64X9)
+            return true
+        }
+        OpCopy => {
+            a64LoadRef(A64X9, a)
+            a64StoreInst(id, A64X9)
+            return true
+        }
+        OpLoad64 | OpLoad32 | OpLoad8 => {
+            a64LoadRef(A64X10, a)
+            if op == OpLoad64 {
+                a64Ldr64(A64X9, A64X10, 0)
+            } else if op == OpLoad32 {
+                a64Ldr32(A64X9, A64X10)
+            } else {
+                a64Ldrb(A64X9, A64X10)
+            }
+            a64StoreInst(id, A64X9)
+            return true
+        }
+        OpStore64 | OpStore32 | OpStore8 => {
+            a64LoadRef(A64X10, a)
+            a64LoadRef(A64X9, b)
+            if op == OpStore64 {
+                a64Str64(A64X9, A64X10, 0)
+            } else if op == OpStore32 {
+                a64Str32(A64X9, A64X10)
+            } else {
+                a64Strb(A64X9, A64X10)
+            }
+            return true
+        }
+        OpAdd | OpSub | OpMul | OpAnd | OpOr | OpXor | OpShl | OpAShr | OpLShr => {
+            a64LoadPair(a, b)
+            when op {
+                OpAdd  => { a64AddRr(A64X9, A64X9, A64X10) }
+                OpSub  => { a64SubRr(A64X9, A64X9, A64X10) }
+                OpMul  => { a64MulRr(A64X9, A64X9, A64X10) }
+                OpAnd  => { a64AndRr(A64X9, A64X9, A64X10) }
+                OpOr   => { a64OrrRr(A64X9, A64X9, A64X10) }
+                OpXor  => { a64EorRr(A64X9, A64X9, A64X10) }
+                OpShl  => { a64Lslv(A64X9, A64X9, A64X10) }
+                OpAShr => { a64Asrv(A64X9, A64X9, A64X10) }
+                _      => { a64Lsrv(A64X9, A64X9, A64X10) }
+            }
+            a64StoreInst(id, A64X9)
+            return true
+        }
+        OpSDiv | OpSRem | OpUDiv | OpURem => {
+            a64LoadPair(a, b)
+            a64W(A64InsnCbnzX10P8)
+            a64W(A64InsnBrk1)
+            if op == OpSDiv or op == OpSRem {
+                a64Sdiv(A64X11, A64X9, A64X10)
+            } else {
+                a64Udiv(A64X11, A64X9, A64X10)
+            }
+            if op == OpSDiv or op == OpUDiv {
+                a64StoreInst(id, A64X11)
+                return true
+            }
+            a64Msub(A64X9, A64X11, A64X10, A64X9)
+            a64StoreInst(id, A64X9)
+            return true
+        }
+        OpNeg | OpBNot | OpLNot => {
+            a64LoadRef(A64X9, a)
+            if op == OpNeg {
+                a64SubRr(A64X9, A64Xzr, A64X9)
+            } else if op == OpBNot {
+                a64OrnRr(A64X9, A64Xzr, A64X9)
+            } else {
+                a64CmpRr(A64X9, A64Xzr)
+                a64Cset(A64X9, A64CcEq)
+            }
+            a64StoreInst(id, A64X9)
+            return true
+        }
+        OpEq | OpNe | OpSLt | OpSLe | OpSGt | OpSGe | OpULt | OpULe => {
+            a64LoadPair(a, b)
+            a64CmpRr(A64X9, A64X10)
+            a64Cset(A64X9, a64CmpCc(op))
+            a64StoreInst(id, A64X9)
+            return true
+        }
+        OpCtSelect => {
+            a64LoadPair(a, b)
+            a64LoadRef(A64X11, c)
+            a64CmpRr(A64X11, A64Xzr)
+            a64Csel(A64X9, A64X9, A64X10, A64CcNe)
+            a64StoreInst(id, A64X9)
+            return true
+        }
+        OpWipe => {
+            a64LoadPair(a, b)
+            a64W(A64InsnCbzX10P20)
+            a64Strb(A64Xzr, A64X9)
+            a64AddImm(A64X9, A64X9, 1)
+            a64SubImm(A64X10, A64X10, 1)
+            a64W(A64InsnCbnzX10M12)
+            return true
+        }
+        _ => {
+            return false
+        }
+    }
+}
+
+share fn a64EmitInst(id: InstId) {
+    let op: i64 = instOp(id)
+    let a: SsaRef = instA(id)
+    let b: SsaRef = instB(id)
+    let c: SsaRef = instC(id)
+    let imm: i64 = instImm(id)
+
+    if a64EmitAluMem(id, op, a, b, c, imm) {
+        return
+    }
+
+    when op {
+        OpFAdd | OpFSub | OpFMul | OpFDiv => {
+            a64LoadPair(a, b)
+            a64FmovDX(0, A64X9)
+            a64FmovDX(1, A64X10)
+            mut fop: i64 = A64FopDiv
+            if op == OpFAdd {
+                fop = A64FopAdd
+            } else if op == OpFSub {
+                fop = A64FopSub
+            } else if op == OpFMul {
+                fop = A64FopMul
+            }
+            a64FopD(fop, 0, 0, 1)
+            a64FmovXD(A64X9, 0)
+            a64StoreInst(id, A64X9)
+            return
+        }
+        OpFNeg => {
+            a64LoadRef(A64X9, a)
+            a64Movz(A64X10, 0x8000, 3)
+            a64EorRr(A64X9, A64X9, A64X10)
+            a64StoreInst(id, A64X9)
+            return
+        }
+        OpFEq | OpFLt | OpFLe => {
+            a64LoadPair(a, b)
+            a64FmovDX(0, A64X9)
+            a64FmovDX(1, A64X10)
+            a64FcmpD(0, 1)
+            mut cc: i64 = A64CcLs
+            if op == OpFEq {
+                cc = A64CcEq
+            } else if op == OpFLt {
+                cc = A64CcMi
+            }
+            a64Cset(A64X9, cc)
+            a64StoreInst(id, A64X9)
+            return
+        }
+        OpI64ToF64 => {
+            a64LoadRef(A64X9, a)
+            a64ScvtfDX(0, A64X9)
+            a64FmovXD(A64X9, 0)
+            a64StoreInst(id, A64X9)
+            return
+        }
+        OpF64ToI64 => {
+            a64LoadRef(A64X9, a)
+            a64FmovDX(0, A64X9)
+            a64FcvtzsXD(A64X9, 0)
+            a64StoreInst(id, A64X9)
+            return
+        }
+        OpCall | OpICall => {
+            mut stackArgs: i64 = 0
+            if b > 8 {
+                stackArgs = b - 8
+            }
+            let spPad: i64 = ((stackArgs * 8) + 15) & (-16)
+            if spPad > 0 {
+                a64SubImm(A64Sp, A64Sp, spPad)
+            }
+            for stackIdx of 8..b {
+                a64LoadRef(A64X9, irArgAt(a, stackIdx))
+                a64Str64(A64X9, A64Sp, (stackIdx - 8) * 8)
+            }
+            mut regArgs: i64 = b
+            if regArgs > 8 {
+                regArgs = 8
+            }
+            for regIdx of 0..regArgs {
+                a64LoadRef(regIdx, irArgAt(a, regIdx))
+            }
+            if op == OpCall {
+                let patchOff: i64 = mcLen
+                a64W(A64InsnBl)
+                mcAddRel(McRelCall, patchOff, imm)
+            } else {
+                a64LoadRef(A64X11, c)
+                a64W(A64InsnBlrX11)
+            }
+            if spPad > 0 {
+                a64AddImm(A64Sp, A64Sp, spPad)
+            }
+            a64StoreInst(id, A64X0)
+            return
+        }
+        OpSyscall => {
+            if b > 0 {
+                mut nrRef: SsaRef = irArgAt(a, 0)
+                while refTag(nrRef) == RefTagInst and instOp(refIdx(nrRef)) == OpCopy {
+                    nrRef = instA(refIdx(nrRef))
+                }
+                if refTag(nrRef) == RefTagInst and instOp(refIdx(nrRef)) == OpIConst {
+                    let mapped: i64 = linuxX64ToAsmGeneric(instImm(refIdx(nrRef)))
+                    a64Movz(A64X8, mapped, 0)
+                } else {
+                    a64LoadRef(A64X8, nrRef)
+                }
+            }
+            for sysIdx of 1..b {
+                if sysIdx <= 6 {
+                    a64LoadRef(sysIdx - 1, irArgAt(a, sysIdx))
+                }
+            }
+            a64W(A64InsnSvc0)
+            a64StoreInst(id, A64X0)
+            return
+        }
+        OpSpawnFork => {
+            a64Movz(0, 17, 0)
+            a64Movz(1, 0, 0)
+            a64Movz(2, 0, 0)
+            a64Movz(3, 0, 0)
+            a64Movz(4, 0, 0)
+            a64Movz(A64X8, A64SysClone, 0)
+            a64W(A64InsnSvc0)
+            a64StoreInst(id, A64X0)
+            return
+        }
+        OpSpawnExit => {
+            a64LoadRef(A64X0, a)
+            a64Movz(A64X8, A64SysExitGroup, 0)
+            a64W(A64InsnSvc0)
+            a64W(A64InsnBrk1)
+            return
+        }
+        OpSpawnWait => {
+            a64LoadRef(A64X0, a)
+            a64Movz(1, 0, 0)
+            a64Movz(2, 0, 0)
+            a64Movz(3, 0, 0)
+            a64Movz(A64X8, A64SysWait4, 0)
+            a64W(A64InsnSvc0)
+            a64StoreInst(id, A64X0)
+            return
+        }
+        OpJmp => {
+            let patchOff: i64 = mcLen
+            a64W(A64InsnB)
+            mcAddJumpPatch(patchOff, imm, 0)
+            return
+        }
+        OpBr => {
+            a64LoadRef(A64X9, a)
+            let branchPatch: i64 = mcLen
+            a64W(A64InsnCbnzX9)
+            mcAddJumpPatch(branchPatch, b, 1)
+            let elsePatch: i64 = mcLen
+            a64W(A64InsnB)
+            mcAddJumpPatch(elsePatch, c, 0)
+            return
+        }
+        OpRet | OpRetErr => {
+            if not isNoneRef(a) {
+                a64LoadRef(A64X0, a)
+            } else {
+                a64Movz(A64X0, 0, 0)
+            }
+            mut errFlag: i64 = 0
+            if op == OpRetErr {
+                errFlag = 1
+            }
+            a64Movz(A64X1, errFlag, 0)
+            a64EmitEpilogue()
+            return
+        }
+        OpErrFlag => {
+            a64StoreInst(id, A64X1)
+            return
+        }
+        OpTrap => {
+            a64W(A64InsnBrk1)
+            return
+        }
+        _ => {
+            return
+        }
+    }
+}
+
+fn a64EmitStart(entryFn: FnId) {
+    let startOff: i64 = mcLen
+    a64Ldr64(A64X0, A64Sp, 0)
+    a64AddImm(A64X1, A64Sp, 8)
+    let blOff: i64 = mcLen
+    a64W(A64InsnBl)
+    mcAddRel(McRelCall, blOff, entryFn)
+    a64Movz(A64X8, A64SysExitGroup, 0)
+    a64W(A64InsnSvc0)
+    a64W(A64InsnBrk0)
+    mcPushW64Block(startOff, mcLen - startOff, true, W64NoSucc, W64NoSucc)
+}
+
+fn a64AssignSlots(blockStart: BlockId, blockEnd: BlockId, regParams: i64) -> i64 {
+    mut curOff: i64 = regParams * 8
+    for blockId of blockStart..blockEnd {
+        mut id: InstId = blockHead(blockId)
+        while id != 0 {
+            let op: i64 = instOp(id)
+            if op == OpAlloca {
+                curOff += 8
+                mcSetSlotOff(id, curOff)
+                mut size: i64 = (instImm(id) + 7) & (-8)
+                if size < 8 {
+                    size = 8
+                }
+                curOff += size
+            } else if not isTermOp(op) and op != OpStore64 and op != OpStore32 and
+                      op != OpStore8 and op != OpWipe and op != OpNop {
+                curOff += 8
+                mcSetSlotOff(id, curOff)
+            } else {
+                mcSetSlotOff(id, 0)
+            }
+            id = instNext(id)
+        }
+    }
+    return (curOff + 15) & (-16)
+}
+
+fn a64EmitStackAlloc(frameSize: i64) {
+    if frameSize <= 0 {
+        return
+    }
+    if frameSize < 4096 {
+        a64SubImm(A64Sp, A64Sp, frameSize)
+        return
+    }
+    a64MovImm64(A64X16, frameSize)
+    a64Movz(17, 4096, 0)
+    a64CmpRr(A64X16, 17)
+    a64W(A64InsnBlsP20)
+    a64W(A64InsnSubSp4096)
+    a64W(A64InsnStrXzrSp)
+    a64SubRr(A64X16, A64X16, 17)
+    a64W(A64InsnB | ((-5) & 0x3FFFFFF))
+    a64W(A64InsnSubSpX16)
+    a64W(A64InsnStrXzrSp)
+}
+
+fn a64CompileFn(fnId: FnId) {
+    let blockStart: BlockId = irFnBlockStart(fnId)
+    let blockEnd: BlockId = blockStart + irFnBlockCount(fnId)
+    let paramCount: i64 = irFnParamCount(fnId)
+    mut regParams: i64 = paramCount
+    if regParams > 8 {
+        regParams = 8
+    }
+
+    let frameSize: i64 = a64AssignSlots(blockStart, blockEnd, regParams)
+
+    mcSetFnOff(fnId, mcLen)
+    mcFnPatchReset()
+    let prologueOff: i64 = mcLen
+
+    a64W(A64InsnBtiC)
+    a64W(A64InsnStpFpLr)
+    a64AddImm(A64Fp, A64Sp, 0)
+    a64EmitStackAlloc(frameSize)
+    for paramIdx of 0..regParams {
+        a64StoreFp(-((paramIdx + 1) * 8), paramIdx)
+    }
+
+    let w64Base: i64 = mcW64Cnt
+    for blockId of blockStart..blockEnd {
+        mut blkStart: i64 = mcLen
+        if blockId == blockStart {
+            blkStart = prologueOff
+        }
+        mcSetBlkOff(blockId, mcLen)
+        mut id: InstId = blockHead(blockId)
+        while id != 0 {
+            a64EmitInst(id)
+            id = instNext(id)
+        }
+        let succThen: BlockId = blockSucc0(blockId)
+        let succElse: BlockId = blockSucc1(blockId)
+        mut w64Then: i64 = W64NoSucc
+        if succThen >= blockStart and succThen < blockEnd {
+            w64Then = w64Base + (succThen - blockStart)
+        }
+        mut w64Else: i64 = W64NoSucc
+        if succElse >= blockStart and succElse < blockEnd {
+            w64Else = w64Base + (succElse - blockStart)
+        }
+        mcPushW64Block(blkStart, mcLen - blkStart, w64Then == W64NoSucc and w64Else == W64NoSucc, w64Then, w64Else)
+    }
+
+    for patchIdx of 0..mcJumpCount() {
+        let patch: McJumpPatch = mcJumpAt(patchIdx)
+        let targetOff: i64 = mcBlkOffAt(patch.target)
+        let deltaWords: i64 = (targetOff - patch.off) >> 2
+        if patch.kind == 0 {
+            mcPatch4(patch.off, A64InsnB | (deltaWords & 0x3FFFFFF))
+        } else {
+            mcPatch4(patch.off, A64InsnCbnzX9 | ((deltaWords & 0x7FFFF) << 5))
+        }
+    }
+}
+
+share fn compileA64Module() -> bool {
+    mcReset()
+    mcFnPatchReset()
+    if irEntryFn < 0 {
+        return false
+    }
+    a64EmitStart(irEntryFn)
+    for fnId of 0..irFnCount {
+        a64CompileFn(fnId)
+    }
+    return true
+}

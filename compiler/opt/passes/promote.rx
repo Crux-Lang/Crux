@@ -1,0 +1,202 @@
+// Non-escaping scalar `OpAlloca` promotion (mem2reg) across forward CFG merges.
+//
+// Tracks non-escaping 8-byte stack slots per function, computes block-exit reaching
+// definitions, and rewrites loads of trivial 1- and 2-predecessor merges to `OpCopy`.
+
+summon ssa/ir
+summon opt/stats
+
+const InitPromSlotCap: i64 = 128
+
+struct PromoteCtx {
+    pred0:     Ptr,
+    pred1:     Ptr,
+    predCount: Ptr,
+    slots:     Ptr,
+    slotCap:   i64,
+    slotCount: i64,
+    exitDef:   Ptr
+}
+
+mut fn PromoteCtx.pushSlot(allocaId: InstId) {
+    if .slotCount >= .slotCap {
+        let nextCap: i64 = .slotCap * 2
+        let nextBuf: Ptr = mem_alloc(nextCap * 8)
+        mem_copy(nextBuf, .slots, .slotCount * 8)
+        .slots = nextBuf
+        .slotCap = nextCap
+    }
+    set64(.slots + .slotCount * 8, allocaId)
+    .slotCount += 1
+}
+
+fn PromoteCtx.findSlot(allocaId: InstId) -> i64 {
+    for i of 0..(.slotCount) {
+        if get64(.slots + i * 8) == allocaId { return i }
+    }
+    return -1
+}
+
+mut fn PromoteCtx.addPred(dstRel: i64, srcRel: i64, blkCount: i64) {
+    if dstRel < 0 or dstRel >= blkCount { return }
+    let count: i64 = get64(.predCount + dstRel * 8)
+    if count == 0 {
+        set64(.pred0 + dstRel * 8, srcRel)
+    } else if count == 1 {
+        set64(.pred1 + dstRel * 8, srcRel)
+    }
+    set64(.predCount + dstRel * 8, count + 1)
+}
+
+mut fn PromoteCtx.collectSlots(start: BlockId, blkCount: i64) -> i64 {
+    for bi of 0..blkCount {
+        mut id: InstId = blockHead(start + bi)
+        while id != 0 {
+            if instOp(id) == OpAlloca and instImm(id) == 8 and
+               (instSec(id) & (SecFlagSecret | SecFlagVolatile)) == 0 {
+                .pushSlot(id)
+            }
+            id = instNext(id)
+        }
+    }
+    if .slotCount == 0 { return 0 }
+
+    let escaped: Ptr = mem_alloc(.slotCount * 8)
+    mem_zero(escaped, .slotCount * 8)
+
+    for bi of 0..blkCount {
+        mut id: InstId = blockHead(start + bi)
+        while id != 0 {
+            let op: i64 = instOp(id)
+            let ra: SsaRef = instA(id)
+            let rb: SsaRef = instB(id)
+            let rc: SsaRef = instC(id)
+            if refTag(ra) == RefTagInst and op != OpLoad64 and op != OpStore64 {
+                let si: i64 = .findSlot(refIdx(ra))
+                if si >= 0 { set64(escaped + si * 8, 1) }
+            }
+            if refTag(rb) == RefTagInst {
+                let si: i64 = .findSlot(refIdx(rb))
+                if si >= 0 { set64(escaped + si * 8, 1) }
+            }
+            if refTag(rc) == RefTagInst {
+                let si: i64 = .findSlot(refIdx(rc))
+                if si >= 0 { set64(escaped + si * 8, 1) }
+            }
+            if op == OpCall or op == OpICall or op == OpSyscall {
+                let off: i64 = instA(id)
+                let argc: i64 = instB(id)
+                for ai of 0..argc {
+                    let arg: SsaRef = get32(irArgsArr + (off + ai) * 4)
+                    if refTag(arg) == RefTagInst {
+                        let si: i64 = .findSlot(refIdx(arg))
+                        if si >= 0 { set64(escaped + si * 8, 1) }
+                    }
+                }
+            }
+            id = instNext(id)
+        }
+    }
+
+    mut keep: i64 = 0
+    for i of 0..(.slotCount) {
+        if get64(escaped + i * 8) == 0 {
+            set64(.slots + keep * 8, get64(.slots + i * 8))
+            keep += 1
+        }
+    }
+    .slotCount = keep
+    return keep
+}
+
+share fn runPromotePass(fnId: FnId, mut stats: OptStats) -> i64 {
+    let start: BlockId = irFnBlockStart(fnId)
+    let blkCount: i64 = irFnBlockCount(fnId)
+    if blkCount <= 1 { return 0 }
+
+    mut ctx: PromoteCtx = PromoteCtx {
+        pred0:     mem_alloc(blkCount * 8),
+        pred1:     mem_alloc(blkCount * 8),
+        predCount: mem_alloc(blkCount * 8),
+        slots:     mem_alloc(InitPromSlotCap * 8),
+        slotCap:   InitPromSlotCap,
+        slotCount: 0,
+        exitDef:   0
+    }
+    if ctx.collectSlots(start, blkCount) == 0 { return 0 }
+
+    let stride: i64 = ctx.slotCount
+    ctx.exitDef = mem_alloc(blkCount * stride * 8)
+    mem_zero(ctx.predCount, blkCount * 8)
+
+    for bi of 0..blkCount {
+        let term: InstId = blockTail(start + bi)
+        if term == 0 { continue }
+        let op: i64 = instOp(term)
+        if op == OpJmp {
+            ctx.addPred(instImm(term) - start, bi, blkCount)
+        } else if op == OpBr {
+            ctx.addPred(instB(term) - start, bi, blkCount)
+            ctx.addPred(instC(term) - start, bi, blkCount)
+        }
+    }
+
+    for bi of 0..blkCount {
+        for si of 0..stride {
+            set64(ctx.exitDef + (bi * stride + si) * 8, RefNone)
+        }
+        mut id: InstId = blockHead(start + bi)
+        while id != 0 {
+            if instOp(id) == OpStore64 and refTag(instA(id)) == RefTagInst {
+                let si: i64 = ctx.findSlot(refIdx(instA(id)))
+                if si >= 0 { set64(ctx.exitDef + (bi * stride + si) * 8, instB(id)) }
+            }
+            id = instNext(id)
+        }
+    }
+
+    for bi of 1..blkCount {
+        let pcnt: i64 = get64(ctx.predCount + bi * 8)
+        let p0: i64 = get64(ctx.pred0 + bi * 8)
+        let p1: i64 = get64(ctx.pred1 + bi * 8)
+        for si of 0..stride {
+            mut entryVal: SsaRef = RefNone
+            if pcnt == 1 and p0 < bi {
+                entryVal = get64(ctx.exitDef + (p0 * stride + si) * 8)
+            } else if pcnt == 2 and p0 < bi and p1 < bi {
+                let v0: SsaRef = get64(ctx.exitDef + (p0 * stride + si) * 8)
+                let v1: SsaRef = get64(ctx.exitDef + (p1 * stride + si) * 8)
+                if not isNoneRef(v0) and v0 == v1 {
+                    entryVal = v0
+                    stats.trivialPhis += 1
+                } else if not isNoneRef(v0) and not isNoneRef(v1) {
+                    stats.phisBuilt += 1
+                }
+            }
+
+            if not isNoneRef(entryVal) {
+                mut curVal: SsaRef = entryVal
+                let slotId: InstId = get64(ctx.slots + si * 8)
+                mut id: InstId = blockHead(start + bi)
+                while id != 0 {
+                    let op: i64 = instOp(id)
+                    if op == OpStore64 and refTag(instA(id)) == RefTagInst and refIdx(instA(id)) == slotId {
+                        curVal = instB(id)
+                    } else if op == OpLoad64 and refTag(instA(id)) == RefTagInst and refIdx(instA(id)) == slotId {
+                        if (instSec(id) & (SecFlagVolatile | SecFlagTrap)) == 0 {
+                            setInstOp(id, OpCopy)
+                            setInstA(id, curVal)
+                            setInstB(id, RefNone)
+                            stats.promoted += 1
+                        }
+                    }
+                    id = instNext(id)
+                }
+                if isNoneRef(get64(ctx.exitDef + (bi * stride + si) * 8)) {
+                    set64(ctx.exitDef + (bi * stride + si) * 8, curVal)
+                }
+            }
+        }
+    }
+    return stats.promoted
+}

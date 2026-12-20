@@ -1,0 +1,133 @@
+summon {
+    ./state
+    ./lval
+    ./ops
+    ./control
+    ./data
+    ./calls
+    ./match
+    ./interp
+    ./closure
+    ./wide
+}
+
+const OptNoneBoxBytes: i64 = 16
+
+share fn lowerExpr(tree: Ptr, node: CstNode) -> SsaRef {
+    if node <= 0 {
+        lowerLastType = TyI64
+        return emitConstI64(0)
+    }
+    let tokens: Ptr = cstTokens(tree)
+    let kind: i64 = cstKind(tree, node)
+    let tok: TokenId = cstTok(tree, node)
+
+    if kind == NodeLitInt {
+        let val: i64 = streamVal(tokens, tok)
+        if (streamFlags(tokens, tok) & TokFlagWide) != 0 { return lowerWideLit(val) }
+        lowerLastType = TyI64
+        lowerLastWideLit = false
+        return emitConstI64(val)
+    }
+    if kind == NodeLitChar {
+        lowerLastType = TyI64
+        return emitConstI64(streamVal(tokens, tok))
+    }
+    if kind == NodeLitBool {
+        lowerLastType = TyBool
+        return emitConstBool(streamKind(tokens, tok) == TokTrue)
+    }
+    if kind == NodeLitFloat {
+        lowerLastType = TyF64
+        return emitConstF64(streamVal(tokens, tok))
+    }
+    if kind == NodeLitStr {
+        lowerLastType = TyStr
+        let strId: InternId = streamVal(tokens, tok)
+        let off: i64 = addRodataStr(internPtr(strId), internLen(strId))
+        return emitConstStr(off)
+    }
+    if kind == NodeInterpStr { return lowerInterpStr(tree, node) }
+    if kind == NodeLitNone {
+        lowerLastType = TyNoneLit
+        let slot: SsaRef = emitAlloca(OptNoneBoxBytes)
+        let zero: SsaRef = emitConstI64(0)
+        emitStore64(slot, zero)
+        emitStore64(emitAddOffset(slot, 8), zero)
+        return slot
+    }
+
+    if kind == NodeIdent { return lowerIdentExpr(tree, tok) }
+    if kind == NodeRecvField and lowerCurRecvSid >= 0 {
+        let fieldId: FieldId = findStructField(lowerCurRecvSid, streamVal(tokens, tok))
+        if fieldId >= 0 {
+            let fieldTy: TypeId = structFieldType(fieldId)
+            let addr: SsaRef = emitAddOffset(lowerCurRecvRef, structFieldOffset(fieldId))
+            lowerLastType = fieldTy
+            if isInlineAggregate(fieldTy) or isWideType(fieldTy) {
+                return addr
+            }
+            // Must use fieldStorageBytes here: bool/u8/i32 fields are written with narrow stores,
+            // leaving upper padding bytes on stack-allocated structs uninitialized.
+            return lowerTypedLoad(addr, fieldTy, secFlagsFromType(fieldTy), fieldStorageBytes(fieldTy))
+        }
+    }
+    if kind == NodeBakeExpr {
+        let res: CtfeResult = evalRoot(tree, node)
+        if res.isFloat {
+            lowerLastType = TyF64
+            return emitConstF64(res.val)
+        }
+        lowerLastType = TyI64
+        return emitConstI64(res.val)
+    }
+
+    if kind == NodeUnary    { return lowerUnaryExpr(tree, node, tok) }
+    if kind == NodeBinary   { return lowerBinaryExpr(tree, node, tok) }
+    if kind == NodeCoalesce { return lowerCoalesceExpr(tree, node) }
+    if kind == NodeTry      { return lowerTryExpr(tree, node) }
+    if kind == NodeCatch    { return lowerCatchExpr(tree, node) }
+    if kind == NodeStmtFail { return lowerFailExpr(tree, node) }
+
+    if kind == NodeStmtPanic {
+        let msgVal: SsaRef = lowerExpr(tree, cstFirst(tree, node))
+        emitStore64(lowerErrValSlot, msgVal)
+        emitCleanupsDownTo(0, true)
+        emitTrap(TrapPanic)
+        lowerLastType = TyNever
+        return RefNone
+    }
+    if kind == NodePipe {
+        let lhsVal: SsaRef = lowerExpr(tree, cstNthChild(tree, node, 0))
+        let rhs: CstNode = cstNthChild(tree, node, 1)
+        if cstKind(tree, rhs) == NodeCall { return lowerCallExpr(tree, rhs, lhsVal, true) }
+        return lowerExpr(tree, rhs)
+    }
+    if kind == NodeField { return lowerFieldExpr(tree, node, tok) }
+    if kind == NodeIndex {
+        let addr: SsaRef = lowerLvalAddr(tree, node)
+        let elemTy: TypeId = lowerLastType
+        if isInlineAggregate(elemTy) or isWideType(elemTy) {
+            return addr
+        }
+        let base: TypeId = stripSecType(elemTy)
+        if typeKind(base) == KindInt and typeP1(base) == 8 and typeP2(base) == 0 {
+            return emitUnop(OpLoad8, secFlagsFromType(elemTy), elemTy, addr)
+        }
+        return emitLoad64Typed(addr, elemTy, secFlagsFromType(elemTy))
+    }
+
+    if kind == NodeStructLit     { return lowerStructLit(tree, node) }
+    if kind == NodeArrayLit      { return lowerArrayLit(tree, node) }
+    if kind == NodeArrayRepeat   { return lowerArrayRepeat(tree, node) }
+    if kind == NodeTupleLit      { return lowerTupleLit(tree, node) }
+    if kind == NodeClosure       { return lowerClosureExpr(tree, node) }
+    if kind == NodeCall          { return lowerCallExpr(tree, node, RefNone, false) }
+    if kind == NodeIf            { return lowerIfExpr(tree, node) }
+    if kind == NodeWhen          { return lowerWhenExpr(tree, node) }
+    if kind == NodeStmtUnchecked { return lowerBlock(tree, cstFirst(tree, node)) }
+    if kind == NodeBlock         { return lowerBlock(tree, node) }
+
+    lowerLastType = TyI64
+    return emitConstI64(0)
+}

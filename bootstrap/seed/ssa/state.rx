@@ -1,0 +1,263 @@
+summon core/bytes
+summon seed/parse/ast
+
+// SSA instruction opcodes
+share enum SsaOp {
+    None,
+    Const,
+    Param,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
+    Cmp,
+    Phi,
+    Jmp,
+    Br,
+    Ret,
+    Call,
+    Copy,
+}
+
+// SSA table capacity bounds
+share const SsaMaxVals: i64 = 32768
+share const SsaMaxBlks: i64 = 2048
+share const SsaMaxVars: i64 = 256
+
+// SoA SSA value arrays
+share mut ssaOp: Ptr        = 0
+share mut ssaA: Ptr         = 0
+share mut ssaB: Ptr         = 0
+share mut ssaImm: Ptr       = 0
+share mut ssaBlk: Ptr       = 0
+share mut ssaTy: Ptr        = 0
+share mut ssaLive: Ptr      = 0
+share mut ssaValCount: i64  = 0
+
+// Basic block CFG arrays
+share mut blkPred0: Ptr     = 0
+share mut blkPred1: Ptr     = 0
+share mut blkSucc0: Ptr     = 0
+share mut blkSucc1: Ptr     = 0
+share mut blkTerm: Ptr      = 0
+share mut blkSealed: Ptr    = 0
+share mut blkCount: i64     = 0
+
+// Variable definition matrix and active lowering state
+share mut braunDefs: Ptr      = 0
+share mut ssaCurBlk: i64      = 0
+share mut ssaVarNames: Ptr    = 0
+share mut ssaVarLens: Ptr     = 0
+share mut ssaVarCount: i64    = 0
+share mut ssaLoopHdr: Ptr     = 0
+share mut ssaLoopExit: Ptr    = 0
+share mut ssaLoopDepth: i64   = 0
+share mut ssaIncomp: Ptr      = 0
+share mut ssaIncompCount: i64 = 0
+share mut ssaPrevVars: i64    = 0
+share mut ssaPrevBlks: i64    = 0
+
+// Dominator verifier and GVN scratch storage
+share mut ssaReach: Ptr       = 0
+share mut ssaRpoOrder: Ptr    = 0
+share mut ssaIdom: Ptr        = 0
+share mut ssaGvnTab: Ptr      = 0
+share mut ssaOverflow: bool   = false
+
+share fn ssaInit() -> i64 {
+    ssaOp = mem_alloc(SsaMaxVals * 8)
+    ssaA = mem_alloc(SsaMaxVals * 8)
+    ssaB = mem_alloc(SsaMaxVals * 8)
+    ssaImm = mem_alloc(SsaMaxVals * 8)
+    ssaBlk = mem_alloc(SsaMaxVals * 8)
+    ssaTy = mem_alloc(SsaMaxVals * 8)
+    ssaLive = mem_alloc(SsaMaxVals * 8)
+    ssaValCount = 0
+
+    blkPred0 = mem_alloc(SsaMaxBlks * 8)
+    blkPred1 = mem_alloc(SsaMaxBlks * 8)
+    blkSucc0 = mem_alloc(SsaMaxBlks * 8)
+    blkSucc1 = mem_alloc(SsaMaxBlks * 8)
+    blkTerm = mem_alloc(SsaMaxBlks * 8)
+    blkSealed = mem_alloc(SsaMaxBlks * 8)
+    blkCount = 0
+
+    braunDefs = mem_alloc(SsaMaxVars * SsaMaxBlks * 8)
+    for i of 0..(SsaMaxVars * SsaMaxBlks) { set64(braunDefs + i * 8, -1) }
+    ssaVarNames = mem_alloc(SsaMaxVars * 8)
+    ssaVarLens = mem_alloc(SsaMaxVars * 8)
+    ssaVarCount = 0
+    ssaCurBlk = 0
+
+    ssaLoopHdr = mem_alloc(64 * 8)
+    ssaLoopExit = mem_alloc(64 * 8)
+    ssaLoopDepth = 0
+    ssaIncomp = mem_alloc(1024 * 24)
+    ssaIncompCount = 0
+    ssaPrevVars = 0
+    ssaPrevBlks = 0
+    ssaReach = mem_alloc(SsaMaxBlks)
+    ssaRpoOrder = mem_alloc(SsaMaxBlks * 8)
+    ssaIdom = mem_alloc(SsaMaxBlks * 8)
+    ssaGvnTab = mem_alloc(4096 * 8)
+    ssaOverflow = false
+    return 0
+}
+
+share fn ssaResetFn() -> i64 {
+    for v of 0..ssaPrevVars {
+        let row: i64 = v * SsaMaxBlks
+        for b of 0..ssaPrevBlks { set64(braunDefs + (row + b) * 8, -1) }
+    }
+    ssaValCount = 0
+    blkCount = 0
+    ssaVarCount = 0
+    ssaCurBlk = 0
+    ssaLoopDepth = 0
+    ssaIncompCount = 0
+    ssaOverflow = false
+    return 0
+}
+
+share fn ssaNewBlk(p0: i64, p1: i64) -> i64 {
+    let id: i64 = blkCount
+    if id >= SsaMaxBlks {
+        ssaOverflow = true
+        return 0
+    }
+    blkCount += 1
+    set64(blkPred0 + id * 8, p0)
+    set64(blkPred1 + id * 8, p1)
+    set64(blkSucc0 + id * 8, -1)
+    set64(blkSucc1 + id * 8, -1)
+    set64(blkTerm + id * 8, 0)
+    set64(blkSealed + id * 8, 1)
+    return id
+}
+
+share fn ssaEmitIn(blk: i64, op: i64, a: i64, b: i64, imm: i64, ty: i64) -> i64 {
+    if ssaValCount >= SsaMaxVals {
+        ssaOverflow = true
+        return 0
+    }
+    let val: i64 = ssaValCount
+    ssaValCount += 1
+    set64(ssaOp + val * 8, op)
+    set64(ssaA + val * 8, a)
+    set64(ssaB + val * 8, b)
+    set64(ssaImm + val * 8, imm)
+    set64(ssaBlk + val * 8, blk)
+    set64(ssaTy + val * 8, ty)
+    set64(ssaLive + val * 8, 1)
+    if op == SsaOp.Jmp or op == SsaOp.Br or op == SsaOp.Ret {
+        set64(blkTerm + blk * 8, 1)
+    }
+    return val
+}
+
+share fn ssaEmit(op: i64, a: i64, b: i64, imm: i64, ty: i64) -> i64 {
+    return ssaEmitIn(ssaCurBlk, op, a, b, imm, ty)
+}
+
+share fn ssaInternVar(name: Ptr, len: ByteLen) -> i64 {
+    for i of 0..ssaVarCount {
+        if get64(ssaVarLens + i * 8) == len and mem_eq(get64(ssaVarNames + i * 8), name, len) {
+            return i
+        }
+    }
+    if ssaVarCount >= SsaMaxVars {
+        ssaOverflow = true
+        return 0
+    }
+    let id: i64 = ssaVarCount
+    ssaVarCount += 1
+    set64(ssaVarNames + id * 8, name)
+    set64(ssaVarLens + id * 8, len)
+    return id
+}
+
+share fn braunWrite(vid: i64, blk: i64, val: i64) -> i64 {
+    if vid >= 0 and vid < SsaMaxVars and blk >= 0 and blk < SsaMaxBlks {
+        set64(braunDefs + (vid * SsaMaxBlks + blk) * 8, val)
+    }
+    return val
+}
+
+share fn braunRead(vid: i64, blk: i64) -> i64 {
+    if vid < 0 or vid >= SsaMaxVars or blk < 0 or blk >= SsaMaxBlks {
+        return ssaEmitIn(0, SsaOp.Const, -1, -1, 0, TyI64)
+    }
+    let cached: i64 = get64(braunDefs + (vid * SsaMaxBlks + blk) * 8)
+    if cached >= 0 { return cached }
+
+    if get64(blkSealed + blk * 8) == 0 {
+        let phi: i64 = ssaEmitIn(blk, SsaOp.Phi, -1, -1, 0, TyI64)
+        braunWrite(vid, blk, phi)
+        if ssaIncompCount < 1024 {
+            let rec: Ptr = ssaIncomp + ssaIncompCount * 24
+            set64(rec + 0, blk)
+            set64(rec + 8, vid)
+            set64(rec + 16, phi)
+            ssaIncompCount += 1
+        }
+        return phi
+    }
+
+    let p0: i64 = get64(blkPred0 + blk * 8)
+    let p1: i64 = get64(blkPred1 + blk * 8)
+    if p0 < 0 {
+        let zero: i64 = ssaEmitIn(0, SsaOp.Const, -1, -1, 0, TyI64)
+        braunWrite(vid, blk, zero)
+        return zero
+    }
+    if p1 < 0 {
+        let val: i64 = braunRead(vid, p0)
+        braunWrite(vid, blk, val)
+        return val
+    }
+
+    let phi: i64 = ssaEmitIn(blk, SsaOp.Phi, -1, -1, 0, TyI64)
+    braunWrite(vid, blk, phi)
+    let v0: i64 = braunRead(vid, p0)
+    let v1: i64 = braunRead(vid, p1)
+    if v0 == v1 {
+        set64(ssaLive + phi * 8, 0)
+        braunWrite(vid, blk, v0)
+        return v0
+    }
+    set64(ssaA + phi * 8, v0)
+    set64(ssaB + phi * 8, v1)
+    return phi
+}
+
+share fn ssaSealBlk(blk: i64) -> i64 {
+    set64(blkSealed + blk * 8, 1)
+    let p0: i64 = get64(blkPred0 + blk * 8)
+    let p1: i64 = get64(blkPred1 + blk * 8)
+
+    for i of 0..ssaIncompCount {
+        let rec: Ptr = ssaIncomp + i * 24
+        if get64(rec + 0) != blk { continue }
+        let vid: i64 = get64(rec + 8)
+        let phi: i64 = get64(rec + 16)
+        mut v0: i64 = if p0 >= 0 { braunRead(vid, p0) } else { ssaEmitIn(0, SsaOp.Const, -1, -1, 0, TyI64) }
+        mut v1: i64 = if p1 >= 0 { braunRead(vid, p1) } else { v0 }
+        if v1 == phi { v1 = v0 }
+        if v0 == phi { v0 = v1 }
+        if v0 == v1 {
+            set64(ssaOp + phi * 8, SsaOp.Copy)
+            set64(ssaA + phi * 8, v0)
+            set64(ssaB + phi * 8, -1)
+        } else {
+            set64(ssaA + phi * 8, v0)
+            set64(ssaB + phi * 8, v1)
+        }
+    }
+    return 0
+}

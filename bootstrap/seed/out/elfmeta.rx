@@ -1,0 +1,187 @@
+// Shared ELF header writers, W128 footer, SFrame v2 unwind, and OpenBSD pin notes
+
+summon {
+    core/bytes
+    core/blake3
+    driver/target
+    verify/eia/seal
+    seed/emit/common
+}
+
+// ELF machine architecture constants
+share const ElfMachI386: i64   = 3
+share const ElfMachArm32: i64  = 40
+share const ElfMachX64: i64    = 62
+share const ElfMachAvr: i64    = 83
+share const ElfMachMsp430: i64 = 105
+share const ElfMachArm64: i64  = 183
+share const ElfMachRv: i64     = 243
+
+// ELF program and section constants
+share const ElfPtLoad: i64            = 1
+share const ElfPtNote: i64            = 4
+share const ElfPtGnuSframe: i64       = 0x6474E554
+share const ElfPtOpenbsdSyscalls: i64 = 0x65A3DBE9
+share const ElfShtProgbits: i64       = 1
+share const ElfShtStrtab: i64         = 3
+share const ElfShtNote: i64           = 7
+share const ElfShtNobits: i64         = 8
+share const ElfShtGnuSframe: i64      = 0x6FFFFFF4
+share const ElfShtCruxW64: i64        = 0x70000064
+
+// SFrame v2 constants
+const SframeMagic: i64    = 0xDEE2
+const SframeAbiX64: i64   = 3
+const SframeHdrSize: i64  = 28
+const SframeFdeSize: i64  = 20
+
+share mut sframeOutLen: i64 = 0
+share mut pinOutLen: i64    = 0
+
+share fn writePhdr64(ph: i64, ptype: i64, flags: i64, off: i64, va: i64, fsz: i64, msz: i64, align: i64) -> i64 {
+    set32(ph + 0, ptype)
+    set32(ph + 4, flags)
+    set64(ph + 8, off)
+    set64(ph + 16, va)
+    set64(ph + 24, va)
+    set64(ph + 32, fsz)
+    set64(ph + 40, msz)
+    set64(ph + 48, align)
+    return 0
+}
+
+share fn writeShdr64(sh: i64, name: i64, stype: i64, flags: i64, addr: i64, off: i64, size: i64, align: i64) -> i64 {
+    set32(sh + 0, name)
+    set32(sh + 4, stype)
+    set64(sh + 8, flags)
+    set64(sh + 16, addr)
+    set64(sh + 24, off)
+    set64(sh + 32, size)
+    set32(sh + 40, 0)
+    set32(sh + 44, 0)
+    set64(sh + 48, align)
+    set64(sh + 56, 0)
+    return 0
+}
+
+share fn writeW128Footer(img: i64, off: i64, textOff: i64, roOff: i64, roLen: i64) -> i64 {
+    let dst: i64 = img + off
+    mem_copy(dst, "CRUXW128", 8)
+    set32(dst + 8, 2)
+    set32(dst + 12, 1)
+    set32(dst + 16, emitFnCount)
+    set32(dst + 20, emitLen)
+    set32(dst + 24, roLen)
+    set32(dst + 28, textOff)
+    blake3_hash(img + textOff, emitLen, dst + 32)
+    blake3_hash(img + roOff, roLen, dst + 64)
+    blake3_hash(img, off, dst + 96)
+    return 0
+}
+
+fn writeSframeHeader(buf: i64, abiArch: i64, fcnt: i64, fdesSize: i64, fresSize: i64) -> i64 {
+    set16(buf + 0, SframeMagic)
+    set8(buf + 2, 2)
+    set8(buf + 3, 1)
+    set8(buf + 4, abiArch)
+    if abiArch == SframeAbiX64 {
+        set8(buf + 5, -16 & 255)
+        set8(buf + 6, -8 & 255)
+    }
+    set8(buf + 7, 0)
+    set32(buf + 8, fcnt)
+    set32(buf + 12, fcnt * 2)
+    set32(buf + 16, fresSize)
+    set32(buf + 20, 0)
+    set32(buf + 24, fdesSize)
+    return 0
+}
+
+fn writeSframeFres(fre: i64, abiArch: i64) -> i64 {
+    if abiArch == SframeAbiX64 {
+        set8(fre + 0, 0)
+        set8(fre + 1, 0x03)
+        set8(fre + 2, 8)
+        set8(fre + 3, 8)
+        set8(fre + 4, 0x02)
+        set8(fre + 5, 16)
+        return 0
+    }
+    set8(fre + 0, 0)
+    set8(fre + 1, 0x03)
+    set8(fre + 2, 0)
+    set8(fre + 3, 8)
+    set8(fre + 4, 0x06)
+    set8(fre + 5, 16)
+    set8(fre + 6, -8 & 255)
+    set8(fre + 7, -16 & 255)
+    return 0
+}
+
+fn fnCodeSize(idx: i64, foff: i64) -> i64 {
+    if idx + 1 < emitFnCount {
+        return get64(emitFns + (idx + 1) * FnRecSize + FnRecOff) - foff
+    }
+    if emitLen > foff { return emitLen - foff }
+    return 16
+}
+
+share fn buildSframeV2(abiArch: i64, textVa: i64, sframeVa: i64) -> i64 {
+    let fcnt: i64 = emitFnCount
+    let frePerFn: i64 = if abiArch == SframeAbiX64 { 6 } else { 8 }
+    let fdesSize: i64 = fcnt * SframeFdeSize
+    let fresSize: i64 = fcnt * frePerFn
+    let size: i64 = SframeHdrSize + fdesSize + fresSize
+    let buf: i64 = mem_alloc(size)
+    mem_zero(buf, size)
+    writeSframeHeader(buf, abiArch, fcnt, fdesSize, fresSize)
+
+    let freBase: i64 = buf + SframeHdrSize + fdesSize
+    for i of 0..fcnt {
+        let fde: i64 = buf + SframeHdrSize + i * SframeFdeSize
+        let foff: i64 = get64(emitFns + i * FnRecSize + FnRecOff)
+        let fsz: i64 = fnCodeSize(i, foff)
+        let relStart: i64 = (textVa + foff) - sframeVa
+        set32(fde + 0, relStart & 0xFFFFFFFF)
+        set32(fde + 4, fsz)
+        set32(fde + 8, i * frePerFn)
+        set32(fde + 12, 2)
+        set8(fde + 16, 0)
+        writeSframeFres(freBase + i * frePerFn, abiArch)
+    }
+    sframeOutLen = size
+    return buf
+}
+
+// Build OpenBSD pinned syscall table
+share fn buildOpenbsdPins(textOff: i64) -> i64 {
+    mut cnt: i64 = emitScCount
+    if cnt <= 0 { cnt = 1 }
+    let size: i64 = cnt * 8
+    let buf: i64 = mem_alloc(size)
+    mem_zero(buf, size)
+    if emitScCount > 0 {
+        for i of 0..emitScCount {
+            set32(buf + i * 8 + 0, textOff + get64(emitScOffs + i * 8))
+            set32(buf + i * 8 + 4, get64(emitScNums + i * 8))
+        }
+    } else {
+        set32(buf + 0, textOff)
+        set32(buf + 4, 1)
+    }
+    pinOutLen = size
+    return buf
+}
+
+// Build OpenBSD ELF ident note
+share fn buildOpenbsdIdent() -> i64 {
+    let note: i64 = mem_alloc(24)
+    mem_zero(note, 24)
+    set32(note + 0, 8)
+    set32(note + 4, 4)
+    set32(note + 8, 1)
+    mem_copy(note + 12, "OpenBSD", 7)
+    set8(note + 19, 0)
+    set32(note + 20, 0)
+    return note
+}

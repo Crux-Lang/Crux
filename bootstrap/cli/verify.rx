@@ -1,0 +1,86 @@
+summon {
+    ./common
+    core/blake3
+    driver/bundler
+    verify {
+        stage0
+        w128/elf
+        eia/relink
+    }
+}
+
+share fn runCheckS0(argc: i64, argv: Ptr) -> ExitCode {
+    let path: Ptr = get64(argv + 16)
+    mut allowOs: bool = false
+    mut strict16: bool = false
+    for i of 3..argc {
+        let flag: Ptr = get64(argv + i * 8)
+        if str_eq(flag, "--allow-os") { allowOs = true }
+        else if str_eq(flag, "--strict16") { strict16 = true }
+    }
+
+    let src: Ptr = read_whole_file(path)
+    if src == 0 { errStr("cannot read file", path) return ExitIo }
+    let len: ByteLen = io_last_len
+
+    let hygRc: i64 = checkHygiene(src, len)
+    if hygRc != CleanOk { errCode("hygiene check failed", hygRc) return ExitHygiene }
+
+    let s0Rc: i64 = if strict16 { checkS0Strict16(src, len, allowOs) } else { checkS0Source(src, len, allowOs) }
+    if s0Rc != S0_OK { errCode("subset check failed", s0Rc) return ExitSubset }
+
+    put_str("OK: ")
+    put_str(path)
+    put_str("\n")
+    return ExitOk
+}
+
+share fn runCheckAuth0(path: Ptr) -> ExitCode {
+    let src: Ptr = read_whole_file(path)
+    if src == 0 { errStr("cannot read file", path) return ExitIo }
+    let rc: i64 = checkAuth0Purity(src, io_last_len)
+    if rc != S0_OK { errCode("auth0 check failed", rc) return ExitSubset }
+    put_str("AUTH0 OK: ")
+    put_str(path)
+    put_str("\n")
+    return ExitOk
+}
+
+share fn runVerifyElf(path: Ptr) -> ExitCode {
+    let buf: Ptr = read_whole_file(path)
+    if buf == 0 { errStr("cannot read ELF binary", path) return ExitIo }
+    let rc: i64 = w128VerifyElfBuf(buf, io_last_len)
+    if rc != W128_OK { errCode("verify-elf failed", rc) return ExitWitness }
+    put_str("ok: ")
+    put_str(path)
+    put_str("\n")
+    return ExitOk
+}
+
+share fn runEiaCheck(path: Ptr) -> ExitCode {
+    let buf: Ptr = read_whole_file(path)
+    if buf == 0 { errStr("cannot read binary", path) return ExitIo }
+    let rc: i64 = eiaVerifyContainer(buf, io_last_len)
+    if rc != EIA_OK { errCode("eia-check failed", rc) return ExitEia }
+    put_str("eia ok: ")
+    put_str(path)
+    put_str("\n")
+    return ExitOk
+}
+
+// Relink client binary against provider binary
+share fn runEiaRelink(clientPath: Ptr, providerPath: Ptr, outPath: Ptr) -> ExitCode {
+    let rc: i64 = eiaRelinkFiles(clientPath, providerPath, outPath)
+    if rc != EIA_OK { errCode("eia-relink failed", rc) return ExitRelink }
+    put_str("eia relink ok\n")
+    return ExitOk
+}
+
+// Print BLAKE3-256 hex digest of file
+share fn runBlake3(path: Ptr) -> ExitCode {
+    let hex: Ptr = mem_alloc(Hex64BufLen)
+    if not blake3_file_hex(path, hex) { errStr("cannot hash file", path) return ExitIo }
+    put_str(hex)
+    put_str("\n")
+    return ExitOk
+}

@@ -1,0 +1,147 @@
+summon ./sse
+
+share const LinuxX64SysExitGroup: i64 = 231
+
+share fn x64SetccAl(cc: i64) {
+    mcEmit1(0x0F)
+    mcEmit1(0x90 | (cc & 15))
+    x64Modrm(3, 0, X64Rax)
+    x64Rex(1, X64Rax, 0, X64Rax)
+    mcEmit1(0x0F)
+    mcEmit1(0xB6)
+    x64Modrm(3, X64Rax, X64Rax)
+}
+
+// Emit cmovcc dst, src (64-bit constant-time conditional move).
+share fn x64CmovccRr(cc: i64, dst: RegId, src: RegId) {
+    x64Rex(1, dst, 0, src)
+    mcEmit1(0x0F)
+    mcEmit1(0x40 | (cc & 15))
+    x64Modrm(3, dst, src)
+}
+
+share fn x64JmpRel32() -> i64 {
+    mcEmit1(0xE9)
+    let patchOff: i64 = mcLen
+    mcEmit4(0)
+    return patchOff
+}
+
+share fn x64JccRel32(cc: i64) -> i64 {
+    mcEmit1(0x0F)
+    mcEmit1(0x80 | (cc & 15))
+    let patchOff: i64 = mcLen
+    mcEmit4(0)
+    return patchOff
+}
+
+share fn x64CallRel32() -> i64 {
+    mcEmit1(0xE8)
+    let patchOff: i64 = mcLen
+    mcEmit4(0)
+    return patchOff
+}
+
+share fn x64CallR(reg: RegId) {
+    if reg >= 8 {
+        x64Rex(0, 0, 0, reg)
+    }
+    mcEmit1(0xFF)
+    x64Modrm(3, 2, reg)
+}
+
+share fn x64Nop() {
+    mcEmit1(0x90)
+}
+
+share fn x64Endbr64() {
+    mcEmit1(0xF3)
+    mcEmit1(0x0F)
+    mcEmit1(0x1E)
+    mcEmit1(0xFA)
+}
+
+share fn x64SubRspProbed(frameSize: i64) {
+    if frameSize <= 0 {
+        return
+    }
+    if frameSize <= 4096 {
+        x64SubRspImm32(frameSize)
+        return
+    }
+    x64MovRi64(X64R11, frameSize)
+    let loopTop: i64 = mcLen
+    x64AluRi32(X64AluExtCmp, X64R11, 4096)
+    let jbePatch: i64 = x64JccRel32(X64CcBe)
+    x64SubRspImm32(4096)
+    x64Store64Mem(X64Rsp, X64Rax)
+    x64AluRi32(X64AluExtSub, X64R11, 4096)
+    let jmpPatch: i64 = x64JmpRel32()
+    mcPatch4(jmpPatch, loopTop - (jmpPatch + 4))
+    mcPatch4(jbePatch, mcLen - (jbePatch + 4))
+    x64SubRr(X64Rsp, X64R11)
+    x64Store64Mem(X64Rsp, X64Rax)
+}
+
+// Emit the x86-64 syscall instruction.
+share fn x64Syscall() {
+    mcEmit1(0x0F)
+    mcEmit1(0x05)
+}
+
+share fn x64Ud2() {
+    mcEmit1(0x0F)
+    mcEmit1(0x0B)
+}
+
+share fn x64Leave() {
+    mcEmit1(0xC9)
+}
+
+share fn x64Ret() {
+    mcEmit1(0xC3)
+}
+
+share fn x64LeaRsiRsp8() {
+    mcEmit1(0x48)
+    mcEmit1(0x8D)
+    mcEmit1(0x74)
+    mcEmit1(0x24)
+    mcEmit1(0x08)
+}
+
+share fn x64AlignRsp16() {
+    mcEmit1(0x48)
+    mcEmit1(0x83)
+    mcEmit1(0xE4)
+    mcEmit1(0xF0)
+}
+
+// Emit a zero-divisor check that traps with ud2 when reg == 0.
+share fn x64TrapIfZero(reg: RegId) {
+    x64TestRr(reg, reg)
+    mcEmit1(0x75)
+    mcEmit1(2)
+    x64Ud2()
+}
+
+// Emit a signed division overflow check that traps on i64::MIN / -1.
+share fn x64TrapIfSdivOvf(lhs: RegId, rhs: RegId) {
+    x64AluRi32(X64AluExtCmp, rhs, -1)
+    mcEmit1(0x75)
+    let skipJump: i64 = mcLen
+    mcEmit1(0)
+    x64MovRi64(X64R11, F64SignBitMask)
+    x64CmpRr(lhs, X64R11)
+    mcEmit1(0x75)
+    mcEmit1(2)
+    x64Ud2()
+    set8(mcText + skipJump, (mcLen - (skipJump + 1)) & 255)
+}
+
+share fn x64RepStosbZero() {
+    x64MovRi64(X64Rax, 0)
+    mcEmit1(0xFC)
+    mcEmit1(0xF3)
+    mcEmit1(0xAA)
+}

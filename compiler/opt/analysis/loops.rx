@@ -1,0 +1,149 @@
+summon ssa/dom
+
+const MaxLoops: i64     = 512
+const MaxLoopBlks: i64  = 8192
+const MaxLoopMems: i64  = 32768
+
+share mut loopCount: i64     = 0
+share mut loopHeaderArr: Ptr = 0
+share mut loopPrehdrArr: Ptr = 0
+share mut loopLatchArr: Ptr  = 0
+share mut loopBlkDepth: Ptr  = 0
+share mut loopBlkInner: Ptr  = 0
+mut loopMemOff: Ptr          = 0
+mut loopMemCount: Ptr        = 0
+mut loopMemBlks: Ptr         = 0
+mut loopMemTotal: i64        = 0
+
+fn ensureLoopTables() {
+    if loopHeaderArr != 0 { return }
+    loopHeaderArr = mem_alloc(MaxLoops * 8)
+    loopPrehdrArr = mem_alloc(MaxLoops * 8)
+    loopLatchArr = mem_alloc(MaxLoops * 8)
+    loopBlkDepth = mem_alloc(MaxLoopBlks * 8)
+    loopBlkInner = mem_alloc(MaxLoopBlks * 8)
+    loopMemOff = mem_alloc(MaxLoops * 8)
+    loopMemCount = mem_alloc(MaxLoops * 8)
+    loopMemBlks = mem_alloc(MaxLoopMems * 8)
+}
+
+fn collectLoopBody(hdr: BlockId, start: BlockId, count: i64, inSet: Ptr, stack: Ptr) {
+    let hdrRel: i64 = hdr - start
+    mem_zero(inSet, count)
+    set8(inSet + hdrRel, 1)
+    mut sp: i64 = 0
+    let preds: i64 = blockPredCount(hdr)
+    for k of 0..preds {
+        let pred: BlockId = blockPredAt(hdr, k)
+        if blockDominates(hdr, pred) {
+            let rel: i64 = pred - start
+            if get8(inSet + rel) == 0 {
+                set8(inSet + rel, 1)
+                set64(stack + sp * 8, rel)
+                sp += 1
+            }
+        }
+    }
+    while sp > 0 {
+        sp -= 1
+        let cur: i64 = get64(stack + sp * 8)
+        let pcnt: i64 = blockPredCount(start + cur)
+        for k of 0..pcnt {
+            let predRel: i64 = blockPredAt(start + cur, k) - start
+            if predRel >= 0 and predRel < count and get8(inSet + predRel) == 0 {
+                set8(inSet + predRel, 1)
+                set64(stack + sp * 8, predRel)
+                sp += 1
+            }
+        }
+    }
+}
+
+share fn analyzeLoops(fnId: FnId) -> i64 {
+    ensureLoopTables()
+    if domBlkStart != irFnBlockStart(fnId) or domBlkCount != irFnBlockCount(fnId) {
+        buildDomTree(fnId)
+    }
+    loopCount = 0
+    loopMemTotal = 0
+    let start: BlockId = domBlkStart
+    let count: i64 = domBlkCount
+    if count <= 0 or count > MaxLoopBlks { return 0 }
+    let inSet: Ptr = mem_alloc(count)
+    let stack: Ptr = mem_alloc(count * 8)
+
+    for i of 0..count {
+        set64(loopBlkDepth + i * 8, 0)
+        set64(loopBlkInner + i * 8, -1)
+    }
+
+    for ri of 0..domRpoCount {
+        let hdrRel: i64 = domRpoAt(ri)
+        let hdr: BlockId = start + hdrRel
+        let preds: i64 = blockPredCount(hdr)
+        mut latchBlk: BlockId = -1
+        mut preBlk: BlockId = -1
+        mut outPreds: i64 = 0
+
+        for k of 0..preds {
+            let pred: BlockId = blockPredAt(hdr, k)
+            if blockDominates(hdr, pred) {
+                latchBlk = pred
+            } else {
+                preBlk = pred
+                outPreds += 1
+            }
+        }
+        if latchBlk < 0 or loopCount >= MaxLoops { continue }
+
+        if outPreds != 1 or blockSucc0(preBlk) != hdr or blockSucc1(preBlk) >= 0 {
+            preBlk = -1
+        }
+        collectLoopBody(hdr, start, count, inSet, stack)
+
+        let lid: i64 = loopCount
+        loopCount += 1
+        set64(loopHeaderArr + lid * 8, hdr)
+        set64(loopPrehdrArr + lid * 8, preBlk)
+        set64(loopLatchArr + lid * 8, latchBlk)
+        set64(loopMemOff + lid * 8, loopMemTotal)
+        mut memCount: i64 = 0
+        for b of 0..count {
+            if get8(inSet + b) != 0 {
+                set64(loopBlkDepth + b * 8, get64(loopBlkDepth + b * 8) + 1)
+                set64(loopBlkInner + b * 8, lid)
+                if loopMemTotal < MaxLoopMems {
+                    set64(loopMemBlks + loopMemTotal * 8, start + b)
+                    loopMemTotal += 1
+                    memCount += 1
+                }
+            }
+        }
+        set64(loopMemCount + lid * 8, memCount)
+    }
+    return loopCount
+}
+
+// Loop metadata query helpers
+share fn loopDepthOf(blk: BlockId) -> i64 {
+    let rel: i64 = blk - domBlkStart
+    if rel < 0 or rel >= domBlkCount { return 0 }
+    return get64(loopBlkDepth + rel * 8)
+}
+
+share fn loopHeader(lid: i64) -> BlockId    { return get64(loopHeaderArr + lid * 8) }
+share fn loopPreheader(lid: i64) -> BlockId { return get64(loopPrehdrArr + lid * 8) }
+share fn loopLatch(lid: i64) -> BlockId     { return get64(loopLatchArr + lid * 8) }
+share fn loopBlockCount(lid: i64) -> i64    { return get64(loopMemCount + lid * 8) }
+share fn loopBlockAt(lid: i64, k: i64) -> BlockId {
+    return get64(loopMemBlks + (get64(loopMemOff + lid * 8) + k) * 8)
+}
+
+share fn loopContains(lid: i64, blk: BlockId) -> bool {
+    let off: i64 = get64(loopMemOff + lid * 8)
+    let count: i64 = get64(loopMemCount + lid * 8)
+    for k of 0..count {
+        if get64(loopMemBlks + (off + k) * 8) == blk { return true }
+    }
+    return false
+}

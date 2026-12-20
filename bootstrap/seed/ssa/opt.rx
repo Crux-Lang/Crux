@@ -1,0 +1,274 @@
+summon {
+    ./verify
+    ./fold
+    math/bits
+    math/divide
+}
+
+// Witness hash digest and rewrite counter
+share mut ssaCert32: Ptr        = 0
+share mut ssaTotalRewrites: i64 = 0
+
+share fn ssaRepWidth(ty: i64) -> i64 {
+    if ty == TyBool { return 1 }
+    if ty == TyI64 or ty == TyU64 or ty == TyLitPos or ty == TyLitU64 { return 64 }
+    return ty & 0xFFFF
+}
+
+fn ssaIsConst(val: i64) -> bool {
+    if val < 0 or val >= ssaValCount { return false }
+    return get64(ssaLive + val * 8) != 0 and get64(ssaOp + val * 8) == SsaOp.Const
+}
+
+// Follow SSA copy chain to underlying source value
+fn resolveCopy(val0: i64) -> i64 {
+    mut val: i64 = val0
+    mut steps: i64 = 0
+    while val >= 0 and val < ssaValCount and steps < 64 {
+        if get64(ssaOp + val * 8) != SsaOp.Copy { break }
+        val = get64(ssaA + val * 8)
+        steps += 1
+    }
+    return val
+}
+
+// Replace SSA instruction with constant and log witness rule
+fn rewriteConst(val: i64, imm: i64, cert: Ptr, rule: i64) -> i64 {
+    set64(ssaOp + val * 8, SsaOp.Const)
+    set64(ssaA + val * 8, -1)
+    set64(ssaB + val * 8, -1)
+    set64(ssaImm + val * 8, imm)
+    vcertChainRule(cert, rule)
+    return 1
+}
+
+// Replace SSA instruction with copy and log witness rule
+fn rewriteCopy(val: i64, src: i64, cert: Ptr, rule: i64) -> i64 {
+    set64(ssaOp + val * 8, SsaOp.Copy)
+    set64(ssaA + val * 8, src)
+    set64(ssaB + val * 8, -1)
+    vcertChainRule(cert, rule)
+    return 1
+}
+
+// Chase copy chains on instruction operands in place
+fn rewriteOperands(val: i64, op: i64) -> i64 {
+    if op == SsaOp.Const or op == SsaOp.Param or op == SsaOp.Jmp { return 0 }
+    let a0: i64 = get64(ssaA + val * 8)
+    if a0 >= 0 {
+        let ar: i64 = resolveCopy(a0)
+        if ar != a0 { set64(ssaA + val * 8, ar) }
+    }
+    if op != SsaOp.Br and op != SsaOp.Ret and op != SsaOp.Copy {
+        let b0: i64 = get64(ssaB + val * 8)
+        if b0 >= 0 {
+            let br: i64 = resolveCopy(b0)
+            if br != b0 { set64(ssaB + val * 8, br) }
+        }
+    }
+    return 0
+}
+
+fn gvnLookupOrInsert(val: i64, op: i64, a: i64, b: i64, cert: Ptr) -> i64 {
+    let mask: i64 = 4095
+    let blk: i64 = get64(ssaBlk + val * 8)
+    let imm: i64 = get64(ssaImm + val * 8)
+    let rfp: i64 = ssaRepWidth(get64(ssaTy + val * 8))
+
+    mut slot: i64 = ((op * 2654435761) ^ (a * 11400714819323198485) ^ (b * 14029467366897019727) ^ (rfp * 4099) ^ imm) & mask
+    for probe of 0..32 {
+        let cand: i64 = get64(ssaGvnTab + slot * 8)
+        if cand < 0 {
+            set64(ssaGvnTab + slot * 8, val)
+            return 0
+        }
+        let cblk: i64 = get64(ssaBlk + cand * 8)
+        if get64(ssaOp + cand * 8) == op and get64(ssaA + cand * 8) == a and
+           get64(ssaB + cand * 8) == b and get64(ssaImm + cand * 8) == imm and
+           ssaRepWidth(get64(ssaTy + cand * 8)) == rfp and
+           blkDominates(ssaIdom, cblk, blk) {
+            return rewriteCopy(val, cand, cert, 3)
+        }
+        slot = (slot + 1) & mask
+    }
+    return 0
+}
+
+fn runGvnPass(cert: Ptr) -> i64 {
+    for i of 0..4096 { set64(ssaGvnTab + i * 8, -1) }
+    mut dedup: i64 = 0
+    for v of 0..ssaValCount {
+        if get64(ssaLive + v * 8) == 0 { continue }
+        let op: i64 = get64(ssaOp + v * 8)
+        rewriteOperands(v, op)
+        if op < SsaOp.Add or op > SsaOp.Cmp { continue }
+
+        mut a: i64 = get64(ssaA + v * 8)
+        mut b: i64 = get64(ssaB + v * 8)
+        if (op == SsaOp.Add or op == SsaOp.Mul or op == SsaOp.And or op == SsaOp.Or or op == SsaOp.Xor) and a > b {
+            let tmp: i64 = a
+            a = b
+            b = tmp
+            set64(ssaA + v * 8, a)
+            set64(ssaB + v * 8, b)
+        }
+        dedup += gvnLookupOrInsert(v, op, a, b, cert)
+    }
+    return dedup
+}
+
+// Propagate signed intervals + known bits and fold singletons
+fn runGaloisPass(cert: Ptr) -> i64 {
+    if ssaValCount <= 0 { return 0 }
+    let states: Ptr = mem_alloc(ssaValCount * RangeBytes)
+    mut folded: i64 = 0
+
+    for v of 0..ssaValCount {
+        let cur: Ptr = states + v * RangeBytes
+        set64(cur + RangeLo, SignBit64)
+        set64(cur + RangeHi, MaxInt64)
+        set64(cur + RangeZero, 0)
+        set64(cur + RangeOne, 0)
+        if get64(ssaLive + v * 8) == 0 { continue }
+
+        let op: i64 = get64(ssaOp + v * 8)
+        let a: i64 = get64(ssaA + v * 8)
+        let b: i64 = get64(ssaB + v * 8)
+        if op == SsaOp.Const {
+            let cv: i64 = get64(ssaImm + v * 8)
+            set64(cur + RangeLo, cv)
+            set64(cur + RangeHi, cv)
+            set64(cur + RangeZero, ~cv)
+            set64(cur + RangeOne, cv)
+        } else if op == SsaOp.Copy and a >= 0 and a < v {
+            mem_copy(cur, states + a * RangeBytes, RangeBytes)
+        } else if op == SsaOp.And and a >= 0 and a < v and b >= 0 and b < v {
+            let ga: Ptr = states + a * RangeBytes
+            let gb: Ptr = states + b * RangeBytes
+            set64(cur + RangeZero, get64(ga + RangeZero) | get64(gb + RangeZero))
+            set64(cur + RangeOne, get64(ga + RangeOne) & get64(gb + RangeOne))
+            closeSigned(cur)
+        } else if op == SsaOp.Or and a >= 0 and a < v and b >= 0 and b < v {
+            let ga: Ptr = states + a * RangeBytes
+            let gb: Ptr = states + b * RangeBytes
+            set64(cur + RangeZero, get64(ga + RangeZero) & get64(gb + RangeZero))
+            set64(cur + RangeOne, get64(ga + RangeOne) | get64(gb + RangeOne))
+            closeSigned(cur)
+        } else if op == SsaOp.Cmp {
+            set64(cur + RangeLo, 0)
+            set64(cur + RangeHi, 1)
+            set64(cur + RangeZero, ~1)
+            set64(cur + RangeOne, 0)
+        }
+        if op >= SsaOp.Add and op <= SsaOp.Cmp and isSingleton(cur) {
+            folded += rewriteConst(v, get64(cur + RangeLo), cert, 7)
+        }
+    }
+    return folded
+}
+
+fn foldConstBinOp(op: i64, xa: i64, xb: i64, outBox: Ptr) -> bool {
+    mut res: i64 = 0
+    when op {
+        SsaOp.Add => { res = xa + xb }
+        SsaOp.Sub => { res = xa - xb }
+        SsaOp.Mul => { res = xa * xb }
+        SsaOp.Div => {
+            if xb == 0 or (xa == SignBit64 and xb == -1) { return false }
+            res = xa / xb
+        }
+        SsaOp.Mod => {
+            if xb == 0 or (xa == SignBit64 and xb == -1) { return false }
+            res = xa % xb
+        }
+        SsaOp.And => { res = xa & xb }
+        SsaOp.Or  => { res = xa | xb }
+        SsaOp.Xor => { res = xa ^ xb }
+        SsaOp.Shl => {
+            if xb < 0 or xb >= 64 { return false }
+            res = xa << xb
+        }
+        SsaOp.Shr => {
+            if xb < 0 or xb >= 64 { return false }
+            res = xa >> xb
+        }
+        _ => { return false }
+    }
+    set64(outBox, res)
+    return true
+}
+
+fn tryAlgebraicOpt(v: i64, op: i64, a: i64, b: i64, cert: Ptr) -> i64 {
+    let aConst: bool = ssaIsConst(a)
+    let bConst: bool = ssaIsConst(b)
+    let aVal: i64 = if aConst { get64(ssaImm + a * 8) } else { 0 }
+    let bVal: i64 = if bConst { get64(ssaImm + b * 8) } else { 0 }
+
+    if (op == SsaOp.Mul or op == SsaOp.And) and ((aConst and aVal == 0) or (bConst and bVal == 0)) {
+        return rewriteConst(v, 0, cert, 2)
+    }
+    if (op == SsaOp.Xor or op == SsaOp.Sub) and a >= 0 and a == b {
+        return rewriteConst(v, 0, cert, 2)
+    }
+    if (op == SsaOp.And or op == SsaOp.Or) and a >= 0 and a == b {
+        return rewriteCopy(v, a, cert, 2)
+    }
+    if (op == SsaOp.Add or op == SsaOp.Or or op == SsaOp.Xor or op == SsaOp.Sub or op == SsaOp.Shl or op == SsaOp.Shr) and bConst and bVal == 0 {
+        return rewriteCopy(v, a, cert, 2)
+    }
+    if (op == SsaOp.Add or op == SsaOp.Or or op == SsaOp.Xor) and aConst and aVal == 0 {
+        return rewriteCopy(v, b, cert, 2)
+    }
+    if op == SsaOp.And and bConst and bVal == -1 { return rewriteCopy(v, a, cert, 2) }
+    if op == SsaOp.Mul and bConst and bVal == 1  { return rewriteCopy(v, a, cert, 2) }
+    if op == SsaOp.Mul and aConst and aVal == 1  { return rewriteCopy(v, b, cert, 2) }
+    return 0
+}
+
+share fn optSsaFn(cert: Ptr) -> i64 {
+    let outBox: Ptr = mem_alloc(8)
+    mut folded: i64 = 0
+    for v of 0..ssaValCount {
+        if get64(ssaLive + v * 8) == 0 { continue }
+        let op: i64 = get64(ssaOp + v * 8)
+        let a: i64 = resolveCopy(get64(ssaA + v * 8))
+        let b: i64 = resolveCopy(get64(ssaB + v * 8))
+
+        if op >= SsaOp.Add and op <= SsaOp.Shr and ssaIsConst(a) and ssaIsConst(b) {
+            if foldConstBinOp(op, get64(ssaImm + a * 8), get64(ssaImm + b * 8), outBox) {
+                folded += rewriteConst(v, get64(outBox), cert, 1)
+                continue
+            }
+        }
+        folded += tryAlgebraicOpt(v, op, a, b, cert)
+    }
+    folded += runGvnPass(cert)
+    folded += runGaloisPass(cert)
+    return folded
+}
+
+share fn optimizeProgram(prog: AstNode) -> i64 {
+    ssaInit()
+    if ssaCert32 == 0 { ssaCert32 = mem_alloc(32) }
+    vcertInit(ssaCert32)
+    ssaTotalRewrites = 0
+    foldRewrites = 0
+
+    mut cur: AstNode = prog
+    while cur != 0 {
+        if astGet(cur, AstKind) == Ast.Fn {
+            let body: AstNode = foldStmt(astGet(cur, AstA), ssaCert32)
+            if body != 0 { astSet(cur, AstA, body) }
+
+            lowerFn(cur)
+            if not ssaOverflow {
+                if verifySsaFn() != SsaVerOk { return 76 }
+                ssaTotalRewrites += optSsaFn(ssaCert32)
+                if verifySsaFn() != SsaVerOk { return 77 }
+            }
+        }
+        cur = astGet(cur, AstNext)
+    }
+    ssaTotalRewrites += foldRewrites
+    return 0
+}

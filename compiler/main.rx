@@ -1,0 +1,306 @@
+// Crux compiler CLI entry point
+
+summon {
+    cli {
+        tools
+        rxd
+        build
+        boot
+        dwo
+        deps
+        signed
+        parallel
+        lsp/stdio
+    }
+    eia/bind
+}
+
+const RootArenaBytes: ByteLen = 536870912
+
+struct CliArgs {
+    argc: i64,
+    argv: Ptr
+}
+
+fn CliArgs.at(idx: i64) -> Ptr {
+    return argAt(.argv, idx)
+}
+
+fn CliArgs.has(minCount: i64) -> bool {
+    return .argc >= minCount
+}
+
+fn CliArgs.is(idx: i64, text: Ptr) -> bool {
+    return idx < .argc and str_eq(.at(idx), text)
+}
+
+enum CliCmd {
+    Version,
+    Selfcheck,
+    Explain,
+    Dev,
+    Release,
+    Build,
+    Compile,
+    Boot,
+    Selfhost,
+    Verify,
+    Keygen,
+    Sign,
+    VerifySeal,
+    Relink,
+    SealCache,
+    SealRun,
+    Blake3,
+    Check,
+    ParseCheck,
+    CheckRxd,
+    RxdCompile,
+    RxdInspect,
+    Dwo,
+    Summon,
+    Lsp,
+    Unknown
+}
+
+struct CmdAlias {
+    name: Ptr,
+    cmd:  CliCmd
+}
+
+fn lookupCliCmd(name: Ptr) -> CliCmd {
+    let table: [CmdAlias; 32] = [
+        CmdAlias { name: "version",     cmd: CliCmd.Version },
+        CmdAlias { name: "--version",   cmd: CliCmd.Version },
+        CmdAlias { name: "selfcheck",   cmd: CliCmd.Selfcheck },
+        CmdAlias { name: "explain",     cmd: CliCmd.Explain },
+        CmdAlias { name: "--explain",   cmd: CliCmd.Explain },
+        CmdAlias { name: "dev",         cmd: CliCmd.Dev },
+        CmdAlias { name: "release",     cmd: CliCmd.Release },
+        CmdAlias { name: "build",       cmd: CliCmd.Build },
+        CmdAlias { name: "compile",     cmd: CliCmd.Compile },
+        CmdAlias { name: "boot",        cmd: CliCmd.Boot },
+        CmdAlias { name: "selfhost",    cmd: CliCmd.Selfhost },
+        CmdAlias { name: "verify",      cmd: CliCmd.Verify },
+        CmdAlias { name: "verify-elf",  cmd: CliCmd.Verify },
+        CmdAlias { name: "keygen",      cmd: CliCmd.Keygen },
+        CmdAlias { name: "sign",        cmd: CliCmd.Sign },
+        CmdAlias { name: "verify-seal", cmd: CliCmd.VerifySeal },
+        CmdAlias { name: "eia-check",   cmd: CliCmd.VerifySeal },
+        CmdAlias { name: "relink",      cmd: CliCmd.Relink },
+        CmdAlias { name: "eia-relink",  cmd: CliCmd.Relink },
+        CmdAlias { name: "seal-cache",  cmd: CliCmd.SealCache },
+        CmdAlias { name: "eia-bind",    cmd: CliCmd.SealCache },
+        CmdAlias { name: "seal-run",    cmd: CliCmd.SealRun },
+        CmdAlias { name: "eia-run",     cmd: CliCmd.SealRun },
+        CmdAlias { name: "blake3",      cmd: CliCmd.Blake3 },
+        CmdAlias { name: "check",       cmd: CliCmd.Check },
+        CmdAlias { name: "parse-check", cmd: CliCmd.ParseCheck },
+        CmdAlias { name: "check-rxd",   cmd: CliCmd.CheckRxd },
+        CmdAlias { name: "rxd-compile", cmd: CliCmd.RxdCompile },
+        CmdAlias { name: "rxd-inspect", cmd: CliCmd.RxdInspect },
+        CmdAlias { name: "dwo",         cmd: CliCmd.Dwo },
+        CmdAlias { name: "summon",      cmd: CliCmd.Summon },
+        CmdAlias { name: "lsp",         cmd: CliCmd.Lsp }
+    ]
+    for entry of table {
+        if str_eq(name, entry.name) {
+            return entry.cmd
+        }
+    }
+    return CliCmd.Unknown
+}
+
+fn runBuild(args: CliArgs, positionalOut: bool, defaultRelease: bool) -> ExitCode {
+    mut target: Ptr   = "x86_64-linux-none"
+    mut out: Ptr      = 0
+    mut src: Ptr      = 0
+    mut json: bool    = false
+    mut release: bool = defaultRelease
+
+    resetCompileFeatures()
+    mut idx: i64 = 2
+    while idx < args.argc {
+        let arg: Ptr = args.at(idx)
+        let targetFlag: Ptr = stripPrefix(arg, "--target=")
+        let featFlag: Ptr   = stripPrefix(arg, "--feature=")
+        let cpuFlag: Ptr    = stripPrefix(arg, "--cpu-feature=")
+
+        if str_eq(arg, "--json") {
+            json = true
+        } else if str_eq(arg, "--release") or str_eq(arg, "-O2") {
+            release = true
+        } else if str_eq(arg, "--dev") or str_eq(arg, "-O0") {
+            release = false
+        } else if str_eq(arg, "-o") and idx + 1 < args.argc {
+            idx += 1
+            out = args.at(idx)
+        } else if str_eq(arg, "--target") and idx + 1 < args.argc {
+            idx += 1
+            target = args.at(idx)
+        } else if targetFlag != 0 {
+            target = targetFlag
+        } else if featFlag != 0 {
+            addCompileFeature(featFlag)
+        } else if cpuFlag != 0 {
+            addCpuFeature(cpuFlag)
+        } else if out == 0 and positionalOut {
+            out = arg
+        } else {
+            src = arg
+        }
+        idx += 1
+    }
+
+    if out == 0 or src == 0 {
+        put_err("usage: crux build [--dev|--release] [--target=<target>] -o <out> <src.rx>\n")
+        return ExitUsage
+    }
+    return cmdBuild(target, out, src, json, release)
+}
+
+fn runSealCache(dir: Ptr, path: Ptr) -> ExitCode {
+    let img: Ptr = read_whole_file(path)
+    let len: ByteLen = io_last_len
+    let hex65: Ptr = mem_alloc(65)
+    if eiaBindCacheStore(dir, img, len, hex65) != 0 {
+        put_err("FAIL: seal-cache rejected image\n")
+        return ExitFail
+    }
+    put_str("seal-cache stored: ")
+    put_str(hex65)
+    put_str("\n")
+    return ExitOk
+}
+
+fn runSealExec(dir: Ptr, b3Hex: Ptr) -> ExitCode {
+    let img: Ptr = eiaBindCacheLoad(dir, b3Hex)
+    if img == 0 {
+        put_err("FAIL: seal-run missing or unverified cached binary\n")
+        return ExitFail
+    }
+    let mfd: FileDesc = eiaBindSealMemfd(img, eiaBindLastLen)
+    if mfd < 0 {
+        put_err("FAIL: seal-run memfd seal failed\n")
+        return ExitFail
+    }
+    let av: Ptr = mem_alloc(16)
+    set64(av + 0, b3Hex)
+    set64(av + 8, 0)
+    let st: Ptr = mem_alloc(8)
+    let rc: i64 = os_fexec_wait_buf(mfd, av, st)
+    os_close(mfd)
+    return rc
+}
+
+fn runCheckSubcmd(args: CliArgs) -> ExitCode {
+    if args.is(2, "--parallel") and args.has(4) {
+        return cmdCheckParallel(args.argc, args.argv)
+    }
+    if args.is(2, "--save-cache") and args.has(5) {
+        return cmdCheckSaveCache(args.at(4), args.at(3))
+    }
+    if args.is(2, "--verify-cache") and args.has(4) {
+        return cmdCheckVerifyCache(args.at(3))
+    }
+    if args.is(2, "--json") and args.has(4) {
+        return cmdCheck(args.at(3), true)
+    }
+    return cmdCheck(args.at(2), false)
+}
+
+fn dispatchCmd(args: CliArgs) -> ExitCode {
+    let exe: Ptr = args.at(0)
+    let cmdName: Ptr = args.at(1)
+    let cmd: CliCmd = lookupCliCmd(cmdName)
+
+    when cmd {
+        CliCmd.Version   => {
+            put_str("crux 0.1.0 (pure-crux self-hosted compiler)\n")
+            return ExitOk
+        }
+        CliCmd.Selfcheck => { return cmdSelfcheck() }
+        CliCmd.Explain   => {
+            if not args.has(3) {
+                put_err("usage: crux --explain <CODE>\n")
+                return ExitUsage
+            }
+            return cmdExplain(args.at(2))
+        }
+        CliCmd.Dev     => { return runBuild(args, false, false) }
+        CliCmd.Release => { return runBuild(args, false, true) }
+        CliCmd.Build   => { return runBuild(args, false, false) }
+        CliCmd.Compile => { return runBuild(args, true, false) }
+        CliCmd.Boot    => { return cmdBoot(exe, args.argc, args.argv) }
+        CliCmd.Selfhost => {
+            if args.has(3) { return cmdSelfhost(exe, args.at(2)) }
+        }
+        CliCmd.Verify => {
+            if args.is(2, "--require-signed") and args.has(6) {
+                return cmdVerifySigned(args.at(3), args.at(4), args.at(5))
+            }
+            if args.has(3) { return cmdVerifyElf(args.at(2)) }
+        }
+        CliCmd.Keygen => {
+            if args.has(3) { return cmdKeygen(args.at(2)) }
+        }
+        CliCmd.Sign => {
+            if args.has(5) { return cmdSignBinary(args.at(2), args.at(3), args.at(4)) }
+        }
+        CliCmd.VerifySeal => {
+            if args.has(3) { return cmdEiaCheck(args.at(2)) }
+        }
+        CliCmd.Relink => {
+            if args.has(5) { return cmdEiaRelink(args.at(2), args.at(3), args.at(4)) }
+        }
+        CliCmd.SealCache => {
+            if args.has(4) { return runSealCache(args.at(2), args.at(3)) }
+        }
+        CliCmd.SealRun => {
+            if args.has(4) { return runSealExec(args.at(2), args.at(3)) }
+        }
+        CliCmd.Blake3 => {
+            if args.has(3) { return cmdBlake3(args.at(2)) }
+        }
+        CliCmd.Check => {
+            if args.has(3) { return runCheckSubcmd(args) }
+        }
+        CliCmd.ParseCheck => {
+            if args.is(2, "--no-interp") and args.has(4) {
+                return cmdParseCheck(args.at(3), false)
+            }
+            if args.has(3) { return cmdParseCheck(args.at(2), true) }
+        }
+        CliCmd.CheckRxd => {
+            if args.has(3) { return cmdCheckRxd(args.at(2)) }
+        }
+        CliCmd.RxdCompile => {
+            if args.has(4) { return cmdRxdCompile(args.at(2), args.at(3)) }
+        }
+        CliCmd.RxdInspect => {
+            if args.has(3) { return cmdRxdInspect(args.at(2)) }
+        }
+        CliCmd.Dwo => {
+            if args.has(4) { return cmdDwo(args.at(2), args.at(3)) }
+        }
+        CliCmd.Summon => { return cmdSummon(args.argc, args.argv) }
+        CliCmd.Lsp    => { return cmdLsp() }
+        CliCmd.Unknown => {}
+    }
+
+    put_err("unknown command: ")
+    put_err(cmdName)
+    put_err("\n")
+    printUsage()
+    return ExitUsage
+}
+
+fn main(argc: i64, argv: Ptr) -> ExitCode {
+    extent_init(RootArenaBytes)
+    if argc < 2 {
+        printUsage()
+        return ExitUsage
+    }
+    let args: CliArgs = CliArgs { argc: argc, argv: argv }
+    return dispatchCmd(args)
+}

@@ -1,0 +1,137 @@
+// Native tests for std crypto (RFC 8439/8032 KATs) and capability tokens.
+
+summon {
+    ./harness
+    std/crypto {
+        chacha20
+        poly1305
+        ed25519
+        rand
+    }
+    std/cap
+}
+
+fn hexNibble(ch: i64) -> i64 {
+    if ch >= '0' and ch <= '9' {
+        return ch - '0'
+    }
+    if ch >= 'a' and ch <= 'f' {
+        return ch - 'a' + 10
+    }
+    return ch - 'A' + 10
+}
+
+fn fillFromHex(dst: Ptr, hex: Ptr, nbytes: i64) -> i64 {
+    for i of 0..nbytes {
+        let hi: i64 = hexNibble(get8(hex + i * 2)) << 4
+        let lo: i64 = hexNibble(get8(hex + i * 2 + 1))
+        set8(dst + i, hi | lo)
+    }
+    return 0
+}
+
+fn testStdCrypto(key32: Ptr) -> i64 {
+    let nonce12: Ptr = mem_alloc(12)
+    fillFromHex(nonce12, "000000090000004a00000000", 12)
+    let blk64: Ptr = mem_alloc(64)
+    chacha20Block(key32, 1, nonce12, blk64)
+    let expCc: Ptr = mem_alloc(16)
+    fillFromHex(expCc, "10f1e7e4d13b5915500fdd1fa32071c4", 16)
+    ltCheck("std.crypto.chacha20: RFC 8439 Sec 2.3.2 KAT matches", mem_eq(blk64, expCc, 16))
+
+    let polyKey: Ptr = mem_alloc(32)
+    fillFromHex(polyKey, "85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b", 32)
+    let pmsg: Ptr = "Cryptographic Forum Research Group"
+    let ptag: Ptr = mem_alloc(16)
+    poly1305Mac(polyKey, pmsg, 34, ptag)
+    let expPoly: Ptr = mem_alloc(16)
+    fillFromHex(expPoly, "a8061dc1305136c6c22b8baf0c0127a9", 16)
+    ltCheck("std.crypto.poly1305: RFC 8439 Sec 2.5.2 KAT matches", mem_eq(ptag, expPoly, 16))
+
+    let pt: Ptr = "Crux AEAD protected payload!"
+    let ct: Ptr = mem_alloc(32)
+    let dec: Ptr = mem_alloc(32)
+    let atag: Ptr = mem_alloc(16)
+    aeadChacha20Seal(key32, nonce12, "hdr", 3, pt, 28, ct, atag)
+    let okOpen: bool = aeadChacha20Open(key32, nonce12, "hdr", 3, ct, 28, atag, dec)
+    ltCheck("std.crypto.poly1305: AEAD open succeeds", okOpen and mem_eq(dec, pt, 28))
+    set8(ct + 5, get8(ct + 5) ^ 1)
+    ltCheck(
+        "std.crypto.poly1305: AEAD rejects 1-bit tamper",
+        not aeadChacha20Open(key32, nonce12, "hdr", 3, ct, 28, atag, dec)
+    )
+
+    let fa: Fe25519 = fe25519FromU64(123456)
+    let fb: Fe25519 = fe25519FromU64(654321)
+    let fc: Fe25519 = fa.add(fb)
+    let fd: Fe25519 = fc.sub(fb)
+    let fbytes: Ptr = mem_alloc(32)
+    fd.toBytes(fbytes)
+    ltEq("std.crypto.ed25519: (a+b)-b mod p == a", get64(fbytes), 123456)
+
+    let pub32: Ptr = mem_alloc(32)
+    let sig64: Ptr = mem_alloc(64)
+    edDerivePub(key32, pub32)
+    edSignDet(key32, "hello crux", 10, sig64)
+    ltCheck("std.crypto.ed25519: verify valid sig", edVerifyDet(pub32, "hello crux", 10, sig64))
+    set8(sig64 + 40, get8(sig64 + 40) ^ 1)
+    ltCheck("std.crypto.ed25519: rejects tampered sig", not edVerifyDet(pub32, "hello crux", 10, sig64))
+
+    // Official RFC 8032 Sec 7.1 Test Vector 1 (empty message) & Test Vector 2 (0x72).
+    let rfcSeed1: Ptr = mem_alloc(32)
+    let rfcExpPub1: Ptr = mem_alloc(32)
+    let rfcExpSig1: Ptr = mem_alloc(64)
+    fillFromHex(rfcSeed1, "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", 32)
+    fillFromHex(rfcExpPub1, "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", 32)
+    fillFromHex(rfcExpSig1, "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155", 32)
+    fillFromHex(rfcExpSig1 + 32, "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b", 32)
+    edDerivePub(rfcSeed1, pub32)
+    edSignDet(rfcSeed1, "", 0, sig64)
+    ltCheck("std.crypto.ed25519: RFC 8032 TV1 pubkey matches bit-for-bit", mem_eq(pub32, rfcExpPub1, 32))
+    ltCheck("std.crypto.ed25519: RFC 8032 TV1 signature matches bit-for-bit", mem_eq(sig64, rfcExpSig1, 64))
+    ltCheck("std.crypto.ed25519: RFC 8032 TV1 verify succeeds", edVerifyDet(pub32, "", 0, sig64))
+
+    let rfcSeed2: Ptr = mem_alloc(32)
+    let rfcExpPub2: Ptr = mem_alloc(32)
+    let rfcExpSig2: Ptr = mem_alloc(64)
+    let rfcMsg2: Ptr = mem_alloc(1)
+    set8(rfcMsg2, 0x72)
+    fillFromHex(rfcSeed2, "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb", 32)
+    fillFromHex(rfcExpPub2, "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c", 32)
+    fillFromHex(rfcExpSig2, "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da", 32)
+    fillFromHex(rfcExpSig2 + 32, "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00", 32)
+    edDerivePub(rfcSeed2, pub32)
+    edSignDet(rfcSeed2, rfcMsg2, 1, sig64)
+    ltCheck("std.crypto.ed25519: RFC 8032 TV2 pubkey matches bit-for-bit", mem_eq(pub32, rfcExpPub2, 32))
+    ltCheck("std.crypto.ed25519: RFC 8032 TV2 signature matches bit-for-bit", mem_eq(sig64, rfcExpSig2, 64))
+    ltCheck("std.crypto.ed25519: RFC 8032 TV2 verify succeeds", edVerifyDet(pub32, rfcMsg2, 1, sig64))
+    ltCheck("std.crypto.ed25519: rejects wrong message", not edVerifyDet(pub32, "X", 1, sig64))
+
+    mut rng1: Csprng = csprngFromU64(999)
+    mut rng2: Csprng = csprngFromU64(999)
+    ltEq("std.crypto.rand: deterministic u64 match", rng1.nextU64(), rng2.nextU64())
+    let rval: i64 = rng1.range(100)
+    ltCheck("std.crypto.rand: range in [0..100)", rval >= 0 and rval < 100)
+    return 0
+}
+
+share fn runStdSecTests() -> i64 {
+    put_str("[STD-2] Testing crypto (RFC 8439 / RFC 8032) and capability tokens\n")
+    let key32: Ptr = mem_alloc(32)
+    for i of 0..32 {
+        set8(key32 + i, i)
+    }
+    testStdCrypto(key32)
+
+    let rootCap: CapToken = capMint(key32, 7, CapFlagRead | CapFlagWrite, 1000)
+    let roCap: CapToken = rootCap.attenuate(key32, CapFlagRead | CapFlagAdmin, 500)
+    ltCheck(
+        "std.cap: attenuated token keeps READ at depth 1",
+        roCap.rights == CapFlagRead and roCap.depth == 1 and roCap.verify(key32, CapFlagRead, 400)
+    )
+    let noEsc: bool = not roCap.verify(key32, CapFlagWrite, 400) and
+                      not roCap.verify(key32, CapFlagAdmin, 400)
+    ltCheck("std.cap: cannot escalate to ADMIN or keep WRITE", noEsc)
+    ltCheck("std.cap: expired token rejected", not roCap.verify(key32, CapFlagRead, 600))
+    return 0
+}

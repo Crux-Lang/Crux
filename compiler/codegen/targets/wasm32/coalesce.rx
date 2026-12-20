@@ -1,0 +1,97 @@
+// Linear-scan Wasm local coalescer.
+
+summon opt/analysis/liveness
+
+const WasmCoalMaxColors: i64 = 4096
+
+share struct WasmCoalescer {
+    active:   bool,
+    colors:   i64,
+    saved:    i64,
+    instCap:  i64,
+    slotOf:   Ptr,
+    colorEnd: Ptr
+}
+
+share fn wasmCoalescerNew(instCapIn: i64) -> WasmCoalescer {
+    let cap: i64 = if instCapIn > 256 { instCapIn } else { 256 }
+    return WasmCoalescer {
+        active:   false,
+        colors:   0,
+        saved:    0,
+        instCap:  cap,
+        slotOf:   mem_alloc(cap * 4),
+        colorEnd: mem_alloc(WasmCoalMaxColors * 4)
+    }
+}
+
+// Check whether an opcode produces no Wasm local value.
+fn wasmCoalSkipsOp(op: i64) -> bool {
+    if op == OpNop or isTermOp(op) or op == OpWipe {
+        return true
+    }
+    return op == OpStore64 or op == OpStore32 or op == OpStore8
+}
+
+// Assign reusable Wasm local slots to every SSA instruction in one function.
+share mut fn WasmCoalescer.coalesceFn(fnId: FnId) -> i64 {
+    let blockStart: BlockId = irFnBlockStart(fnId)
+    let instStart: InstId = irFnInstStart(fnId)
+    let instCount: i64 = irFnInstCount(fnId)
+    for id of instStart..(instStart + instCount) {
+        if id > 0 and id < .instCap {
+            set32(.slotOf + id * 4, 0)
+        }
+    }
+    analyzeLiveness(fnId)
+
+    .colors = 0
+    .active = true
+    for rpoIdx of 0..domRpoCount {
+        let blk: BlockId = blockStart + domRpoAt(rpoIdx)
+        mut id: InstId = blockHead(blk)
+        while id != 0 {
+            if id < .instCap {
+                let op: i64 = instOp(id)
+                let defPos: i64 = get32(liveDefPos + id * 4)
+                let endPos: i64 = get32(liveLastUse + id * 4)
+                if wasmCoalSkipsOp(op) {
+                    set32(.slotOf + id * 4, 0)
+                } else {
+                    mut chosen: i64 = -1
+                    for color of 0..(.colors) {
+                        if get32(.colorEnd + color * 4) <= defPos {
+                            chosen = color
+                            break
+                        }
+                    }
+                    if chosen < 0 {
+                        if .colors < WasmCoalMaxColors {
+                            chosen = .colors
+                            .colors += 1
+                        } else {
+                            chosen = .colors - 1
+                        }
+                    }
+                    let occEnd: i64 = if endPos > defPos { endPos } else { defPos + 1 }
+                    set32(.colorEnd + chosen * 4, occEnd)
+                    set32(.slotOf + id * 4, chosen)
+                }
+            }
+            id = instNext(id)
+        }
+    }
+    if .colors < 1 { .colors = 1 }
+    if instCount > .colors {
+        .saved += instCount - .colors
+    }
+    return .colors
+}
+
+// Return the Wasm local index for SSA instruction id after parameter indices.
+share fn WasmCoalescer.localIndex(id: InstId, paramCount: i64, instStart: InstId) -> i64 {
+    if .active and id > 0 and id < .instCap {
+        return paramCount + get32(.slotOf + id * 4)
+    }
+    return paramCount + (id - instStart)
+}

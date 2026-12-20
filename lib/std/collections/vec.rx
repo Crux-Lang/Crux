@@ -1,0 +1,84 @@
+summon bootstrap/core/bytes
+
+const VecMinCap: i64 = 8
+
+share struct Vec {
+    data: Ptr,
+    len:  i64,
+    cap:  i64
+}
+
+share fn vecNew(initCap: i64) -> Vec {
+    mut cap: i64 = initCap
+    if cap < VecMinCap {
+        cap = VecMinCap
+    }
+    return Vec {
+        data: mem_alloc(cap * 8),
+        len:  0,
+        cap:  cap
+    }
+}
+
+share mut fn Vec.reserve(needed: i64) {
+    if needed <= .cap {
+        return
+    }
+    mut nextCap: i64 = .cap * 2
+    while nextCap < needed {
+        nextCap *= 2
+    }
+    let nextBuf: Ptr = mem_alloc(nextCap * 8)
+    if .len > 0 {
+        mem_copy(nextBuf, .data, .len * 8)
+    }
+    .data = nextBuf
+    .cap = nextCap
+}
+
+share mut fn Vec.push(elem: i64) -> i64 {
+    let idx: i64 = .len
+    .reserve(idx + 1)
+    set64(.data + idx * 8, elem)
+    .len = idx + 1
+    return idx
+}
+
+share mut fn Vec.pop() -> i64? {
+    if .len <= 0 {
+        return none
+    }
+    let nextLen: i64 = .len - 1
+    let last: i64 = get64(.data + nextLen * 8)
+    .len = nextLen
+    return last
+}
+
+share fn Vec.get(idx: i64) -> i64? {
+    if idx < 0 or idx >= .len {
+        return none
+    }
+    return get64(.data + idx * 8)
+}
+
+// Overwrite the element at idx, returning false if out of bounds.
+share mut fn Vec.set(idx: i64, val: i64) -> bool {
+    if idx < 0 or idx >= .len {
+        return false
+    }
+    set64(.data + idx * 8, val)
+    return true
+}
+
+share mut fn Vec.clear() {
+    .len = 0
+}
+
+share fn Vec.contains(target: i64) -> bool {
+    for i of 0..(.len) {
+        if get64(.data + i * 8) == target {
+            return true
+        }
+    }
+    return false
+}

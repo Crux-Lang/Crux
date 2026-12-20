@@ -1,0 +1,261 @@
+summon ./narrow
+
+const FlowSecretLeak: i64 = 3
+const FlowTaintLeak: i64  = 4
+
+share mut safeCurAuth: i64          = 0
+share mut safeLocalGrant: i64       = 0
+share mut safeInBake: bool          = false
+share mut safeExtDepth: i64         = 0
+share mut safeWithDepth: i64        = 0
+share mut safeUncheckedDepth: i64   = 0
+share mut safeClosureDepth: i64     = 0
+share mut safeClosureEscaping: bool = false
+share mut safeClosureOuterLoc: i64 = 0
+
+share fn resetFnSafety(authMask: i64, isBake: bool) {
+    safeCurAuth          = authMask
+    safeLocalGrant       = AuthNone
+    safeInBake           = isBake
+    safeExtDepth         = 0
+    safeWithDepth        = 0
+    safeUncheckedDepth   = 0
+    safeClosureDepth     = 0
+    safeClosureEscaping  = false
+    safeClosureOuterLoc = 0
+}
+
+// Require `needed` authority capability (rejects ambient I/O in pure functions and bake)
+share fn requireAuth(needed: i64, span: Span64, sym: Ptr, symLen: ByteLen) -> bool {
+    if needed == AuthNone {
+        return false
+    }
+    if safeInBake {
+        emitDiag(
+            "E-CE4-001", DiagExitSema, span, "ambient authority forbidden in pure const/bake context (Auth == 0)",
+            "remove io/fs/net/clock/raw call from bake", sym, symLen
+        )
+        return true
+    }
+    if (safeCurAuth & needed) != needed {
+        emitDiag(
+            "E-EOP-001", DiagExitSema, span, "missing required 'with' authority capability",
+            "add 'with io/fs/net/clock/raw' to enclosing function", sym, symLen
+        )
+        return true
+    }
+    return false
+}
+
+// Require an enclosing `unchecked` block for raw pointer or syscall operations
+share fn requireUnchecked(span: Span64, sym: Ptr, symLen: ByteLen) {
+    if safeInBake {
+        emitDiag(
+            "E-CE4-001", DiagExitSema, span, "raw unchecked operation forbidden in pure const/bake", 0, sym, symLen
+        )
+        return
+    }
+    if safeUncheckedDepth <= 0 {
+        emitDiag(
+            "E-EOP-007", DiagExitSema, span, "raw memory/syscall operation outside 'unchecked' block",
+            "wrap inside audited 'unchecked' block", sym, symLen
+        )
+    }
+}
+
+// Require `spawn` to appear inside a structured `with` block (and never in bake)
+share fn checkSpawnScope(span: Span64) {
+    if safeInBake {
+        emitDiag("E-CE4-001", DiagExitSema, span, "'spawn' concurrency forbidden inside const/bake", 0, 0, 0)
+        return
+    }
+    if safeWithDepth <= 0 {
+        emitDiag(
+            "E-EOP-006", DiagExitSema, span, "'spawn' used outside structured 'with' concurrency envelope",
+            "wrap child tasks in a lexical 'with' block", 0, 0
+        )
+    }
+}
+
+share fn exprExtentDepth(tree: Ptr, expr: CstNode) -> i64 {
+    if expr <= 0 {
+        return 0
+    }
+    let tokens: Ptr = cstTokens(tree)
+    let kind: i64   = cstKind(tree, expr)
+    if kind == NodeIdent {
+        let localId: LocalId = findLocal(streamVal(tokens, cstTok(tree, expr)))
+        if localId >= 0 {
+            return localExtent(localId)
+        }
+    } else if kind == NodeField or kind == NodeIndex or kind == NodeUnary {
+        return exprExtentDepth(tree, cstFirst(tree, expr))
+    }
+    return 0
+}
+
+// Reject assigning or returning a value from an inner extent into an outer scope
+share fn checkNoEscape(exprDepth: i64, targetDepth: i64, span: Span64) {
+    if exprDepth > targetDepth {
+        emitDiag(
+            "E-EOP-002", DiagExitSema, span, "value escapes its lexical 'with extent' lifetime horizon (EOP-A1)",
+            "allocate into an outer extent or copy an owned value out", 0, 0
+        )
+    }
+}
+
+fn readBorrowPath(tree: Ptr, arg: CstNode, outRoot: Ptr, outField: Ptr, outMut: Ptr) -> bool {
+    let tokens: Ptr = cstTokens(tree)
+    mut cur: CstNode = arg
+    mut isMut: i64   = 0
+
+    if cstKind(tree, cur) == NodeNamedArg {
+        cur = cstFirst(tree, cur)
+    }
+    if cstKind(tree, cur) == NodeUnary and streamKind(tokens, cstTok(tree, cur)) == TokMut {
+        isMut = 1
+        cur = cstFirst(tree, cur)
+    }
+    set64(outMut, isMut)
+
+    if cstKind(tree, cur) == NodeIdent {
+        let localId: LocalId = findLocal(streamVal(tokens, cstTok(tree, cur)))
+        if localId < 0 { return false }
+        set64(outRoot, localId)
+        set64(outField, 0)
+        return true
+    }
+    if cstKind(tree, cur) == NodeField {
+        let base: CstNode = cstFirst(tree, cur)
+        if cstKind(tree, base) == NodeIdent {
+            let localId: LocalId = findLocal(streamVal(tokens, cstTok(tree, base)))
+            if localId < 0 { return false }
+            set64(outRoot, localId)
+            set64(outField, streamVal(tokens, cstTok(tree, cur)))
+            return true
+        }
+    }
+    return false
+}
+
+fn pathsOverlap(rootA: i64, fieldA: i64, mutA: i64, rootB: i64, fieldB: i64, mutB: i64) -> bool {
+    if rootA != rootB { return false }
+    if mutA == 0 and mutB == 0 { return false }
+    return fieldA == 0 or fieldB == 0 or fieldA == fieldB
+}
+
+// Reject overlapping mutable borrows across arguments in a function call (E-EOP-003)
+share fn checkCallAliasing(tree: Ptr, callNode: CstNode) {
+    let argCount: i64 = cstChildCount(tree, callNode) - 1
+    if argCount < 2 { return }
+
+    let roots: Ptr  = mem_alloc(argCount * 8)
+    let fields: Ptr = mem_alloc(argCount * 8)
+    let muts: Ptr   = mem_alloc(argCount * 8)
+    let valid: Ptr  = mem_alloc(argCount)
+
+    for i of 0..argCount {
+        let arg: CstNode = cstNthChild(tree, callNode, i + 1)
+        let ok: bool = readBorrowPath(tree, arg, roots + i * 8, fields + i * 8, muts + i * 8)
+        set8(valid + i, if ok { 1 } else { 0 })
+    }
+
+    for i of 0..argCount {
+        if get8(valid + i) == 0 { continue }
+        for j of (i + 1)..argCount {
+            if get8(valid + j) == 0 { continue }
+            let rootA: i64  = get64(roots + i * 8)
+            let fieldA: i64 = get64(fields + i * 8)
+            let mutA: i64   = get64(muts + i * 8)
+            let rootB: i64  = get64(roots + j * 8)
+            let fieldB: i64 = get64(fields + j * 8)
+            let mutB: i64   = get64(muts + j * 8)
+            if pathsOverlap(rootA, fieldA, mutA, rootB, fieldB, mutB) {
+                let argJ: CstNode  = cstNthChild(tree, callNode, j + 1)
+                let name: InternId = localName(rootA)
+                emitDiag(
+                    "E-EOP-003", DiagExitSema, cstSpan(tree, argJ), "overlapping mutable borrow at call site (EOP-A3)",
+                    "pass disjoint struct fields instead of aliasing the same binding", internPtr(name), internLen(name)
+                )
+                return
+            }
+        }
+    }
+}
+
+// Reject reading a moved variable (`pass`) or capturing an outer stack variable in an escaping closure
+share fn checkLocalRead(localId: LocalId, span: Span64) {
+    if localId < 0 or localId >= scopeLocalCount { return }
+    let name: InternId = localName(localId)
+    if localIsMoved(localId) {
+        emitDiag(
+            "E-EOP-004", DiagExitSema, span, "use of value after ownership moved via 'pass'",
+            "stop reading binding after 'pass' or re-initialize it", internPtr(name), internLen(name)
+        )
+    }
+    if safeClosureDepth > 0 and safeClosureEscaping and localId < safeClosureOuterLoc {
+        let kind: i64 = typeKind(stripSecType(localType(localId)))
+        if localIsMut(localId) or kind == KindSlice or kind == KindStruct or kind == KindArray {
+            emitDiag(
+                "E-EOP-005", DiagExitSema, span, "escaping closure captures outer stack-borrowed variable",
+                "move owned value via 'pass' or capture an extent handle", internPtr(name), internLen(name)
+            )
+        }
+    }
+}
+
+share fn markLocalMoved(localId: LocalId) {
+    setLocalMoved(localId, true)
+}
+
+// Constant-time and information-flow security checks (E-SEC-001..006)
+share fn checkBranchSec(condType: TypeId, span: Span64) {
+    if isSecretType(condType) {
+        emitDiag(
+            "E-SEC-001", DiagExitSec, span, "timing side-channel: branching on a 'secret' value",
+            "use constant-time 'ct_select(cond, a, b)' or declassify via 'release_secret(x)'", 0, 0
+        )
+    }
+}
+
+share fn checkDivSec(lhsType: TypeId, rhsType: TypeId, span: Span64) {
+    if isSecretType(lhsType) or isSecretType(rhsType) {
+        emitDiag(
+            "E-SEC-002", DiagExitSec, span, "timing side-channel: variable-time division/modulo on 'secret' operand",
+            "avoid '/' and '%' on secret values or declassify via 'release_secret(x)'", 0, 0
+        )
+    }
+}
+
+share fn checkIndexSec(indexType: TypeId, span: Span64) {
+    if isSecretType(indexType) {
+        emitDiag(
+            "E-SEC-005", DiagExitSec, span, "cache timing side-channel: indexing array/slice with a 'secret' index",
+            "replace table lookup with constant-time masked scan", 0, 0
+        )
+    }
+}
+
+share fn checkAllocSec(sizeType: TypeId, span: Span64) {
+    if isSecretType(sizeType) {
+        emitDiag(
+            "E-SEC-006", DiagExitSec, span, "secret-dependent extent capacity or loop bound",
+            "use public fixed sizes for allocations and iteration bounds", 0, 0
+        )
+    }
+}
+
+share fn checkFlowSec(expected: TypeId, actual: TypeId, span: Span64) {
+    let code: i64 = checkSecFlow(expected, actual)
+    if code == FlowSecretLeak {
+        emitDiag(
+            "E-SEC-003", DiagExitSec, span, "confidentiality leak: 'secret' value escapes to non-secret sink",
+            "keep value secret or declassify explicitly with 'release_secret(x)'", 0, 0
+        )
+    } else if code == FlowTaintLeak {
+        emitDiag(
+            "E-SEC-004", DiagExitSec, span, "integrity violation: unblessed 'taint' value reaches trusted sink",
+            "validate and sanitize via 'bless_clean(x)' first", 0, 0
+        )
+    }
+}

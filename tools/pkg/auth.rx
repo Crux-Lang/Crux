@@ -1,0 +1,59 @@
+summon strbuf
+
+// Authority bit flags declared by packages and checked by the firewall.
+share const AuthNone:      i64 = 0
+share const AuthIo:        i64 = 1
+share const AuthFs:        i64 = 2
+share const AuthNet:       i64 = 4
+share const AuthEnv:       i64 = 8
+share const AuthProc:      i64 = 16
+share const AuthClock:     i64 = 32
+share const AuthRng:       i64 = 64
+share const AuthUnchecked: i64 = 128
+share const AuthPersist:   i64 = 256
+share const AuthJit:       i64 = 512
+
+share fn authParseName(name: Ptr, len: ByteLen) -> i64 {
+    if word_eq(name, 0, len, "io") { return AuthIo }
+    if word_eq(name, 0, len, "fs") { return AuthFs }
+    if word_eq(name, 0, len, "net") { return AuthNet }
+    if word_eq(name, 0, len, "env") { return AuthEnv }
+    if word_eq(name, 0, len, "proc") { return AuthProc }
+    if word_eq(name, 0, len, "clock") { return AuthClock }
+    if word_eq(name, 0, len, "rng") { return AuthRng }
+    if word_eq(name, 0, len, "unchecked") { return AuthUnchecked }
+    if word_eq(name, 0, len, "persist") { return AuthPersist }
+    if word_eq(name, 0, len, "jit") { return AuthJit }
+    return AuthNone
+}
+
+fn authBitName(bit: i64) -> Ptr {
+    if bit == AuthIo { return "io" }
+    if bit == AuthFs { return "fs" }
+    if bit == AuthNet { return "net" }
+    if bit == AuthEnv { return "env" }
+    if bit == AuthProc { return "proc" }
+    if bit == AuthClock { return "clock" }
+    if bit == AuthRng { return "rng" }
+    if bit == AuthUnchecked { return "unchecked" }
+    if bit == AuthPersist { return "persist" }
+    if bit == AuthJit { return "jit" }
+    return "unknown"
+}
+
+share fn authFormatMask(mask: i64, sb: Ptr) {
+    sbPushByte(sb, '[')
+    mut first: bool = true
+    mut bit: i64 = 1
+    for bitIdx of 0..10 {
+        if (mask & bit) != 0 {
+            if not first {
+                sbPushCstr(sb, ", ")
+            }
+            sbPushCstr(sb, authBitName(bit))
+            first = false
+        }
+        bit = bit << 1
+    }
+    sbPushByte(sb, ']')
+}

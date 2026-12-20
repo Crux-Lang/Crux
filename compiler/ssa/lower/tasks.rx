@@ -1,0 +1,154 @@
+summon ./state
+
+// TODO: switch task spawning from fork/waitpid to shared-memory clone3 threads once thread-local extents land.
+const SpawnMaxPids: i64 = 64
+const SpawnErrEintr: i64 = -4
+
+share fn hasSpawnInNode(tree: Ptr, node: CstNode) -> bool {
+    if node == 0 { return false }
+    if cstKind(tree, node) == NodeStmtSpawn { return true }
+    mut child: CstNode = cstFirst(tree, node)
+    while child != 0 {
+        if hasSpawnInNode(tree, child) { return true }
+        child = cstNext(tree, child)
+    }
+    return false
+}
+
+share fn emitSpawnJoinLoop(pidsSlot: SsaRef, cntSlot: SsaRef) {
+    let idxSlot: SsaRef = emitIr(OpAlloca, SecFlagVolatile, TyI64, RefNone, RefNone, RefNone, 8)
+    emitStore64Sec(idxSlot, emitConstI64(0), SecFlagVolatile)
+
+    let hdrBlk: BlockId = newIrBlock()
+    let bodyBlk: BlockId = newIrBlock()
+    let waitBlk: BlockId = newIrBlock()
+    let nextBlk: BlockId = newIrBlock()
+    let doneBlk: BlockId = newIrBlock()
+
+    emitJump(hdrBlk)
+    setIrBlock(hdrBlk)
+    let curIdx: SsaRef = emitLoad64Typed(idxSlot, TyI64, SecFlagVolatile)
+    let totalCnt: SsaRef = emitLoad64Typed(cntSlot, TyI64, SecFlagVolatile)
+    emitBranch(emitCmp(OpSLt, curIdx, totalCnt), bodyBlk, doneBlk)
+
+    setIrBlock(bodyBlk)
+    let offBytes: SsaRef = emitMul(curIdx, emitConstI64(8))
+    let pidVal: SsaRef = emitLoad64Typed(emitAdd(pidsSlot, offBytes), TyI64, SecFlagVolatile)
+    emitJump(waitBlk)
+
+    setIrBlock(waitBlk)
+    let waitRc: SsaRef = emitSpawnWait(pidVal)
+    emitBranch(emitCmp(OpEq, waitRc, emitConstI64(SpawnErrEintr)), waitBlk, nextBlk)
+
+    setIrBlock(nextBlk)
+    emitStore64Sec(idxSlot, emitAdd(curIdx, emitConstI64(1)), SecFlagVolatile)
+    emitJump(hdrBlk)
+
+    setIrBlock(doneBlk)
+    emitStore64Sec(cntSlot, emitConstI64(0), SecFlagVolatile)
+}
+
+fn emitWaitSinglePid(pidVal: SsaRef) {
+    let waitBlk: BlockId = newIrBlock()
+    let doneBlk: BlockId = newIrBlock()
+    emitJump(waitBlk)
+    setIrBlock(waitBlk)
+    let rc: SsaRef = emitSpawnWait(pidVal)
+    emitBranch(emitCmp(OpEq, rc, emitConstI64(SpawnErrEintr)), waitBlk, doneBlk)
+    setIrBlock(doneBlk)
+}
+
+share fn lowerWithBlock(tree: Ptr, stmt: CstNode) -> SsaRef {
+    let tokens: Ptr = cstTokens(tree)
+    let count: i64 = cstChildCount(tree, stmt)
+    let bodyNode: CstNode = cstNthChild(tree, stmt, count - 1)
+    let savedLocs: i64 = lowerLocalCount
+    let savedAfters: i64 = lowerAfterCount
+    let savedPids: SsaRef = lowerSpawnPids
+    let savedCnt: SsaRef = lowerSpawnCnt
+
+    for ci of 0..(count - 1) {
+        let clause: CstNode = cstNthChild(tree, stmt, ci)
+        if cstKind(tree, clause) == NodeStmtLet {
+            let bnameNode: CstNode = cstNthChild(tree, clause, 0)
+            let bval: SsaRef = lowerExpr(tree, cstNthChild(tree, clause, 1))
+            let bty: TypeId = lowerLastType
+            let slot: SsaRef = emitAlloca(8)
+            emitStore64Sec(slot, bval, secFlagsFromType(bty))
+            addLowerLocal(streamVal(tokens, cstTok(tree, bnameNode)), slot, bty)
+        }
+    }
+
+    let usesSpawn: bool = hasSpawnInNode(tree, bodyNode)
+    if usesSpawn {
+        let pidsSlot: SsaRef = emitIr(OpAlloca, SecFlagVolatile, TyI64, RefNone, RefNone, RefNone, SpawnMaxPids * 8)
+        let cntSlot: SsaRef = emitIr(OpAlloca, SecFlagVolatile, TyI64, RefNone, RefNone, RefNone, 8)
+        emitStore64Sec(cntSlot, emitConstI64(0), SecFlagVolatile)
+        lowerSpawnPids = pidsSlot
+        lowerSpawnCnt = cntSlot
+        pushLowerCleanup(CleanupSpawnJoin, pidsSlot, cntSlot)
+    }
+
+    lowerBlock(tree, bodyNode)
+    if usesSpawn and not blockIsTerminated(irCurBlk) {
+        emitCleanupsDownTo(savedAfters, false)
+    }
+
+    lowerSpawnPids = savedPids
+    lowerSpawnCnt = savedCnt
+    lowerAfterCount = savedAfters
+    lowerLocalCount = savedLocs
+    return RefNone
+}
+
+share fn lowerSpawnStmt(tree: Ptr, stmt: CstNode) -> SsaRef {
+    let exprNode: CstNode = cstFirst(tree, stmt)
+    let pidVal: SsaRef = emitSpawnFork()
+
+    let childBlk: BlockId = newIrBlock()
+    let nonChildBlk: BlockId = newIrBlock()
+    let parentBlk: BlockId = newIrBlock()
+    let inlineBlk: BlockId = newIrBlock()
+    let contBlk: BlockId = newIrBlock()
+
+    emitBranch(emitCmp(OpEq, pidVal, emitConstI64(0)), childBlk, nonChildBlk)
+
+    setIrBlock(childBlk)
+    lowerExpr(tree, exprNode)
+    if not blockIsTerminated(irCurBlk) {
+        emitSpawnExit(emitConstI64(0))
+    }
+
+    setIrBlock(nonChildBlk)
+    emitBranch(emitCmp(OpSGt, pidVal, emitConstI64(0)), parentBlk, inlineBlk)
+
+    setIrBlock(parentBlk)
+    if not isNoneRef(lowerSpawnPids) and not isNoneRef(lowerSpawnCnt) {
+        let curCnt: SsaRef = emitLoad64Typed(lowerSpawnCnt, TyI64, SecFlagVolatile)
+        let storeBlk: BlockId = newIrBlock()
+        let fullBlk: BlockId = newIrBlock()
+        emitBranch(emitCmp(OpSLt, curCnt, emitConstI64(SpawnMaxPids)), storeBlk, fullBlk)
+
+        setIrBlock(storeBlk)
+        let offBytes: SsaRef = emitMul(curCnt, emitConstI64(8))
+        emitStore64Sec(emitAdd(lowerSpawnPids, offBytes), pidVal, SecFlagVolatile)
+        emitStore64Sec(lowerSpawnCnt, emitAdd(curCnt, emitConstI64(1)), SecFlagVolatile)
+        emitJump(contBlk)
+
+        setIrBlock(fullBlk)
+        emitWaitSinglePid(pidVal)
+        emitJump(contBlk)
+    } else {
+        emitWaitSinglePid(pidVal)
+        emitJump(contBlk)
+    }
+
+    setIrBlock(inlineBlk)
+    lowerExpr(tree, exprNode)
+    if not blockIsTerminated(irCurBlk) {
+        emitJump(contBlk)
+    }
+
+    setIrBlock(contBlk)
+    return RefNone
+}

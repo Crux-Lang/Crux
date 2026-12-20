@@ -1,0 +1,50 @@
+summon strbuf
+
+share mut tPass: i64 = 0
+share mut tFail: i64 = 0
+
+share fn tCheck(cond: bool, label: Ptr) -> i64 {
+    if cond {
+        tPass += 1
+        return 0
+    }
+    tFail += 1
+    put_str("  FAIL: ")
+    put_str(label)
+    put_str("\n")
+    return 1
+}
+
+share fn tEq(got: i64, want: i64, label: Ptr) -> i64 {
+    if got == want {
+        tPass += 1
+        return 0
+    }
+    tFail += 1
+    put_str("  FAIL: ")
+    put_str(label)
+    put_str(" (got ")
+    put_int(got)
+    put_str(", want ")
+    put_int(want)
+    put_str(")\n")
+    return 1
+}
+
+// Replace '$' with '{' and '^' with '}' so test fixtures stay easy to read.
+share fn tBraces(src: Ptr) -> Ptr {
+    let len: ByteLen = str_len(src)
+    let out: Ptr = mem_alloc(len + 1)
+    for i of 0..len {
+        let ch: i64 = get8(src + i)
+        if ch == '$' {
+            set8(out + i, 123)
+        } else if ch == '^' {
+            set8(out + i, 125)
+        } else {
+            set8(out + i, ch)
+        }
+    }
+    set8(out + len, 0)
+    return out
+}

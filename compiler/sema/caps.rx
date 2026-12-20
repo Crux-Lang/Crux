@@ -1,0 +1,320 @@
+// Transitive capability effect analysis, dependency ceiling isolation, and call-chain diagnostics.
+//
+// Effect propagation solves the least fixed point:
+//   Effects(f) = (DirectEffects(f) | DeclaredAuth(f)) U (U_{f -> g} (Effects(g) \ localGrant))
+// Per-function effect arrays and call-edge columns grow geometrically in `root_ext_desc`.
+
+summon ./visibility
+
+const InitCapFnCap: i64    = 4096
+const InitCallEdgeCap: i64 = 16384
+
+struct CallEdge {
+    caller:     FnId,
+    callee:     FnId,
+    span:       Span64,
+    localGrant: i64,
+    impIdx:     i64,
+    isIndirect: bool
+}
+
+mut fnDirectEff: Ptr         = 0
+mut fnTotalEff: Ptr          = 0
+mut fnHasDirectErr: Ptr      = 0
+mut capFnCap: i64            = 0
+
+mut ceCallers: Ptr           = 0
+mut ceCallees: Ptr           = 0
+mut ceSpans: Ptr             = 0
+mut ceLocalGrants: Ptr       = 0
+mut ceImports: Ptr           = 0
+mut ceIndirects: Ptr         = 0
+mut callEdgeCap: i64         = 0
+share mut callEdgeCount: i64 = 0
+
+fn growCapCol(oldBuf: Ptr, count: i64, nextCap: i64, elemBytes: i64) -> Ptr {
+    let nextBuf: Ptr = mem_alloc(nextCap * elemBytes)
+    mem_zero(nextBuf, nextCap * elemBytes)
+    if oldBuf != 0 and count > 0 { mem_copy(nextBuf, oldBuf, count * elemBytes) }
+    return nextBuf
+}
+
+fn ensureCapFnCap(needed: i64) {
+    if fnDirectEff != 0 and needed < capFnCap { return }
+    let prevExt: Extent = if root_ext_desc != 0 { extent_push_active(root_ext_desc) } else { 0 }
+    mut nextCap: i64 = if capFnCap > 0 { capFnCap } else { InitCapFnCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    fnDirectEff    = growCapCol(fnDirectEff, capFnCap, nextCap, 8)
+    fnTotalEff     = growCapCol(fnTotalEff, capFnCap, nextCap, 8)
+    fnHasDirectErr = growCapCol(fnHasDirectErr, capFnCap, nextCap, 1)
+    capFnCap       = nextCap
+    if prevExt != 0 { extent_pop_active(prevExt) }
+}
+
+fn ensureCallEdgeCap(needed: i64) {
+    if ceCallers != 0 and needed < callEdgeCap { return }
+    let prevExt: Extent = if root_ext_desc != 0 { extent_push_active(root_ext_desc) } else { 0 }
+    mut nextCap: i64 = if callEdgeCap > 0 { callEdgeCap } else { InitCallEdgeCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    ceCallers     = growCapCol(ceCallers, callEdgeCount, nextCap, 8)
+    ceCallees     = growCapCol(ceCallees, callEdgeCount, nextCap, 8)
+    ceSpans       = growCapCol(ceSpans, callEdgeCount, nextCap, 8)
+    ceLocalGrants = growCapCol(ceLocalGrants, callEdgeCount, nextCap, 8)
+    ceImports     = growCapCol(ceImports, callEdgeCount, nextCap, 8)
+    ceIndirects   = growCapCol(ceIndirects, callEdgeCount, nextCap, 8)
+    callEdgeCap   = nextCap
+    if prevExt != 0 { extent_pop_active(prevExt) }
+}
+
+fn callEdgeAt(idx: i64) -> CallEdge {
+    return CallEdge {
+        caller:     get64(ceCallers + idx * 8),
+        callee:     get64(ceCallees + idx * 8),
+        span:       get64(ceSpans + idx * 8),
+        localGrant: get64(ceLocalGrants + idx * 8),
+        impIdx:     get64(ceImports + idx * 8),
+        isIndirect: get64(ceIndirects + idx * 8) != 0
+    }
+}
+
+share fn resetCapGraph() {
+    ensureCapFnCap(0)
+    ensureCallEdgeCap(0)
+    mem_zero(fnDirectEff, capFnCap * 8)
+    mem_zero(fnTotalEff, capFnCap * 8)
+    mem_zero(fnHasDirectErr, capFnCap)
+    callEdgeCount = 0
+}
+
+share fn recordDirectCapEffect(fnId: FnId, capMask: i64, localGrant: i64) {
+    if fnId < 0 or capMask == AuthNone { return }
+    ensureCapFnCap(fnId)
+    let ungranted: i64 = capMask & (~localGrant)
+    set64(fnDirectEff + fnId * 8, get64(fnDirectEff + fnId * 8) | ungranted)
+}
+
+share fn markFnDirectCapDiag(fnId: FnId) {
+    if fnId < 0 { return }
+    ensureCapFnCap(fnId)
+    set8(fnHasDirectErr + fnId, 1)
+}
+
+share fn recordCapCallEdge(
+    callerFn: FnId, calleeFn: FnId, span: Span64,
+    localGrant: i64, impIdx: i64, isIndirect: bool
+) {
+    if callerFn < 0 or calleeFn < 0 { return }
+    let maxFn: i64 = if callerFn > calleeFn { callerFn } else { calleeFn }
+    ensureCapFnCap(maxFn)
+    ensureCallEdgeCap(callEdgeCount)
+    let idx: i64 = callEdgeCount
+    set64(ceCallers + idx * 8, callerFn)
+    set64(ceCallees + idx * 8, calleeFn)
+    set64(ceSpans + idx * 8, span)
+    set64(ceLocalGrants + idx * 8, localGrant)
+    set64(ceImports + idx * 8, impIdx)
+    set64(ceIndirects + idx * 8, if isIndirect { 1 } else { 0 })
+    callEdgeCount += 1
+}
+
+share fn fnEffectiveCaps(fnId: FnId) -> i64 {
+    if fnId < 0 or fnId >= capFnCap or fnTotalEff == 0 { return AuthNone }
+    return get64(fnTotalEff + fnId * 8)
+}
+
+share fn computeCapabilityFixpoint() {
+    ensureCapFnCap(if skelFnCount > 0 { skelFnCount - 1 } else { 0 })
+    for f of 0..skelFnCount {
+        let base: i64 = get64(fnDirectEff + f * 8) | skelFnAuth(f)
+        set64(fnTotalEff + f * 8, base)
+    }
+
+    mut changed: bool = true
+    mut iters: i64 = 0
+    while changed and iters < 64 {
+        changed = false
+        iters += 1
+        for ei of 0..callEdgeCount {
+            let u: FnId    = get64(ceCallers + ei * 8)
+            let v: FnId    = get64(ceCallees + ei * 8)
+            let grant: i64 = get64(ceLocalGrants + ei * 8)
+            let prop: i64  = get64(fnTotalEff + v * 8) & (~grant)
+            let cur: i64   = get64(fnTotalEff + u * 8)
+            if (cur | prop) != cur {
+                set64(fnTotalEff + u * 8, cur | prop)
+                changed = true
+            }
+        }
+    }
+}
+
+fn appendFnLabel(buf: Ptr, pos: i64, cap: i64, fnId: FnId) -> i64 {
+    let name: InternId = skelFnName(fnId)
+    mut p: i64 = appendBoundedText(buf, pos, cap, internPtr(name))
+    p = appendBoundedText(buf, p, cap, "()")
+    return p
+}
+
+// Build a shortest call-chain string `start() -> mid() -> leaf()` via BFS to an origin callee.
+fn buildCapChain(startFn: FnId, missingMask: i64, firstCallee: FnId, outBuf: Ptr, outCap: i64) -> i64 {
+    mut p: i64 = appendFnLabel(outBuf, 0, outCap, startFn)
+    mut root: FnId = startFn
+    if firstCallee >= 0 {
+        p = appendBoundedText(outBuf, p, outCap, " -> ")
+        p = appendFnLabel(outBuf, p, outCap, firstCallee)
+        root = firstCallee
+    }
+    let fnLimit: i64 = skelFnCount
+    if root < 0 or root >= fnLimit {
+        set8(outBuf + p, 0)
+        return p
+    }
+
+    let seen: Ptr   = mem_alloc(fnLimit)
+    let parent: Ptr = mem_alloc(fnLimit * 8)
+    let queue: Ptr  = mem_alloc(fnLimit * 8)
+    mem_zero(seen, fnLimit)
+    if startFn >= 0 and startFn < fnLimit {
+        set8(seen + startFn, 1)
+    }
+    set8(seen + root, 1)
+    set64(parent + root * 8, -1)
+    set64(queue, root)
+
+    mut qHead: i64 = 0
+    mut qTail: i64 = 1
+    mut leafFn: FnId = -1
+    mut fallbackFn: FnId = -1
+
+    while qHead < qTail and leafFn < 0 {
+        let u: FnId = get64(queue + qHead * 8)
+        qHead += 1
+        mut hasMissingCallee: bool = false
+        for ei of 0..callEdgeCount {
+            let edge: CallEdge = callEdgeAt(ei)
+            if edge.caller != u { continue }
+            let v: FnId = edge.callee
+            if v < 0 or v >= fnLimit { continue }
+            if ((get64(fnTotalEff + v * 8) & (~edge.localGrant)) & missingMask) == 0 { continue }
+            hasMissingCallee = true
+            if get8(seen + v) != 0 { continue }
+            set8(seen + v, 1)
+            set64(parent + v * 8, u)
+            set64(queue + qTail * 8, v)
+            qTail += 1
+        }
+        let directBase: i64 = get64(fnDirectEff + u * 8) | skelFnAuth(u)
+        if u != root and (directBase & missingMask) != 0 {
+            if fallbackFn < 0 { fallbackFn = u }
+            if not hasMissingCallee { leafFn = u }
+        }
+    }
+
+    if leafFn < 0 { leafFn = fallbackFn }
+    if leafFn >= 0 {
+        let pathRev: Ptr = mem_alloc(64 * 8)
+        mut pathLen: i64 = 0
+        mut cur: FnId = leafFn
+        while cur >= 0 and cur != root and pathLen < 64 {
+            set64(pathRev + pathLen * 8, cur)
+            pathLen += 1
+            cur = get64(parent + cur * 8)
+        }
+        mut idx: i64 = pathLen - 1
+        while idx >= 0 {
+            p = appendBoundedText(outBuf, p, outCap, " -> ")
+            p = appendFnLabel(outBuf, p, outCap, get64(pathRev + idx * 8))
+            idx -= 1
+        }
+    }
+
+    set8(outBuf + p, 0)
+    return p
+}
+
+fn emitCapDenied(
+    span: Span64, fnId: FnId, missingMask: i64, availMask: i64,
+    firstCallee: FnId, isCeiling: bool, depPath: Ptr
+) {
+    let chainBuf: Ptr = mem_alloc(512)
+    buildCapChain(fnId, missingMask, firstCallee, chainBuf, 512)
+    let reqStr: Ptr = formatCapMask(missingMask)
+    let availStr: Ptr = formatCapMask(availMask)
+
+    let msg: Ptr = mem_alloc(768)
+    mut p: i64 = 0
+    if isCeiling {
+        p = appendBoundedText(msg, p, 760, "dependency '")
+        p = appendBoundedText(msg, p, 760, if depPath != 0 { depPath } else { "<dep>" })
+        p = appendBoundedText(msg, p, 760, "' exceeds granted capability ceiling; required: ")
+        p = appendBoundedText(msg, p, 760, reqStr)
+        p = appendBoundedText(msg, p, 760, ", ceiling: ")
+        p = appendBoundedText(msg, p, 760, availStr)
+        p = appendBoundedText(msg, p, 760, " | chain: ")
+        p = appendBoundedText(msg, p, 760, chainBuf)
+    } else {
+        p = appendBoundedText(msg, p, 760, "missing capability in ")
+        p = appendFnLabel(msg, p, 760, fnId)
+        p = appendBoundedText(msg, p, 760, "; required: ")
+        p = appendBoundedText(msg, p, 760, reqStr)
+        p = appendBoundedText(msg, p, 760, ", available: ")
+        p = appendBoundedText(msg, p, 760, availStr)
+        p = appendBoundedText(msg, p, 760, " | chain: ")
+        p = appendBoundedText(msg, p, 760, chainBuf)
+    }
+    set8(msg + p, 0)
+
+    let hint: Ptr = mem_alloc(256)
+    mut hp: i64 = appendBoundedText(hint, 0, 250, "grant ")
+    hp = appendBoundedText(hint, hp, 250, reqStr)
+    hp = appendBoundedText(hint, hp, 250, " to the appropriate capability scope")
+    set8(hint + hp, 0)
+
+    let sym: InternId = skelFnName(fnId)
+    emitDiag("E-MOD-003", DiagExitSema, span, msg, hint, internPtr(sym), internLen(sym))
+}
+
+// Verify transitive function capability coverage and per-dependency capability isolation.
+share fn verifyTransitiveCapabilities() {
+    computeCapabilityFixpoint()
+
+    // 1. Per-dependency capability ceilings on cross-module call edges.
+    for ei of 0..callEdgeCount {
+        let edge: CallEdge = callEdgeAt(ei)
+        if edge.impIdx < 0 or edge.impIdx >= normImportCount { continue }
+
+        let imp: NormImport = normImportAt(edge.impIdx)
+        let isExt: bool = (imp.pathFlags & PathFlagScoped) != 0
+        if not imp.hasCap and not isExt { continue }
+
+        let ceiling: i64 = if imp.hasCap { imp.capGrant } else { AuthNone }
+        let calleeEff: i64 = get64(fnTotalEff + edge.callee * 8)
+        let excess: i64 = calleeEff & (~ceiling)
+        if excess != AuthNone {
+            emitCapDenied(edge.span, edge.caller, excess, ceiling, edge.callee, true, imp.origPath)
+        }
+    }
+
+    // 2. Every function's declared `with` set must cover its full transitive `Effects(f)`.
+    for f of 0..skelFnCount {
+        if skelFnBody(f) <= 0 { continue }
+        let needed: i64 = get64(fnTotalEff + f * 8)
+        let avail: i64  = skelFnAuth(f)
+        let missing: i64 = needed & (~avail)
+        if missing == AuthNone { continue }
+        mut triggerSpan: Span64 = cstSpan(skelFnTree(f), skelFnNode(f))
+        mut triggerCallee: FnId = -1
+        for ei of 0..callEdgeCount {
+            let edge: CallEdge = callEdgeAt(ei)
+            if edge.caller != f { continue }
+            if ((get64(fnTotalEff + edge.callee * 8) & (~edge.localGrant)) & missing) != 0 {
+                triggerSpan = edge.span
+                triggerCallee = edge.callee
+                break
+            }
+        }
+        if triggerCallee >= 0 {
+            emitCapDenied(triggerSpan, f, missing, avail, triggerCallee, false, 0)
+        }
+    }
+}

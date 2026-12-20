@@ -1,0 +1,231 @@
+summon ./state
+summon ./wide
+
+const SliceHeaderBytes: i64 = 16
+const SliceLenOff: i64      = 8
+const StrLenBackOff: i64    = 8
+
+share fn lowerFieldExpr(tree: Ptr, node: CstNode, tok: TokenId) -> SsaRef {
+    let tokens: Ptr = cstTokens(tree)
+    let baseNode: CstNode = cstFirst(tree, node)
+    let fieldName: InternId = streamVal(tokens, tok)
+
+    if cstKind(tree, baseNode) == NodeIdent {
+        let baseName: InternId = streamVal(tokens, cstTok(tree, baseNode))
+        if findLowerLocal(baseName) < 0 and (lowerCurRecvSid < 0 or findStructField(lowerCurRecvSid, baseName) < 0) and
+            isModuleAlias(lowerCurFile, baseName) {
+            let modGlob: GlobalId = findGlobalInModuleAlias(lowerCurFile, baseName, fieldName)
+            if modGlob >= 0 {
+                let gTy: TypeId = globalType(modGlob)
+                lowerLastType = gTy
+                if not globalIsMut(modGlob) {
+                    let val: i64 = globalVal(modGlob)
+                    if isFloatType(stripSecType(gTy)) {
+                        return emitIr(OpFConst, SecFlagNone, gTy, RefNone, RefNone, RefNone, val)
+                    }
+                    return emitNarrowNorm(emitConstTyped(gTy, val), gTy, SecFlagNone)
+                }
+                return emitLoad64Typed(emitGlobalAddr(irGlobOfSkel(modGlob)), gTy, secFlagsFromType(gTy))
+            }
+            let modEnum: EnumId = findEnumInModuleAlias(lowerCurFile, baseName, fieldName)
+            if modEnum >= 0 {
+                lowerLastType = makeEnumType(modEnum, 0, 0)
+                return emitConstI64(0)
+            }
+        }
+        let enumId: EnumId = findVisibleEnum(baseName, lowerCurFile)
+        if enumId >= 0 {
+            let varId: i64 = findVariant(enumId, fieldName)
+            if varId >= 0 {
+                lowerLastType = makeEnumType(enumId, 0, 0)
+                return emitConstTyped(lowerLastType, varDiscr(varId))
+            }
+        }
+    }
+
+    let baseVal: SsaRef = lowerExpr(tree, baseNode)
+    let baseTy: TypeId = stripSecType(lowerLastType)
+
+    if typeKind(baseTy) == KindStruct {
+        let fieldId: FieldId = findStructField(typeP1(baseTy), fieldName)
+        if fieldId >= 0 {
+            let fieldTy: TypeId = structFieldType(fieldId)
+            let addr: SsaRef = emitAddOffset(baseVal, structFieldOffset(fieldId))
+            lowerLastType = fieldTy
+            if isInlineAggregate(fieldTy) or isWideType(fieldTy) {
+                return addr
+            }
+            return lowerTypedLoad(addr, fieldTy, secFlagsFromType(fieldTy), fieldStorageBytes(fieldTy))
+        }
+    }
+
+    if typeKind(baseTy) == KindArray and internEq(fieldName, "len") {
+        lowerLastType = TyI64
+        return emitConstI64(typeP2(baseTy))
+    }
+    if typeKind(baseTy) == KindSlice and internEq(fieldName, "len") {
+        lowerLastType = TyI64
+        return emitLoad64(emitAddOffset(baseVal, SliceLenOff))
+    }
+    if typeKind(baseTy) == KindStr and internEq(fieldName, "len") {
+        lowerLastType = TyI64
+        return emitLoad64(emitSubOffset(baseVal, StrLenBackOff))
+    }
+    if typeKind(baseTy) == KindTuple and streamKind(tokens, tok) == TokInt {
+        let idx: i64 = streamVal(tokens, tok)
+        let elemTy: TypeId = if idx >= 0 and idx < typeExtraLen(baseTy) { typeExtraAt(baseTy, idx) } else { TyI64 }
+        lowerLastType = elemTy
+        return emitLoad64Typed(emitAddOffset(baseVal, idx * 8), elemTy, secFlagsFromType(elemTy))
+    }
+    return baseVal
+}
+
+share fn lowerStructLit(tree: Ptr, node: CstNode) -> SsaRef {
+    let tokens: Ptr = cstTokens(tree)
+    let nameNode: CstNode = cstNthChild(tree, node, 0)
+    let structId: StructId = findVisibleStruct(streamVal(tokens, cstTok(tree, nameNode)), lowerCurFile, true)
+    if structId < 0 { return emitConstI64(0) }
+
+    mut bytes: i64 = (structSize(structId) + 7) & (-8)
+    if bytes < 8 { bytes = 8 }
+    let structPtr: SsaRef = emitAlloca(bytes)
+
+    mut spread: CstNode = cstNext(tree, nameNode)
+    while spread != 0 {
+        if cstKind(tree, spread) == NodeSpread {
+            let basePtr: SsaRef = lowerExpr(tree, cstFirst(tree, spread))
+            let words: i64 = bytes / 8
+            for wi of 0..words {
+                let off: i64 = wi * 8
+                emitStore64(emitAddOffset(structPtr, off), emitLoad64(emitAddOffset(basePtr, off)))
+            }
+        }
+        spread = cstNext(tree, spread)
+    }
+
+    mut child: CstNode = cstNext(tree, nameNode)
+    while child != 0 {
+        if cstKind(tree, child) == NodeFieldInit {
+            let fieldName: InternId = streamVal(tokens, cstTok(tree, child))
+            let fieldId: FieldId = findStructField(structId, fieldName)
+            if fieldId >= 0 {
+                let valNode: CstNode = cstFirst(tree, child)
+                mut val: SsaRef = RefNone
+                if valNode != 0 {
+                    val = lowerExpr(tree, valNode)
+                } else {
+                    let locId: LocalId = findLowerLocal(fieldName)
+                    if locId >= 0 { val = emitLoad64(lowerLocalAddr(locId)) }
+                }
+                let valTy: TypeId = lowerLastType
+                let fieldTy: TypeId = structFieldType(fieldId)
+                let fieldAddr: SsaRef = emitAddOffset(structPtr, structFieldOffset(fieldId))
+                if isInlineAggregate(fieldTy) or isWideType(fieldTy) {
+                    let words: i64 = sretBytesForType(fieldTy) / 8
+                    emitWideCopy(fieldAddr, val, words, secFlagsFromType(fieldTy))
+                } else {
+                    let coerced: SsaRef = boxOptIfNeeded(boxSliceIfNeeded(val, valTy, fieldTy), valTy, fieldTy)
+                    lowerTypedStore(fieldAddr, coerced, secFlagsFromType(fieldTy), fieldStorageBytes(fieldTy))
+                }
+            }
+        }
+        child = cstNext(tree, child)
+    }
+
+    lowerLastType = makeStructType(structId, 0, 0)
+    return structPtr
+}
+
+share fn lowerArrayLit(tree: Ptr, node: CstNode) -> SsaRef {
+    let count: i64 = cstChildCount(tree, node)
+    if count <= 0 {
+        let header: SsaRef = emitAlloca(SliceHeaderBytes)
+        emitStore64(header, emitConstI64(0))
+        emitStore64(emitAddOffset(header, SliceLenOff), emitConstI64(0))
+        lowerLastType = makeSliceType(TyI64)
+        return header
+    }
+
+    let firstVal: SsaRef = lowerExpr(tree, cstNthChild(tree, node, 0))
+    let elemTy: TypeId = lowerLastType
+    let stride: i64 = arrayElemBytes(elemTy)
+    let inlineElem: bool = isInlineAggregate(elemTy) or isWideType(elemTy)
+    let dataPtr: SsaRef = emitAlloca(count * stride)
+    if inlineElem {
+        emitWideCopy(dataPtr, firstVal, stride / 8, secFlagsFromType(elemTy))
+    } else {
+        emitStore64(dataPtr, firstVal)
+    }
+
+    for i of 1..count {
+        let val: SsaRef = lowerExpr(tree, cstNthChild(tree, node, i))
+        let dst: SsaRef = emitAddOffset(dataPtr, i * stride)
+        if inlineElem {
+            emitWideCopy(dst, val, stride / 8, secFlagsFromType(elemTy))
+        } else {
+            emitStore64(dst, val)
+        }
+    }
+
+    lowerLastType = makeArrayType(elemTy, count)
+    return dataPtr
+}
+
+share fn lowerArrayRepeat(tree: Ptr, node: CstNode) -> SsaRef {
+    let tokens: Ptr = cstTokens(tree)
+    let fillVal: SsaRef = lowerExpr(tree, cstNthChild(tree, node, 0))
+    let elemTy: TypeId = lowerLastType
+    let cntNode: CstNode = cstNthChild(tree, node, 1)
+    let cntVal: SsaRef = lowerExpr(tree, cntNode)
+
+    mut allocCount: i64 = 64
+    if cstKind(tree, cntNode) == NodeLitInt {
+        allocCount = streamVal(tokens, cstTok(tree, cntNode))
+        if allocCount < 1 { allocCount = 1 }
+    }
+    let stride: i64 = arrayElemBytes(elemTy)
+    let inlineElem: bool = isInlineAggregate(elemTy) or isWideType(elemTy)
+    let dataPtr: SsaRef = emitAlloca(allocCount * stride)
+    let idxSlot: SsaRef = emitAlloca(8)
+    emitStore64(idxSlot, emitConstI64(0))
+
+    let hdrBlk: BlockId = newIrBlock()
+    let bodyBlk: BlockId = newIrBlock()
+    let doneBlk: BlockId = newIrBlock()
+    emitJump(hdrBlk)
+
+    setIrBlock(hdrBlk)
+    let curIdx: SsaRef = emitLoad64(idxSlot)
+    emitBranch(emitCmp(OpSLt, curIdx, cntVal), bodyBlk, doneBlk)
+
+    setIrBlock(bodyBlk)
+    let elemAddr: SsaRef = emitAdd(dataPtr, emitMul(curIdx, emitConstI64(stride)))
+    if inlineElem {
+        emitWideCopy(elemAddr, fillVal, stride / 8, secFlagsFromType(elemTy))
+    } else {
+        emitStore64(elemAddr, fillVal)
+    }
+    emitStore64(idxSlot, emitAddOffset(curIdx, 1))
+    emitJump(hdrBlk)
+
+    setIrBlock(doneBlk)
+    lowerLastType = makeArrayType(elemTy, allocCount)
+    return dataPtr
+}
+
+share fn lowerTupleLit(tree: Ptr, node: CstNode) -> SsaRef {
+    let count: i64 = cstChildCount(tree, node)
+    if count <= 0 {
+        lowerLastType = TyVoid
+        return emitConstI64(0)
+    }
+    let tupPtr: SsaRef = emitAlloca(count * 8)
+    let elemTypes: Ptr = mem_alloc(count * 8)
+    for i of 0..count {
+        let val: SsaRef = lowerExpr(tree, cstNthChild(tree, node, i))
+        set64(elemTypes + i * 8, lowerLastType)
+        emitStore64(emitAddOffset(tupPtr, i * 8), val)
+    }
+    lowerLastType = makeTupleType(elemTypes, count)
+    return tupPtr
+}

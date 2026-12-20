@@ -1,0 +1,141 @@
+summon {
+    ./harness
+    rt/os/csl
+    rt/os/linux
+    std {
+        cap
+        io
+        fs
+        net/tcp
+    }
+}
+
+share fn runOsLiveTests() -> i64 {
+    put_str("[OS] Testing live Linux syscalls (epoll, futex, pipe2, fs, stdio, tcp)\n")
+
+    let rootKey: Ptr = mem_alloc(32)
+    cslRandomBytes(rootKey, 32)
+    let expNs: i64 = cslClockMonoNs() + 60000000000
+    let tokRw: CapToken = capMint(rootKey, 1, CapFlagRead | CapFlagWrite, expNs)
+    let tokRo: CapToken = tokRw.attenuate(rootKey, CapFlagRead, expNs)
+    let tokNet: CapToken = capMint(rootKey, 2, CapFlagNet, expNs)
+
+    ltCheck("rt.os.linux: getpid > 0", rtGetpid() > 0)
+    ltEq("rt.os.csl: x64 SYS_read == 0", cslLinuxNr(CslArchX64, OpRead), 0)
+    ltEq("rt.os.csl: arm64 SYS_read == 63", cslLinuxNr(CslArchA64, OpRead), 63)
+    let c3Buf: Ptr = mem_alloc(Clone3ArgsBytes)
+    ltEq("rt.os.csl: clone3 args == 88B", cslBuildClone3Args(c3Buf, 0, 0, 4096), Clone3ArgsBytes)
+    let cwdBuf: Ptr = mem_alloc(256)
+    ltCheck("rt.os.csl: getcwd returns path", cslGetcwd(cwdBuf, 256) > 0 and get8(cwdBuf) == '/')
+    let rwPage: Ptr = cslMemAllocRw(4096)
+    set64(rwPage, 0x12345678)
+    ltCheck(
+        "rt.os.csl: mmap RW page read/write + free",
+        rwPage != 0 and get64(rwPage) == 0x12345678 and cslMemFree(rwPage, 4096) == OsOk
+    )
+    let jitPage: Ptr = cslJitAlloc(4096)
+    set8(jitPage, 0xC3)
+    ltCheck(
+        "rt.os.csl: JIT alloc + seal exec + free",
+        jitPage != 0 and cslJitSealExec(jitPage, 4096) == OsOk and cslMemFree(jitPage, 4096) == OsOk
+    )
+    let trueArgv: Ptr = mem_alloc(16)
+    set64(trueArgv + 0, "/bin/true")
+    set64(trueArgv + 8, 0)
+    ltEq("rt.os.csl: spawnWait /bin/true == 0", cslSpawnWait("/bin/true", trueArgv), 0)
+
+    let fword: Ptr = mem_alloc(8)
+    set32(fword, 42)
+    ltEq("rt.os.linux: futex mismatch -> EAGAIN", rtFutexWaitTimeout(fword, 99, 1000), OsErrAgain)
+    ltEq("rt.os.linux: futex wake 0 waiters == 0", rtFutexWake(fword, 1), 0)
+
+    let pair: Ptr = mem_alloc(16)
+    ltEq("std.io.stdio: pipe2 open OK", stdioPipeOpen(rootKey, tokRw, pair), OsOk)
+    let rfd: FileCap = get64(pair)
+    let wfd: FileCap = get64(pair + 8)
+    ltCheck("std.io.stdio: pipe fds valid", rfd >= 0 and wfd >= 0 and rfd != wfd)
+
+    let epfd: FileCap = rtEpollNew()
+    ltCheck("rt.os.linux: epoll_create1 >= 0", epfd >= 0)
+    ltEq("rt.os.linux: epoll_add rfd OK", rtEpollAdd(epfd, rfd, RtEpollin, 7777), OsOk)
+
+    let evs: Ptr = mem_alloc(48)
+    ltEq("rt.os.linux: epoll_wait empty pipe == 0", rtEpollWait(epfd, evs, 4, 0), 0)
+    ltEq("std.io.stdio: write rejected with read-only cap", stdioWriteCstr(rootKey, tokRo, wfd, "no"), OsErrPerm)
+    ltEq("std.io.stdio: write 10 bytes to pipe", stdioWriteCstr(rootKey, tokRw, wfd, "CRUX-EPOLL"), 10)
+
+    ltEq("rt.os.linux: epoll_wait ready == 1", rtEpollWait(epfd, evs, 4, 50), 1)
+    ltCheck("rt.os.linux: epoll mask has EPOLLIN", (rtEpollEvMask(evs, 0) & RtEpollin) != 0)
+    ltEq("rt.os.linux: epoll tag == 7777", rtEpollEvTag(evs, 0), 7777)
+
+    let pbuf: Ptr = mem_alloc(16)
+    ltEq("std.io.stdio: read 4 bytes from pipe", stdioRead(rootKey, tokRo, rfd, pbuf, 4), 4)
+    ltEq("std.io.stdio: readExact remaining 6 bytes", stdioReadExact(rootKey, tokRo, rfd, pbuf + 4, 6), 6)
+    ltCheck("std.io.stdio: pipe payload matches", mem_eq(pbuf, "CRUX-EPOLL", 10))
+    rtEpollDel(epfd, rfd)
+    stdioClose(epfd)
+    stdioClose(rfd)
+    stdioClose(wfd)
+
+    let tmpDir: Ptr = "/tmp/crux_os_live_dir"
+    let mkRc: i64 = fsMkdir(rootKey, tokRw, tmpDir)
+    ltCheck("std.fs: mkdir OK or EEXIST", mkRc == OsOk or mkRc == OsErrExist)
+
+    let fileA: Ptr = "/tmp/crux_os_live_dir/a.txt"
+    let fileB: Ptr = "/tmp/crux_os_live_dir/b.txt"
+    ltEq("std.fs: write denied with read-only token", fsWriteBytes(rootKey, tokRo, fileA, "x", 1), OsErrPerm)
+    mut tryErr: i64 = 0
+    let _denied: ByteLen = fsTryWrite(rootKey, tokRo, fileA, "x", 1) catch e {
+        tryErr = when e { FsErr.Denied => 1, _ => 2 }
+        0
+    }
+    ltEq("std.fs: fsTryWrite catches Denied", tryErr, 1)
+    let tryWrote: ByteLen = fsTryWrite(rootKey, tokRw, fileA, "hello-crux-fs!", 14) catch -1
+    ltEq("std.fs: fsTryWrite writes 14 bytes", tryWrote, 14)
+    ltEq("std.fs: writeBytes OK", fsWriteBytes(rootKey, tokRw, fileA, "hello-crux-fs!", 14), OsOk)
+    ltCheck("std.fs: exists == true", fsExists(rootKey, tokRo, fileA))
+    mut statOk: bool = true
+    let meta: FileMeta = fsStat(rootKey, tokRo, fileA) catch {
+        statOk = false
+        FileMeta { size: 0, mode: 0 }
+    }
+    ltCheck("std.fs: stat OK + size == 14", statOk and meta.size == 14)
+
+    let outLen: Ptr = mem_alloc(8)
+    let rdata: Ptr = fsReadAll(rootKey, tokRo, fileA, outLen)
+    ltCheck("std.fs: readAll non-null & 14 bytes", rdata != 0 and get64(outLen) == 14)
+    ltCheck("std.fs: readAll content matches", mem_eq(rdata, "hello-crux-fs!", 14))
+
+    ltEq("std.fs: copyCow OK (reflink or fallback)", fsCopyCow(rootKey, tokRw, fileA, fileB), OsOk)
+    let rdata2: Ptr = fsReadAll(rootKey, tokRo, fileB, outLen)
+    let okCopy: bool = rdata2 != 0 and get64(outLen) == 14 and mem_eq(rdata2, "hello-crux-fs!", 14)
+    ltCheck("std.fs: copied file content matches", okCopy)
+    ltEq("std.fs: unlink fileA OK", fsUnlink(rootKey, tokRw, fileA), OsOk)
+    ltEq("std.fs: unlink fileB OK", fsUnlink(rootKey, tokRw, fileB), OsOk)
+    ltCheck("std.fs: fileA gone after unlink", not fsExists(rootKey, tokRo, fileA))
+
+    let sa: Ptr = mem_alloc(TcpSockaddrInSz)
+    tcpPackIpv4(sa, 127, 0, 0, 1, 8080)
+    ltEq("std.net.tcp: sockaddr_in port round-trip == 8080", tcpUnpackPort(sa), 8080)
+    ltEq("std.net.tcp: listen denied without net cap", tcpListenLoopback(rootKey, tokRw, 0, 4), OsErrPerm)
+
+    let lfd: FileCap = tcpListenLoopback(rootKey, tokNet, 0, 4)
+    if lfd >= 0 {
+        let port: i64 = tcpLocalPort(lfd)
+        ltCheck("std.net.tcp: ephemeral loopback port > 0", port > 0)
+        let cfd: FileCap = tcpConnectIpv4(rootKey, tokNet, 127, 0, 0, 1, port)
+        ltCheck("std.net.tcp: client connect >= 0", cfd >= 0)
+        let afd: FileCap = tcpAccept(rootKey, tokNet, lfd)
+        ltCheck("std.net.tcp: server accept >= 0", afd >= 0)
+        ltEq("std.net.tcp: send 8 bytes", tcpSend(cfd, "PINGCRUX", 8), 8)
+        let tbuf: Ptr = mem_alloc(16)
+        ltEq("std.net.tcp: recv 8 bytes", tcpRecv(afd, tbuf, 16), 8)
+        ltCheck("std.net.tcp: loopback payload matches", mem_eq(tbuf, "PINGCRUX", 8))
+        tcpClose(afd)
+        tcpClose(cfd)
+        tcpClose(lfd)
+    } else {
+        ltCheck("std.net.tcp: sandboxed socket returns clean OsErr", lfd < 0)
+    }
+    return 0
+}

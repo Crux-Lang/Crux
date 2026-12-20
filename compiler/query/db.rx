@@ -1,0 +1,100 @@
+summon ./store
+
+// Lex a source file if its content changed since the last verified revision
+share fn queryLex(id: FileId) -> Ptr {
+    if not queryHasFile(id) { return 0 }
+    if qFileLexVer(id) == queryRev { return qFileLexToks(id) }
+    if not queryPush(QueryKindLex, id) { return 0 }
+
+    let cached: Ptr = qFileLexToks(id)
+    if cached == 0 or qFileSrcChg(id) > qFileLexVer(id) {
+        let tokens: Ptr = lexSource(id, qFileSrc(id), qFileLen(id), qFileInterp(id))
+        setQFileLex(id, tokens, queryRev)
+        statLexRuns += 1
+    }
+
+    setQFileLexVer(id, queryRev)
+    queryPop()
+    return qFileLexToks(id)
+}
+
+share fn queryParse(id: FileId) -> Ptr {
+    if not queryHasFile(id) { return 0 }
+    if qFileParseVer(id) == queryRev { return qFileTree(id) }
+    if not queryPush(QueryKindParse, id) { return 0 }
+
+    let tokens: Ptr = queryLex(id)
+    let prev: Ptr   = qFileTree(id)
+
+    if prev == 0 or qFileLexChg(id) > qFileParseVer(id) {
+        let tree: Ptr   = parseModule(tokens)
+        let fresh: Ptr  = mem_alloc(32)
+        let stored: Ptr = qFileCstHash(id)
+        hashFullCst(tree, fresh)
+
+        if prev == 0 or not digestsEqual(stored, fresh) {
+            mem_copy(stored, fresh, 32)
+            setQFileParseChg(id, queryRev)
+        } else {
+            statEarlyCutoffs += 1
+        }
+        setQFileTree(id, tree)
+        statParseRuns += 1
+    }
+
+    setQFileParseVer(id, queryRev)
+    queryPop()
+    return qFileTree(id)
+}
+
+// Recompute a file's declaration-only hash, cutting off consumers when only bodies changed
+share fn querySkeleton(id: FileId) -> Ptr {
+    if not queryHasFile(id) { return 0 }
+    if qFileSkelVer(id) == queryRev { return fileSkelHash(id) }
+    if not queryPush(QueryKindSkel, id) { return 0 }
+
+    let tree: Ptr   = queryParse(id)
+    let first: bool = qFileSkelChg(id) == 0
+
+    if first or qFileParseChg(id) > qFileSkelVer(id) {
+        let fresh: Ptr  = mem_alloc(32)
+        let stored: Ptr = fileSkelHash(id)
+        hashDeclSkeleton(tree, fresh)
+
+        if first or not digestsEqual(stored, fresh) {
+            mem_copy(stored, fresh, 32)
+            setQFileSkelChg(id, queryRev)
+        } else {
+            statEarlyCutoffs += 1
+        }
+        statSkelRuns += 1
+    }
+
+    setQFileSkelVer(id, queryRev)
+    queryPop()
+    return fileSkelHash(id)
+}
+
+share fn queryDownstream(consumer: FileId, target: FileId) -> i64 {
+    if consumer < 0 or not queryHasFile(target) { return -1 }
+    ensureQueryFileCap(consumer)
+
+    let sameTarget: bool = qFileDepTgt(consumer) == target
+    if qFileDepVer(consumer) == queryRev and sameTarget {
+        return qFileDepVal(consumer)
+    }
+    if not queryPush(QueryKindDep, consumer) { return -1 }
+
+    querySkeleton(target)
+    let prevVer: i64 = qFileDepVer(consumer)
+
+    if prevVer == 0 or not sameTarget or qFileSkelChg(target) > prevVer {
+        let items: i64 = cstChildCount(qFileTree(target), 1)
+        setQFileDep(consumer, items, target, queryRev)
+        statDepRuns += 1
+    }
+
+    setQFileDepVer(consumer, queryRev)
+    queryPop()
+    return qFileDepVal(consumer)
+}

@@ -1,0 +1,538 @@
+summon sema/skeleton/driver
+summon core/softfloat
+
+// Compile-time evaluator (`bake` / `const`) with deterministic SoftFloat math,
+// bounded step fuel, and call-depth guards so compile-time code cannot diverge.
+// All evaluation state lives in an explicit `CtfeCtx` (zero module-level globals).
+
+share enum EvalStatus {
+    Ok,
+    Return,
+    Break,
+    Continue,
+    Fail,
+    Trap
+}
+
+share const EvalMaxSteps: i64  = 200000
+share const EvalMaxFrames: i64 = 64
+
+const CtfeMaxVars: i64    = 256
+const CtfeMaxParams: i64  = 32
+const InitConstCap: i64   = 256
+
+// Avoid overflowing the literal -9223372036854775808 during unary negation.
+const EvalI64Min: i64 = -9223372036854775807 - 1
+
+struct CtfeVar {
+    name:    InternId,
+    val:     i64,
+    isFloat: bool
+}
+
+share struct CtfeResult {
+    val:     i64,
+    isFloat: bool,
+    status:  EvalStatus
+}
+
+share struct CtfeCtx {
+    status:        EvalStatus,
+    val:           i64,
+    isFloat:       bool,
+    steps:         i64,
+    depth:         i64,
+    varCount:      i64,
+    vars:          [CtfeVar; 256],
+    constState:    Ptr,
+    constStateCap: i64
+}
+
+share fn ctfeNew() -> CtfeCtx {
+    return CtfeCtx {
+        status:        EvalStatus.Ok,
+        val:           0,
+        isFloat:       false,
+        steps:         0,
+        depth:         0,
+        varCount:      0,
+        vars:          [CtfeVar { name: 0, val: 0, isFloat: false }; 256],
+        constState:    0,
+        constStateCap: 0
+    }
+}
+
+mut fn CtfeCtx.ensureConstStateCap(needed: i64) {
+    if .constState != 0 and needed < .constStateCap { return }
+    mut nextCap: i64 = if .constStateCap > 0 { .constStateCap } else { InitConstCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    let nextBuf: Ptr = mem_alloc(nextCap)
+    mem_zero(nextBuf, nextCap)
+    if .constState != 0 and .constStateCap > 0 {
+        mem_copy(nextBuf, .constState, .constStateCap)
+    }
+    .constState    = nextBuf
+    .constStateCap = nextCap
+}
+
+// Charge one evaluation step and trap with E-CE5-001 if fuel is exhausted.
+mut fn CtfeCtx.tick(span: Span64) -> bool {
+    .steps += 1
+    if .steps > EvalMaxSteps {
+        if .status != EvalStatus.Trap {
+            emitDiag(
+                "E-CE5-001", DiagExitSema, span, "compile-time step limit exceeded (CE5)",
+                "bound compile-time loops or recursion", 0, 0
+            )
+        }
+        .status = EvalStatus.Trap
+        return false
+    }
+    return .status == EvalStatus.Ok
+}
+
+mut fn CtfeCtx.trap(code: Ptr, span: Span64, msg: Ptr) -> i64 {
+    if .status != EvalStatus.Trap {
+        emitDiag(code, DiagExitSema, span, msg, 0, 0, 0)
+    }
+    .status = EvalStatus.Trap
+    .val = 0
+    return 0
+}
+
+fn CtfeCtx.findVar(name: InternId, base: i64) -> i64 {
+    mut i: i64 = .varCount - 1
+    while i >= base {
+        if .vars[i].name == name { return i }
+        i -= 1
+    }
+    return -1
+}
+
+mut fn CtfeCtx.pushVar(name: InternId, val: i64, isFloat: bool, span: Span64) {
+    if .varCount >= CtfeMaxVars {
+        .trap("E-CE5-001", span, "compile-time local binding limit exceeded (CE5)")
+        return
+    }
+    let idx: i64 = .varCount
+    .varCount += 1
+    .vars[idx] = CtfeVar { name: name, val: val, isFloat: isFloat }
+}
+
+mut fn CtfeCtx.evalFloatOp(op: i64, lhs: i64, rhs: i64) -> i64 {
+    .isFloat = false
+    when op {
+        TokPlus => {
+            .isFloat = true
+            return f64Add(lhs, rhs)
+        }
+        TokMinus => {
+            .isFloat = true
+            return f64Sub(lhs, rhs)
+        }
+        TokStar => {
+            .isFloat = true
+            return f64Mul(lhs, rhs)
+        }
+        TokSlash => {
+            .isFloat = true
+            return f64Div(lhs, rhs)
+        }
+        TokEqEq   => { return if f64Eq(lhs, rhs) { 1 } else { 0 } }
+        TokBangEq => { return if not f64Eq(lhs, rhs) { 1 } else { 0 } }
+        TokLt     => { return if f64Lt(lhs, rhs) { 1 } else { 0 } }
+        TokLe     => { return if f64Le(lhs, rhs) { 1 } else { 0 } }
+        TokGt     => { return if f64Lt(rhs, lhs) { 1 } else { 0 } }
+        TokGe     => { return if f64Le(rhs, lhs) { 1 } else { 0 } }
+        _         => { return 0 }
+    }
+}
+
+mut fn CtfeCtx.evalIntOp(tree: Ptr, node: CstNode, op: i64, lhs: i64, rhs: i64) -> i64 {
+    when op {
+        TokPlus  => { return lhs + rhs }
+        TokMinus => { return lhs - rhs }
+        TokStar  => { return lhs * rhs }
+        TokSlash => {
+            if rhs == 0 or (lhs == EvalI64Min and rhs == -1) {
+                return .trap("E-CE2-001", cstSpan(tree, node), "integer division fault in const/bake (CE2)")
+            }
+            return lhs / rhs
+        }
+        TokPercent => {
+            if rhs == 0 or (lhs == EvalI64Min and rhs == -1) {
+                return .trap("E-CE2-001", cstSpan(tree, node), "integer modulo fault in const/bake (CE2)")
+            }
+            return lhs % rhs
+        }
+        TokAmp    => { return lhs & rhs }
+        TokPipe   => { return lhs | rhs }
+        TokCaret  => { return lhs ^ rhs }
+        TokShl    => { return lhs << (rhs & 63) }
+        TokShr    => { return lhs >> (rhs & 63) }
+        TokEqEq   => { return if lhs == rhs { 1 } else { 0 } }
+        TokBangEq => { return if lhs != rhs { 1 } else { 0 } }
+        TokLt     => { return if lhs < rhs { 1 } else { 0 } }
+        TokLe     => { return if lhs <= rhs { 1 } else { 0 } }
+        TokGt     => { return if lhs > rhs { 1 } else { 0 } }
+        TokGe     => { return if lhs >= rhs { 1 } else { 0 } }
+        _         => { return 0 }
+    }
+}
+
+mut fn CtfeCtx.evalAssign(tree: Ptr, stmt: CstNode, base: i64) {
+    let lhs: CstNode = cstNthChild(tree, stmt, 0)
+    let rhs: i64     = .evalExpr(tree, cstNthChild(tree, stmt, 1), base)
+    let rhsFlt: bool = .isFloat
+    if .status != EvalStatus.Ok or cstKind(tree, lhs) != NodeIdent { return }
+    let idx: i64 = .findVar(streamVal(cstTokens(tree), cstTok(tree, lhs)), base)
+    if idx < 0 { return }
+
+    let op: i64   = streamKind(cstTokens(tree), cstTok(tree, stmt))
+    let cur: i64  = .vars[idx].val
+    mut next: i64 = rhs
+    if op == TokPlusEq {
+        next = if rhsFlt { f64Add(cur, rhs) } else { cur + rhs }
+    } else if op == TokMinusEq {
+        next = if rhsFlt { f64Sub(cur, rhs) } else { cur - rhs }
+    } else if op == TokStarEq {
+        next = if rhsFlt { f64Mul(cur, rhs) } else { cur * rhs }
+    } else if op == TokSlashEq {
+        if not rhsFlt and (rhs == 0 or (cur == EvalI64Min and rhs == -1)) {
+            .trap("E-CE2-001", cstSpan(tree, stmt), "integer division fault in const/bake (CE2)")
+        } else {
+            next = if rhsFlt { f64Div(cur, rhs) } else { cur / rhs }
+        }
+    }
+    .vars[idx].val = next
+    .vars[idx].isFloat = rhsFlt
+}
+
+mut fn CtfeCtx.evalWhile(tree: Ptr, stmt: CstNode, base: i64) {
+    let count: i64    = cstChildCount(tree, stmt)
+    let cond: CstNode = cstNthChild(tree, stmt, count - 2)
+    let body: CstNode = cstNthChild(tree, stmt, count - 1)
+    while .status == EvalStatus.Ok and .tick(cstSpan(tree, stmt)) {
+        let ok: i64 = .evalExpr(tree, cond, base)
+        if .status != EvalStatus.Ok or ok == 0 { break }
+        .evalBlock(tree, body, base)
+        if .status == EvalStatus.Continue {
+            .status = EvalStatus.Ok
+            continue
+        }
+        if .status == EvalStatus.Break {
+            .status = EvalStatus.Ok
+            break
+        }
+    }
+}
+
+mut fn CtfeCtx.evalFor(tree: Ptr, stmt: CstNode, base: i64) {
+    let count: i64     = cstChildCount(tree, stmt)
+    let pat: CstNode   = cstNthChild(tree, stmt, count - 3)
+    let range: CstNode = cstNthChild(tree, stmt, count - 2)
+    let body: CstNode  = cstNthChild(tree, stmt, count - 1)
+    if cstKind(tree, range) != NodeRange { return }
+
+    let lo: i64  = .evalExpr(tree, cstNthChild(tree, range, 0), base)
+    let hi: i64  = .evalExpr(tree, cstNthChild(tree, range, 1), base)
+    let end: i64 = if (cstFlags(tree, range) & CstFlagInclusive) != 0 { hi + 1 } else { hi }
+    let name: InternId = streamVal(cstTokens(tree), cstTok(tree, pat))
+
+    mut cur: i64 = lo
+    while cur < end and .status == EvalStatus.Ok and .tick(cstSpan(tree, stmt)) {
+        let saved: i64 = .varCount
+        .pushVar(name, cur, false, cstSpan(tree, pat))
+        .evalBlock(tree, body, base)
+        .varCount = saved
+        if .status == EvalStatus.Continue {
+            .status = EvalStatus.Ok
+        } else if .status == EvalStatus.Break {
+            .status = EvalStatus.Ok
+            break
+        }
+        cur += 1
+    }
+}
+
+mut fn CtfeCtx.evalBlock(tree: Ptr, blk: CstNode, base: i64) -> i64 {
+    let savedVars: i64 = .varCount
+    mut lastVal: i64   = 0
+    mut lastFlt: bool  = false
+    mut stmt: CstNode  = cstFirst(tree, blk)
+
+    while stmt != 0 and .status == EvalStatus.Ok {
+        if not .tick(cstSpan(tree, stmt)) { break }
+        let kind: i64 = cstKind(tree, stmt)
+
+        if kind == NodeStmtLet or kind == NodeStmtMut {
+            let nameNode: CstNode = cstNthChild(tree, stmt, 0)
+            let initNode: CstNode = cstNthChild(tree, stmt, cstChildCount(tree, stmt) - 1)
+            let val: i64 = .evalExpr(tree, initNode, base)
+            if .status == EvalStatus.Ok {
+                .pushVar(streamVal(cstTokens(tree), cstTok(tree, nameNode)), val, .isFloat, cstSpan(tree, nameNode))
+            }
+        } else if kind == NodeStmtAssign {
+            .evalAssign(tree, stmt, base)
+        } else if kind == NodeStmtReturn {
+            let expr: CstNode = cstFirst(tree, stmt)
+            if expr != 0 {
+                lastVal = .evalExpr(tree, expr, base)
+                lastFlt = .isFloat
+            } else {
+                lastVal = 0
+                lastFlt = false
+            }
+            if .status == EvalStatus.Ok { .status = EvalStatus.Return }
+            break
+        } else if kind == NodeStmtBreak {
+            .status = EvalStatus.Break
+            break
+        } else if kind == NodeStmtCont {
+            .status = EvalStatus.Continue
+            break
+        } else if kind == NodeStmtWhile {
+            .evalWhile(tree, stmt, base)
+        } else if kind == NodeStmtFor {
+            .evalFor(tree, stmt, base)
+        } else if kind == NodeStmtEnsure {
+            let ok: i64 = .evalExpr(tree, cstNthChild(tree, stmt, 0), base)
+            if .status == EvalStatus.Ok and ok == 0 {
+                lastVal = .evalBlock(tree, cstNthChild(tree, stmt, 1), base)
+                lastFlt = .isFloat
+            }
+        } else if kind == NodeStmtExpr {
+            lastVal = .evalExpr(tree, cstFirst(tree, stmt), base)
+            lastFlt = .isFloat
+        }
+        stmt = cstNext(tree, stmt)
+    }
+
+    .varCount = savedVars
+    .val = lastVal
+    .isFloat = lastFlt
+    return lastVal
+}
+
+mut fn CtfeCtx.evalBinary(tree: Ptr, node: CstNode, op: i64, base: i64) -> i64 {
+    let lhs: i64     = .evalExpr(tree, cstNthChild(tree, node, 0), base)
+    let lhsFlt: bool = .isFloat
+    if .status != EvalStatus.Ok { return 0 }
+
+    if op == TokAnd {
+        if lhs == 0 { return 0 }
+        return if .evalExpr(tree, cstNthChild(tree, node, 1), base) != 0 { 1 } else { 0 }
+    }
+    if op == TokOr {
+        if lhs != 0 { return 1 }
+        return if .evalExpr(tree, cstNthChild(tree, node, 1), base) != 0 { 1 } else { 0 }
+    }
+
+    let rhs: i64     = .evalExpr(tree, cstNthChild(tree, node, 1), base)
+    let rhsFlt: bool = .isFloat
+    if .status != EvalStatus.Ok { return 0 }
+    if lhsFlt or rhsFlt {
+        return .evalFloatOp(op, lhs, rhs)
+    }
+    return .evalIntOp(tree, node, op, lhs, rhs)
+}
+
+mut fn CtfeCtx.evalCall(tree: Ptr, node: CstNode, base: i64) -> i64 {
+    let callee: CstNode = cstNthChild(tree, node, 0)
+    if cstKind(tree, callee) != NodeIdent { return 0 }
+    let name: InternId = streamVal(cstTokens(tree), cstTok(tree, callee))
+
+    if internEq(name, "f64_to_bits") {
+        let bits: i64 = .evalExpr(tree, cstNthChild(tree, node, 1), base)
+        if f64IsNaN(bits) {
+            return .trap("E-CE6-001", cstSpan(tree, node), "NaN bit-cast forbidden in const/bake (CE6)")
+        }
+        .isFloat = false
+        return bits
+    }
+
+    let fnId: FnId = findFn(name, -1)
+    if fnId < 0 { return 0 }
+    if skelFnAuth(fnId) != AuthNone {
+        return .trap("E-CE4-001", cstSpan(tree, node), "calling non-pure function forbidden in const/bake (CE4)")
+    }
+    if .depth >= EvalMaxFrames {
+        return .trap("E-CE5-001", cstSpan(tree, node), "compile-time recursion depth exceeded (CE5)")
+    }
+
+    let paramStart: i64 = skelFnParamStart(fnId)
+    let paramCount: i64 = skelFnParamCount(fnId)
+    if paramCount > CtfeMaxParams {
+        return .trap("E-CE5-001", cstSpan(tree, node), "compile-time call exceeds parameter limit (CE5)")
+    }
+
+    mut args: [CtfeVar; 32] = [CtfeVar { name: 0, val: 0, isFloat: false }; 32]
+    for i of 0..paramCount {
+        let v: i64 = .evalExpr(tree, cstNthChild(tree, node, i + 1), base)
+        args[i] = CtfeVar { name: skelParamName(paramStart + i), val: v, isFloat: .isFloat }
+        if .status != EvalStatus.Ok { return 0 }
+    }
+
+    let nextBase: i64 = .varCount
+    let callSpan: Span64 = cstSpan(tree, node)
+    for i of 0..paramCount {
+        .pushVar(args[i].name, args[i].val, args[i].isFloat, callSpan)
+    }
+
+    .depth += 1
+    let ret: i64     = .evalBlock(skelFnTree(fnId), skelFnBody(fnId), nextBase)
+    let retFlt: bool = .isFloat
+    .depth -= 1
+    .varCount = nextBase
+    if .status == EvalStatus.Return {
+        .status = EvalStatus.Ok
+    }
+    .isFloat = retFlt
+    return ret
+}
+
+mut fn CtfeCtx.evalCatch(tree: Ptr, node: CstNode, base: i64) -> i64 {
+    let val: i64 = .evalExpr(tree, cstNthChild(tree, node, 0), base)
+    if .status == EvalStatus.Trap { return 0 }
+    if .status != EvalStatus.Fail { return val }
+
+    let err: i64 = .val
+    .status = EvalStatus.Ok
+    if cstChildCount(tree, node) >= 3 {
+        let saved: i64 = .varCount
+        let errNode: CstNode = cstNthChild(tree, node, 1)
+        .pushVar(streamVal(cstTokens(tree), cstTok(tree, errNode)), err, false, cstSpan(tree, errNode))
+        let res: i64 = .evalBlock(tree, cstNthChild(tree, node, 2), base)
+        .varCount = saved
+        return res
+    }
+    let fallback: CstNode = cstNthChild(tree, node, 1)
+    if cstKind(tree, fallback) == NodeBlock {
+        return .evalBlock(tree, fallback, base)
+    }
+    return .evalExpr(tree, fallback, base)
+}
+
+mut fn CtfeCtx.evalUnary(tree: Ptr, node: CstNode, op: i64, base: i64) -> i64 {
+    let val: i64  = .evalExpr(tree, cstFirst(tree, node), base)
+    let flt: bool = .isFloat
+    if op == TokMinus {
+        if flt {
+            .isFloat = true
+            return f64Neg(val)
+        }
+        return -val
+    }
+    if op == TokTilde { return ~val }
+    if op == TokNot   { return if val == 0 { 1 } else { 0 } }
+    return val
+}
+
+mut fn CtfeCtx.evalExpr(tree: Ptr, node: CstNode, base: i64) -> i64 {
+    if node <= 0 or not .tick(cstSpan(tree, node)) { return 0 }
+    let ts: Ptr      = cstTokens(tree)
+    let kind: i64    = cstKind(tree, node)
+    let tok: TokenId = cstTok(tree, node)
+    .isFloat = false
+
+    if kind == NodeLitInt or kind == NodeLitChar or kind == NodeLitStr {
+        return streamVal(ts, tok)
+    }
+    if kind == NodeLitBool {
+        return if streamKind(ts, tok) == TokTrue { 1 } else { 0 }
+    }
+    if kind == NodeLitNone { return 0 }
+    if kind == NodeLitFloat {
+        .isFloat = true
+        return streamVal(ts, tok)
+    }
+    if kind == NodeIdent {
+        let name: InternId = streamVal(ts, tok)
+        let idx: i64 = .findVar(name, base)
+        if idx >= 0 {
+            .isFloat = .vars[idx].isFloat
+            return .vars[idx].val
+        }
+        let gid: GlobalId = findGlobal(name)
+        if gid >= 0 and globalIsConst(gid) {
+            return .evalConst(gid, cstSpan(tree, node))
+        }
+        return 0
+    }
+    if kind == NodeStmtUnchecked {
+        return .trap("E-CE4-001", cstSpan(tree, node), "'unchecked' block forbidden in const/bake (CE4)")
+    }
+    if kind == NodeStmtPanic {
+        return .trap("E-CE2-001", cstSpan(tree, node), "'panic' trap during const/bake evaluation (CE2)")
+    }
+    if kind == NodeStmtFail {
+        let err: i64 = .evalExpr(tree, cstFirst(tree, node), base)
+        if .status == EvalStatus.Ok {
+            .status = EvalStatus.Fail
+            .val = err
+        }
+        return err
+    }
+    if kind == NodeTry    { return .evalExpr(tree, cstFirst(tree, node), base) }
+    if kind == NodeCatch  { return .evalCatch(tree, node, base) }
+    if kind == NodeUnary  { return .evalUnary(tree, node, streamKind(ts, tok), base) }
+    if kind == NodeBinary { return .evalBinary(tree, node, streamKind(ts, tok), base) }
+    if kind == NodeIf {
+        let cond: i64 = .evalExpr(tree, cstNthChild(tree, node, 0), base)
+        if .status != EvalStatus.Ok { return 0 }
+        if cond != 0 { return .evalBlock(tree, cstNthChild(tree, node, 1), base) }
+        let els: CstNode = cstNthChild(tree, node, 2)
+        if els == 0 { return 0 }
+        if cstKind(tree, els) == NodeBlock { return .evalBlock(tree, els, base) }
+        return .evalExpr(tree, els, base)
+    }
+    if kind == NodeBlock { return .evalBlock(tree, node, base) }
+    if kind == NodeBakeExpr {
+        let inner: CstNode = cstFirst(tree, node)
+        if cstKind(tree, inner) == NodeBlock { return .evalBlock(tree, inner, base) }
+        return .evalExpr(tree, inner, base)
+    }
+    if kind == NodeCall { return .evalCall(tree, node, base) }
+    return 0
+}
+
+share mut fn CtfeCtx.evalConst(gid: GlobalId, span: Span64) -> i64 {
+    if gid < 0 or gid >= skelGlobalCount { return 0 }
+    .ensureConstStateCap(gid)
+    let state: i64 = get8(.constState + gid)
+    if state == 2 { return globalVal(gid) }
+    if state == 1 {
+        return .trap("E-CE7-001", span, "cyclic const/bake dependency detected (CE7)")
+    }
+
+    set8(.constState + gid, 1)
+    let saved: EvalStatus = .status
+    .status = EvalStatus.Ok
+    let val: i64 = .evalExpr(globalTree(gid), globalInit(gid), .varCount)
+    if .status == EvalStatus.Fail {
+        emitDiag(
+            "E-CE1-001", DiagExitSema, span, "unhandled 'fail' escaped const/bake root (CE1)",
+            "handle with 'catch' or fix compile-time input", 0, 0
+        )
+        .status = EvalStatus.Trap
+    }
+    setGlobalVal(gid, val)
+    set8(.constState + gid, 2)
+    if .status == EvalStatus.Ok {
+        .status = saved
+    }
+    return val
+}
+
+share fn evalRoot(tree: Ptr, node: CstNode) -> CtfeResult {
+    mut ctx: CtfeCtx = ctfeNew()
+    let val: i64 = ctx.evalExpr(tree, node, 0)
+    if ctx.status == EvalStatus.Fail {
+        emitDiag(
+            "E-CE1-001", DiagExitSema, cstSpan(tree, node), "unhandled 'fail' escaped bake root (CE1)",
+            "handle with 'catch' or fix compile-time input", 0, 0
+        )
+        ctx.status = EvalStatus.Trap
+    }
+    return CtfeResult { val: val, isFloat: ctx.isFloat, status: ctx.status }
+}

@@ -1,0 +1,196 @@
+summon ./patterns
+
+share fn parseGenericParams() -> CstNode {
+    let openTok: TokenId = expect(TokLt, "expected '<' to start generic parameter list")
+    let list: CstNode = makeNode(NodeGenParams, CstFlagNone, openTok)
+    while not atEof() and not atKind(TokGt) {
+        let nameTok: TokenId = expect(TokIdent, "expected generic type parameter name")
+        let param: CstNode = makeNode(NodeGenParam, CstFlagNone, nameTok)
+        if eat(TokColon) {
+            addChild(param, parseType())
+            while eat(TokPlus) {
+                addChild(param, parseType())
+            }
+        }
+        addChild(list, param)
+        if not eat(TokComma) {
+            break
+        }
+    }
+    expect(TokGt, "expected '>' after generic parameter list")
+    return list
+}
+
+share fn parseSpecList() -> CstNode {
+    let list: CstNode = makeNode(NodeSpecList, CstFlagNone, parsePos)
+    addChild(list, parseType())
+    while eat(TokComma) {
+        if atKind(TokLBrace) or atEof() {
+            break
+        }
+        addChild(list, parseType())
+    }
+    return list
+}
+
+share fn parseErrorUnion() -> CstNode {
+    let unionNode: CstNode = makeNode(NodeErrUnion, CstFlagNone, parsePos)
+    addChild(unionNode, parseType())
+    while eat(TokPipe) {
+        addChild(unionNode, parseType())
+    }
+    return unionNode
+}
+
+fn parsePtrType() -> CstNode {
+    let starTok: TokenId = advance()
+    mut flags: i64 = CstFlagNone
+    if eat(TokMut) {
+        flags |= CstFlagMut
+    }
+    let ptr: CstNode = makeNode(NodeTyPtr, flags, starTok)
+    addChild(ptr, parseType())
+    return ptr
+}
+
+fn parseBracketType() -> CstNode {
+    let openTok: TokenId = advance()
+    let elem: CstNode = parseType()
+    mut node: CstNode = 0
+    if eat(TokSemi) {
+        node = makeNode(NodeTyArray, CstFlagNone, openTok)
+        addChild(node, elem)
+        if atKind(TokInt) {
+            addChild(node, makeNode(NodeLitInt, CstFlagNone, advance()))
+        } else if atKind(TokIdent) {
+            addChild(node, makeNode(NodeIdent, CstFlagNone, advance()))
+        } else {
+            addChild(node, parseError("E-SYN-002", "expected array length integer or const name", 0))
+        }
+    } else {
+        node = makeNode(NodeTySlice, CstFlagNone, openTok)
+        addChild(node, elem)
+    }
+    expect(TokRBrack, "expected ']' closing slice or array type")
+    return node
+}
+
+fn parseTupleType() -> CstNode {
+    let openTok: TokenId = advance()
+    let tup: CstNode = makeNode(NodeTyTuple, CstFlagNone, openTok)
+    while not atEof() and not atKind(TokRParen) {
+        addChild(tup, parseType())
+        if not eat(TokComma) {
+            break
+        }
+    }
+    expect(TokRParen, "expected ')' closing tuple type")
+    return tup
+}
+
+fn parseFnType() -> CstNode {
+    let fnTok: TokenId = advance()
+    let fnTy: CstNode = makeNode(NodeTyFn, CstFlagNone, fnTok)
+    expect(TokLParen, "expected '(' in fn type")
+    let params: CstNode = makeNode(NodeParamList, CstFlagNone, parsePos)
+    while not atEof() and not atKind(TokRParen) {
+        addChild(params, parseType())
+        if not eat(TokComma) {
+            break
+        }
+    }
+    expect(TokRParen, "expected ')' in fn type")
+    addChild(fnTy, params)
+    if eat(TokArrow) {
+        addChild(fnTy, parseType())
+    }
+    if eat(TokBang) {
+        addChild(fnTy, parseErrorUnion())
+    }
+    return fnTy
+}
+
+fn parseNamedType() -> CstNode {
+    let nameTok: TokenId = advance()
+    mut node: CstNode = makeNode(NodeTyName, CstFlagNone, nameTok)
+    while eat(TokDot) {
+        let seg: TokenId = expect(TokIdent, "expected type name after '.'")
+        addChild(node, makeNode(NodeIdent, CstFlagNone, seg))
+    }
+    if atKind(TokLt) {
+        let ltTok: TokenId = advance()
+        let gen: CstNode = makeNode(NodeTyGeneric, CstFlagNone, ltTok)
+        addChild(gen, node)
+        while not atEof() and not atKind(TokGt) {
+            addChild(gen, parseType())
+            if not eat(TokComma) {
+                break
+            }
+        }
+        expect(TokGt, "expected '>' closing generic type arguments")
+        node = gen
+    }
+    return node
+}
+
+share fn parseType() -> CstNode {
+    if not enterParse() {
+        return makeNode(NodeError, CstFlagNone, parsePos)
+    }
+
+    mut qualFlags: i64 = CstFlagNone
+    let qualStart: TokenId = parsePos
+    while atKind(TokSecret) or atKind(TokTaint) {
+        if eat(TokSecret) {
+            qualFlags |= CstFlagSecret
+        } else if eat(TokTaint) {
+            qualFlags |= CstFlagTaint
+        }
+    }
+
+    let kind: i64 = peekKind()
+    mut ty: CstNode = 0
+    if kind == TokStar {
+        ty = parsePtrType()
+    } else if kind == TokLBrack {
+        ty = parseBracketType()
+    } else if kind == TokLParen {
+        ty = parseTupleType()
+    } else if kind == TokFn {
+        ty = parseFnType()
+    } else if kind == TokIdent {
+        ty = parseNamedType()
+    } else {
+        ty = parseError(
+            "E-SYN-002", "expected type expression", "check type name, slice [T], pointer *T, or fn(...) syntax"
+        )
+    }
+
+    while atKind(TokQMark) and not hasNewline() {
+        let qTok: TokenId = advance()
+        let opt: CstNode = makeNode(NodeTyOpt, CstFlagNone, qTok)
+        addChild(opt, ty)
+        ty = opt
+    }
+
+    if qualFlags != CstFlagNone {
+        let qual: CstNode = makeNode(NodeTyQual, qualFlags, qualStart)
+        addChild(qual, ty)
+        ty = qual
+    }
+
+    leaveParse()
+    return ty
+}
+
+share fn parseTypeOrFallible() -> CstNode {
+    let base: CstNode = parseType()
+    if atKind(TokBang) and not hasNewline() {
+        let bangTok: TokenId = advance()
+        let fall: CstNode = makeNode(NodeTyFallible, CstFlagNone, bangTok)
+        addChild(fall, base)
+        addChild(fall, parseErrorUnion())
+        return fall
+    }
+    return base
+}

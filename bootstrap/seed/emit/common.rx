@@ -1,0 +1,152 @@
+summon ./state
+summon ./witness
+
+fn applySecMarkers(ty: i64, markers: i64) -> i64 {
+    mut res: i64 = ty
+    if (markers & TyReleaseBit) != 0 { res &= (TySecretBit ^ -1) }
+    if (markers & TyBlessBit) != 0 { res &= (TyTaintBit ^ -1) }
+    return res
+}
+
+fn resolveVarType(node: i64, locs: i64, lcnt: i64, globs: i64, gcnt: i64, useMaps: bool) -> i64 {
+    let name: i64 = astGet(node, AstName)
+    let len: i64 = astGet(node, AstNameLen)
+    mut idx: i64 = lcnt - 1
+    while idx >= 0 {
+        let rec: i64 = locs + idx * LocRecSize
+        if sameIdent(get64(rec + LocName), get64(rec + LocLen), name, len) {
+            return get64(rec + LocType)
+        }
+        idx -= 1
+    }
+    mut gi: i64 = -1
+    if useMaps {
+        gi = emitFindGlob(name, len)
+    } else {
+        for i of 0..gcnt {
+            let rec: i64 = globs + i * GlobRecSize
+            if sameIdent(get64(rec + GlobName), get64(rec + GlobLen), name, len) {
+                gi = i
+                break
+            }
+        }
+    }
+    if gi >= 0 { return get64(globs + gi * GlobRecSize + GlobType) }
+    return TyI64
+}
+
+fn resolveCallType(node: i64, fns: i64, fcnt: i64, useMaps: bool) -> i64 {
+    let name: i64 = astGet(node, AstName)
+    let len: i64 = astGet(node, AstNameLen)
+    if word_eq(name, 0, len, "load128") { return TyU128 }
+    if word_eq(name, 0, len, "load256") { return TyU256 }
+    if word_eq(name, 0, len, "load512") { return TyU512 }
+    if word_eq(name, 0, len, "load1024") { return TyU1024 }
+    mut fi: i64 = -1
+    if useMaps {
+        fi = emitFindFn(name, len)
+    } else {
+        for i of 0..fcnt {
+            let rec: i64 = fns + i * FnRecSize
+            if sameIdent(get64(rec + FnRecName), get64(rec + FnRecLen), name, len) {
+                fi = i
+                break
+            }
+        }
+    }
+    if fi >= 0 { return get64(fns + fi * FnRecSize + FnRecRet) }
+    return TyI64
+}
+
+fn resolveUnaryType(op: i64, sub: i64) -> i64 {
+    if op == Tok.Not { return TyBool | typeSecBits(sub) }
+    if typeIsLit(sub) {
+        if (sub & 0x3FFFF) == TyLitU64 { return (0x30000 | 65) | typeSecBits(sub) }
+        if typeWide(sub) { return (0x30000 | typeBits(sub)) | typeSecBits(sub) }
+    }
+    return sub
+}
+
+fn resolveBinType(op: i64, lt: i64, rt: i64) -> i64 {
+    if op == Tok.Eq or op == Tok.Ne or op == Tok.Lt or op == Tok.Le or op == Tok.Gt or op == Tok.Ge or op == Tok.And or op == Tok.Or {
+        return TyBool | typeSecBits(lt) | typeSecBits(rt)
+    }
+    if op == Tok.Shl or op == Tok.Shr {
+        return typeConcrete(lt) | typeSecBits(lt) | typeSecBits(rt)
+    }
+    return combineTypes(lt, rt)
+}
+
+// Infer expression type against given symbol tables
+share fn resolveExprType(node: i64, locs: i64, lcnt: i64, globs: i64, gcnt: i64, fns: i64, fcnt: i64, useMaps: bool) -> i64 {
+    if node == 0 { return TyI64 }
+    let kind: i64 = astGet(node, AstKind)
+    if kind == Ast.Int {
+        let raw: i64 = astGet(node, AstType)
+        let base: i64 = raw & ((TyReleaseBit | TyBlessBit) ^ -1)
+        return applySecMarkers(base, raw)
+    }
+    if kind == Ast.Str { return TyI64 }
+    mut res: i64 = TyI64
+    when kind {
+        Ast.Var => {
+            res = resolveVarType(node, locs, lcnt, globs, gcnt, useMaps)
+        }
+        Ast.Call => {
+            res = resolveCallType(node, fns, fcnt, useMaps)
+        }
+        Ast.Unary => {
+            let sub: i64 = resolveExprType(astGet(node, AstA), locs, lcnt, globs, gcnt, fns, fcnt, useMaps)
+            res = resolveUnaryType(astGet(node, AstOp), sub)
+        }
+        Ast.IfExpr => {
+            let t1: i64 = resolveExprType(astGet(node, AstB), locs, lcnt, globs, gcnt, fns, fcnt, useMaps)
+            let t2: i64 = resolveExprType(astGet(node, AstC), locs, lcnt, globs, gcnt, fns, fcnt, useMaps)
+            res = combineTypes(t1, t2)
+        }
+        Ast.Bin => {
+            let lt: i64 = resolveExprType(astGet(node, AstA), locs, lcnt, globs, gcnt, fns, fcnt, useMaps)
+            let rt: i64 = resolveExprType(astGet(node, AstB), locs, lcnt, globs, gcnt, fns, fcnt, useMaps)
+            res = resolveBinType(astGet(node, AstOp), lt, rt)
+        }
+        _ => {}
+    }
+    return applySecMarkers(res, astGet(node, AstType))
+}
+
+// Infer expression type using active codegen tables
+share fn emitExprType(node: i64) -> i64 {
+    return resolveExprType(node, emitLocs, emitLocCount, emitGlobs, emitGlobCount, emitFns, emitFnCount, true)
+}
+
+fn collectFnParamTypes(rec: i64, out: i64) -> i64 {
+    let pcnt: i64 = get64(rec + FnRecParams)
+    mut node: i64 = get64(rec + FnRecParamNode)
+    mut idx: i64 = 0
+    while node != 0 and idx < pcnt and idx < 64 {
+        set64(out + idx * 8, astGet(node, AstType))
+        idx += 1
+        node = astGet(node, AstNext)
+    }
+    return idx
+}
+
+share fn buildProgramEia(isa: i64, epoch: i64, auth: i64) -> i64 {
+    let count: i64 = emitFnCount
+    let syms: i64 = mem_alloc(count * SymbolBytes + SymbolBytes)
+    let ptypes: i64 = mem_alloc(64 * 8)
+    let key32: i64 = mem_alloc(32)
+    let sig32: i64 = mem_alloc(32)
+    for i of 0..count {
+        let rec: i64 = emitFns + i * FnRecSize
+        let name: i64 = get64(rec + FnRecName)
+        let len: i64 = get64(rec + FnRecLen)
+        let pcnt: i64 = get64(rec + FnRecParams)
+        let got: i64 = collectFnParamTypes(rec, ptypes)
+        let key: i64 = symbolKey(name, len, key32)
+        let ptArg: i64 = if got > 0 { ptypes } else { 0 }
+        signatureKey(name, len, pcnt, ptArg, get64(rec + FnRecRet), sig32)
+        writeSymbol(syms + i * SymbolBytes, key, sig32, get64(rec + FnRecOff), epoch, auth)
+    }
+    return eiaBuildBlob(isa, epoch, auth, syms, count, 0, 0, 0, 0)
+}

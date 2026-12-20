@@ -1,0 +1,95 @@
+summon {
+    core/bytes
+    core/blake3
+    abi/contract/entry
+}
+
+share const EIA_OK: i64 = 0
+share const EIA_ERR_NO_SECTION: i64 = -1
+share const EIA_ERR_BAD_MAGIC: i64 = -2
+share const EIA_ERR_SEAL: i64 = -3
+share const EIA_ERR_BAD_FORMAT: i64 = -4
+share const EIA_ERR_HOLE_RANGE: i64 = -5
+share const EIA_ERR_HOLE_ALIGN: i64 = -6
+share const EIA_ERR_MAJOR: i64 = -9
+share const EIA_ERR_NARROW: i64 = -13
+share const EIA_ERR_AUTH: i64 = -15
+share const EIA_ERR_EPOCH: i64 = -16
+share const EIA_ERR_MISSING_FIELD: i64 = -17
+share const EIA_ERR_WX: i64 = -18
+share const EIA_ERR_IO: i64 = -19
+share const EIA_ERR_BAD_INSN: i64 = -20
+share const EIA_ERR_RELOC_OVERLAP: i64 = -21
+
+share const CONT_UNKNOWN: i64 = 0
+share const CONT_ELF64: i64 = 1
+share const CONT_PE32P: i64 = 2
+share const CONT_MACHO64: i64 = 3
+share const CONT_WASM: i64 = 4
+share const CONT_AR: i64 = 5
+share const CONT_RAW_BOOT: i64 = 6
+
+share const EIA_ISA_X64: i64 = 1
+share const EIA_ISA_ARM64: i64 = 2
+share const EIA_ISA_RV64: i64 = 3
+share const EIA_ISA_WASM32: i64 = 4
+share const EIA_ISA_I386: i64 = 5
+share const EIA_ISA_ARM32: i64 = 6
+share const EIA_ISA_RV32: i64 = 7
+share const EIA_ISA_THUMB2: i64 = 8
+share const EIA_ISA_MSP430: i64 = 9
+share const EIA_ISA_AVR: i64 = 10
+
+share const EIA_HDR_SIZE: i64 = HeaderBytes
+share const EIA_FLAG_NEEDS_CHKSTK: i64 = FlagCheckStack
+share const EIA_FLAG_SEALED: i64 = FlagSealed
+
+share enum EiaPatchKind {
+    None,
+    X64Disp32,
+    X64Call32,
+    X64FrameSz,
+    Arm64Imm12,
+    Arm64Bl26,
+    Rv64Imm12,
+    Rv64Jal20,
+    Arm32Imm12,
+    Msp430Imm16,
+    AvrRjmp12,
+    Arm64AdrpAdd,
+    Rv64AuipcAddi,
+    StackSlot,
+    SizeofImm,
+}
+
+share const EIA_PATCH_X64_DISP32: i64 = 1
+share const EIA_PATCH_X64_CALL32: i64 = 2
+share const EIA_PATCH_X64_FRAME_SZ: i64 = 3
+share const EIA_PATCH_ARM64_IMM12: i64 = 4
+share const EIA_PATCH_ARM64_BL26: i64 = 5
+share const EIA_PATCH_RV64_IMM12: i64 = 6
+share const EIA_PATCH_RV64_JAL20: i64 = 7
+share const EIA_PATCH_ARM32_IMM12: i64 = 8
+share const EIA_PATCH_MSP430_IMM16: i64 = 9
+share const EIA_PATCH_AVR_RJMP12: i64 = 10
+share const EIA_PATCH_ARM64_ADRP_ADD: i64 = 11
+share const EIA_PATCH_RV64_AUIPC_ADDI: i64 = 12
+share const EIA_PATCH_STACK_SLOT: i64 = 13
+share const EIA_PATCH_SIZEOF_IMM: i64 = 14
+
+share fn eiaFnv64(ptr: i64, len: i64) -> i64 {
+    mut h: i64 = 0xCBF29CE484222325
+    for i of 0..len {
+        h = (h ^ get8(ptr + i)) * 0x100000001B3
+    }
+    return h
+}
+
+share mut eiaOutLen: i64 = 0
+
+share fn eiaBuildBlob(isaId: i64, epoch: i64, auth: i64, syms: i64, scnt: i64, types: i64, tcnt: i64, holes: i64, hcnt: i64) -> i64 {
+    let lenBox: i64 = mem_alloc(8)
+    let blob: i64 = buildContract(isaId, epoch, auth, syms, scnt, types, tcnt, holes, hcnt, lenBox)
+    eiaOutLen = get64(lenBox)
+    return blob
+}

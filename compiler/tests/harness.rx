@@ -1,0 +1,135 @@
+summon bootstrap/core/bytes
+summon core/types
+
+share mut testPassed: i64 = 0
+share mut testFailed: i64 = 0
+
+share fn checkTrue(name: Ptr, cond: bool) -> i64 {
+    if cond {
+        testPassed += 1
+        put_str("  [PASS] ")
+        put_str(name)
+        put_str("\n")
+    } else {
+        testFailed += 1
+        put_str("  [FAIL] ")
+        put_str(name)
+        put_str("\n")
+    }
+    return 0
+}
+
+share fn checkEq(name: Ptr, got: i64, want: i64) -> i64 {
+    if got == want {
+        testPassed += 1
+        put_str("  [PASS] ")
+        put_str(name)
+        put_str("\n")
+    } else {
+        testFailed += 1
+        put_str("  [FAIL] ")
+        put_str(name)
+        put_str(" (got ")
+        put_int(got)
+        put_str(", want ")
+        put_int(want)
+        put_str(")\n")
+    }
+    return 0
+}
+
+share fn checkHex64(name: Ptr, got: i64, want: i64) -> i64 {
+    if got == want {
+        testPassed += 1
+        put_str("  [PASS] ")
+        put_str(name)
+        put_str("\n")
+    } else {
+        testFailed += 1
+        let gotBuf: Ptr = mem_alloc(8)
+        let wantBuf: Ptr = mem_alloc(8)
+        let gotHex: Ptr = mem_alloc(17)
+        let wantHex: Ptr = mem_alloc(17)
+        for i of 0..8 {
+            set8(gotBuf + i, ushr64(got, (7 - i) * 8) & 255)
+            set8(wantBuf + i, ushr64(want, (7 - i) * 8) & 255)
+        }
+        bytes_to_hex(gotBuf, 8, gotHex)
+        bytes_to_hex(wantBuf, 8, wantHex)
+        put_str("  [FAIL] ")
+        put_str(name)
+        put_str(" (got 0x")
+        put_str(gotHex)
+        put_str(", want 0x")
+        put_str(wantHex)
+        put_str(")\n")
+    }
+    return 0
+}
+
+share fn bufContains(hay: Ptr, hayLen: ByteLen, needle: Ptr) -> bool {
+    let needleLen: ByteLen = str_len(needle)
+    if hay == 0 or needle == 0 or needleLen <= 0 or needleLen > hayLen {
+        return false
+    }
+    let limit: i64 = hayLen - needleLen + 1
+    for i of 0..limit {
+        if mem_eq(hay + i, needle, needleLen) {
+            return true
+        }
+    }
+    return false
+}
+
+share fn makeCode(tmpl: Ptr) -> Ptr {
+    let len: ByteLen = str_len(tmpl)
+    let out: Ptr = mem_alloc(len + 1)
+    for i of 0..len {
+        let ch: i64 = get8(tmpl + i)
+        if ch == '$' {
+            set8(out + i, 123)
+        } else if ch == 96 {
+            set8(out + i, 125)
+        } else {
+            set8(out + i, ch)
+        }
+    }
+    set8(out + len, 0)
+    return out
+}
+
+share fn appendText(buf: Ptr, pos: i64, part: Ptr) -> i64 {
+    let len: ByteLen = str_len(part)
+    mem_copy(buf + pos, part, len)
+    set8(buf + pos + len, 0)
+    return pos + len
+}
+
+share fn runBinary(path: Ptr) -> i64 {
+    let argv: Ptr = mem_alloc(16)
+    set64(argv + 0, path)
+    set64(argv + 8, 0)
+    return os_spawn_wait(path, argv)
+}
+
+share fn runWithTool(tool: Ptr, targetPath: Ptr) -> i64 {
+    let argv: Ptr = mem_alloc(24)
+    set64(argv + 0, tool)
+    set64(argv + 8, targetPath)
+    set64(argv + 16, 0)
+    return os_spawn_wait(tool, argv)
+}
+
+share fn testSummary(suite: Ptr) -> ExitCode {
+    put_str("==> ")
+    put_str(suite)
+    put_str(": ")
+    put_int(testPassed)
+    put_str(" passed, ")
+    put_int(testFailed)
+    put_str(" failed\n")
+    if testFailed > 0 {
+        return 1
+    }
+    return 0
+}

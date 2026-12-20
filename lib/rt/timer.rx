@@ -1,0 +1,151 @@
+summon bootstrap/core/bytes
+
+// Wheel geometry (64 slots per level, 32 bytes per timer node).
+const TwSlots:    i64 = 64
+const TwSlotMask: i64 = 63
+const TwNodeSize: i64 = 32
+
+// Timer node layout (32 bytes).
+const TnOffDeadline: i64 = 0
+const TnOffUser:     i64 = 8
+const TnOffActive:   i64 = 16
+const TnOffNext:     i64 = 24
+
+share struct TimerWheel {
+    tick:   i64,
+    pool:   Ptr,
+    cap:    i64,
+    used:   i64,
+    l0:     Ptr,
+    l1:     Ptr,
+    active: i64
+}
+
+share fn wheelNew(maxTimers: i64) -> TimerWheel {
+    mut cap: i64 = maxTimers
+    if cap <= 0 {
+        cap = 1
+    }
+    let pool: Ptr = mem_alloc(cap * TwNodeSize)
+    let l0: Ptr = mem_alloc(TwSlots * 8)
+    let l1: Ptr = mem_alloc(TwSlots * 8)
+    mem_zero(pool, cap * TwNodeSize)
+    for i of 0..TwSlots {
+        set64(l0 + i * 8, -1)
+        set64(l1 + i * 8, -1)
+    }
+    return TimerWheel {
+        tick:   0,
+        pool:   pool,
+        cap:    cap,
+        used:   0,
+        l0:     l0,
+        l1:     l1,
+        active: 0
+    }
+}
+
+mut fn TimerWheel.link(idx: i64, deadline: i64) {
+    let node: Ptr = .pool + idx * TwNodeSize
+    mut delta: i64 = deadline - .tick
+    if delta < 0 {
+        delta = 0
+    }
+    if delta < TwSlots {
+        let slot: i64 = deadline & TwSlotMask
+        set64(node + TnOffNext, get64(.l0 + slot * 8))
+        set64(.l0 + slot * 8, idx)
+    } else {
+        let slot: i64 = (deadline >> 6) & TwSlotMask
+        set64(node + TnOffNext, get64(.l1 + slot * 8))
+        set64(.l1 + slot * 8, idx)
+    }
+}
+
+share mut fn TimerWheel.schedule(delayTicks: i64, userId: i64) -> i64 {
+    if delayTicks < 0 or .used >= .cap {
+        return -1
+    }
+    let idx: i64 = .used
+    let deadline: i64 = .tick + delayTicks
+    let node: Ptr = .pool + idx * TwNodeSize
+    set64(node + TnOffDeadline, deadline)
+    set64(node + TnOffUser, userId)
+    set64(node + TnOffActive, 1)
+    set64(node + TnOffNext, -1)
+    .used += 1
+    .active += 1
+    .link(idx, deadline)
+    return idx
+}
+
+share mut fn TimerWheel.cancel(timerId: i64) -> bool {
+    if timerId < 0 or timerId >= .used {
+        return false
+    }
+    let node: Ptr = .pool + timerId * TwNodeSize
+    if get64(node + TnOffActive) == 0 {
+        return false
+    }
+    set64(node + TnOffActive, 0)
+    .active -= 1
+    return true
+}
+
+// Cascade due level-1 timers down into level 0 or fire expired ones immediately.
+mut fn TimerWheel.cascadeL1(cur: i64, outIds: Ptr, maxOut: i64, fired: i64) -> i64 {
+    let slot: i64 = (cur >> 6) & TwSlotMask
+    mut idx: i64 = get64(.l1 + slot * 8)
+    set64(.l1 + slot * 8, -1)
+    mut count: i64 = fired
+    while idx >= 0 {
+        let node: Ptr = .pool + idx * TwNodeSize
+        let nextIdx: i64 = get64(node + TnOffNext)
+        if get64(node + TnOffActive) == 1 {
+            let deadline: i64 = get64(node + TnOffDeadline)
+            if deadline <= cur {
+                set64(node + TnOffActive, 0)
+                .active -= 1
+                if outIds != 0 and count < maxOut {
+                    set64(outIds + count * 8, get64(node + TnOffUser))
+                }
+                count += 1
+            } else {
+                .link(idx, deadline)
+            }
+        }
+        idx = nextIdx
+    }
+    return count
+}
+
+share mut fn TimerWheel.advance(ticks: i64, outIds: Ptr, maxOut: i64) -> i64 {
+    if ticks <= 0 {
+        return 0
+    }
+    mut fired: i64 = 0
+    for step of 0..ticks {
+        .tick += 1
+        let cur: i64 = .tick
+        if (cur & TwSlotMask) == 0 {
+            fired = .cascadeL1(cur, outIds, maxOut, fired)
+        }
+        let slot: i64 = cur & TwSlotMask
+        mut idx: i64 = get64(.l0 + slot * 8)
+        set64(.l0 + slot * 8, -1)
+        while idx >= 0 {
+            let node: Ptr = .pool + idx * TwNodeSize
+            let nextIdx: i64 = get64(node + TnOffNext)
+            if get64(node + TnOffActive) == 1 {
+                set64(node + TnOffActive, 0)
+                .active -= 1
+                if outIds != 0 and fired < maxOut {
+                    set64(outIds + fired * 8, get64(node + TnOffUser))
+                }
+                fired += 1
+            }
+            idx = nextIdx
+        }
+    }
+    return fired
+}

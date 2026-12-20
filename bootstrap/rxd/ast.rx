@@ -1,0 +1,59 @@
+summon ./plate
+
+// Node record field offsets
+share const NodeKind: i64    = 0
+share const NodeVal: i64     = 8
+share const NodeLen: i64     = 16
+share const NodeFirst: i64   = 24
+share const NodeNext: i64    = 32
+share const NodeKeyPtr: i64  = 40
+share const NodeKeyLen: i64  = 48
+share const NodeSize: i64    = 56
+
+// Pool and integer bounds
+share const NodePoolCap: i64 = 8192
+share const RxdIntMax: i64   = 9223372036854775807
+
+// Parser input cursor state
+share mut rxdSrc: Ptr       = 0
+share mut rxdLen: ByteLen   = 0
+share mut rxdPos: i64       = 0
+share mut rxdErr: i64       = 0
+share mut rxdPeakDepth: i64 = 0
+
+// AST node pool storage
+share mut rxdNodes: Ptr     = 0
+share mut rxdNodeCount: i64 = 0
+share mut rxdNodeCap: i64   = 0
+
+// Active plate emitter state
+share mut rxdPlate: RxdPlate = 0
+share mut rxdArenaPos: i64   = 0
+
+share fn rxdFail(code: i64) -> i64 {
+    rxdErr = code
+    return 0
+}
+
+share fn rxdNodePtr(idx: i64) -> Ptr {
+    return rxdNodes + idx * NodeSize
+}
+
+share fn rxdNewNode(kind: i64) -> i64 {
+    if rxdNodeCount >= rxdNodeCap { return rxdFail(RxdErrBounds) }
+    let idx: i64 = rxdNodeCount
+    rxdNodeCount += 1
+    let ptr: Ptr = rxdNodePtr(idx)
+    mem_zero(ptr, NodeSize)
+    set64(ptr + NodeKind, kind)
+    return idx
+}
+
+share fn rxdMakeLeaf(kind: i64, val: i64, len: ByteLen) -> i64 {
+    let idx: i64 = rxdNewNode(kind)
+    if idx == 0 { return 0 }
+    let ptr: Ptr = rxdNodePtr(idx)
+    set64(ptr + NodeVal, val)
+    set64(ptr + NodeLen, len)
+    return idx
+}

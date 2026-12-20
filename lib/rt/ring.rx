@@ -1,0 +1,185 @@
+// Asynchronous submission/completion I/O ring with buffer-ownership tracking and io_uring probe.
+//
+// Invariant: each registered buffer slot (`0..IoRingMaxBufs`) is owned exclusively by the ring
+// between `ioRingSubmitFd()` and `ioRingReapCqe()`, preventing use-after-free on in-flight I/O.
+
+summon bootstrap/core/bytes
+
+share const IoRingSqeSize:   i64 = 64
+share const IoRingCqeSize:   i64 = 32
+share const IoRingOpRead:    i64 = 1
+share const IoRingOpWrite:   i64 = 2
+share const IoRingOpFsync:   i64 = 3
+share const IoRingEcanceled: i64 = -125
+share const IoRingMaxBufs:   i64 = 256
+
+const IoRingLow32: i64 = 0xFFFFFFFF
+
+// Submission queue entry offsets (64 bytes).
+const SqeOffOp:       i64 = 0
+const SqeOffFiberIdx: i64 = 4
+const SqeOffFiberGen: i64 = 8
+const SqeOffBufSlot:  i64 = 12
+const SqeOffBuf:      i64 = 16
+const SqeOffBufLen:   i64 = 24
+const SqeOffCancel:   i64 = 28
+const SqeOffFd:       i64 = 32
+const SqeOffTag:      i64 = 40
+const SqeOffSeq:      i64 = 48
+
+// Completion queue entry offsets (32 bytes).
+share const CqeOffFiberIdx: i64 = 0
+share const CqeOffFiberGen: i64 = 4
+share const CqeOffTag:      i64 = 8
+share const CqeOffRes:      i64 = 16
+share const CqeOffTs:       i64 = 24
+
+share struct IoRing {
+    sqTail:    i64,
+    sqHead:    i64,
+    cqTail:    i64,
+    cqHead:    i64,
+    mask:      i64,
+    sq:        Ptr,
+    cq:        Ptr,
+    bufOwned:  Ptr,
+    cqBufSlot: Ptr
+}
+
+fn roundPow2(cap: i64) -> i64 {
+    mut size: i64 = 2
+    while size < cap { size = size << 1 }
+    return size
+}
+
+share fn ioRingNew(cap: i64) -> IoRing {
+    let slots: i64 = roundPow2(cap)
+    let sq: Ptr = mem_alloc(slots * IoRingSqeSize)
+    let cq: Ptr = mem_alloc(slots * IoRingCqeSize)
+    let owned: Ptr = mem_alloc(IoRingMaxBufs)
+    let cqBufs: Ptr = mem_alloc(slots * 8)
+    mem_zero(sq, slots * IoRingSqeSize)
+    mem_zero(cq, slots * IoRingCqeSize)
+    mem_zero(owned, IoRingMaxBufs)
+    mem_zero(cqBufs, slots * 8)
+    return IoRing {
+        sqTail:    0,
+        sqHead:    0,
+        cqTail:    0,
+        cqHead:    0,
+        mask:      slots - 1,
+        sq:        sq,
+        cq:        cq,
+        bufOwned:  owned,
+        cqBufSlot: cqBufs
+    }
+}
+
+share fn ioRingPackOp(opcode: i64, bufSlot: i64) -> i64 {
+    return (opcode << 32) | (bufSlot & IoRingLow32)
+}
+
+share fn ioRingPackFiber(fiberIdx: i64, fiberGen: i64) -> i64 {
+    return (fiberGen << 32) | (fiberIdx & IoRingLow32)
+}
+
+// Submit an async I/O request targeting a real kernel fd (or -1 for virtual ring).
+share mut fn IoRing.submitFd(
+    opSlot: i64, fd: FileDesc, fiberHandle: i64,
+    bufPtr: Ptr, bufLen: ByteLen, userTag: i64
+) -> i64 {
+    let opcode: i64 = ushr64(opSlot, 32) & 0xFF
+    let bufSlot: i64 = opSlot & IoRingLow32
+    if bufSlot < 0 or bufSlot >= IoRingMaxBufs { return -1 }
+    if (.sqTail - .sqHead) > .mask { return -1 }
+    if get8(.bufOwned + bufSlot) != 0 { return -1 }
+    set8(.bufOwned + bufSlot, 1)
+
+    let sqe: Ptr = .sq + (.sqTail & .mask) * IoRingSqeSize
+    mem_zero(sqe, IoRingSqeSize)
+    set8(sqe + SqeOffOp, opcode)
+    set32(sqe + SqeOffFiberIdx, fiberHandle & IoRingLow32)
+    set32(sqe + SqeOffFiberGen, ushr64(fiberHandle, 32) & IoRingLow32)
+    set32(sqe + SqeOffBufSlot, bufSlot)
+    set64(sqe + SqeOffBuf, bufPtr)
+    set32(sqe + SqeOffBufLen, bufLen)
+    set32(sqe + SqeOffCancel, 0)
+    set64(sqe + SqeOffFd, fd)
+    set64(sqe + SqeOffTag, userTag)
+    set64(sqe + SqeOffSeq, .sqTail)
+    let seq: i64 = .sqTail
+    .sqTail += 1
+    return seq
+}
+
+share mut fn IoRing.submit(
+    opSlot: i64, fiberHandle: i64, bufPtr: Ptr, bufLen: ByteLen, userTag: i64
+) -> i64 {
+    return .submitFd(opSlot, -1, fiberHandle, bufPtr, bufLen, userTag)
+}
+
+share fn IoRing.canReclaimBuf(bufSlot: i64) -> bool {
+    if bufSlot < 0 or bufSlot >= IoRingMaxBufs { return false }
+    return get8(.bufOwned + bufSlot) == 0
+}
+
+share mut fn IoRing.cancel(seqId: i64) -> i64 {
+    if seqId < .sqHead or seqId >= .sqTail { return 0 }
+    let sqe: Ptr = .sq + (seqId & .mask) * IoRingSqeSize
+    set32(sqe + SqeOffCancel, 1)
+    return 1
+}
+
+// Complete the next pending SQE and push a CQE onto the completion ring.
+share mut fn IoRing.stepComplete(nowNs: i64) -> i64 {
+    if .sqHead == .sqTail { return 0 }
+    if (.cqTail - .cqHead) > .mask { return 0 }
+
+    let sqe: Ptr = .sq + (.sqHead & .mask) * IoRingSqeSize
+    let cqe: Ptr = .cq + (.cqTail & .mask) * IoRingCqeSize
+    let fd: FileDesc = get64(sqe + SqeOffFd)
+    let op: i64 = get8(sqe + SqeOffOp)
+    let bufPtr: Ptr = get64(sqe + SqeOffBuf)
+    let bufLen: i64 = get32(sqe + SqeOffBufLen)
+    mut result: i64 = bufLen
+    if get32(sqe + SqeOffCancel) != 0 {
+        result = IoRingEcanceled
+    } else if fd >= 0 {
+        if op == IoRingOpRead { result = os_read(fd, bufPtr, bufLen) }
+        else if op == IoRingOpWrite { result = os_write(fd, bufPtr, bufLen) }
+        else if op == IoRingOpFsync { result = os_fsync(fd) }
+    }
+    set32(cqe + CqeOffFiberIdx, get32(sqe + SqeOffFiberIdx))
+    set32(cqe + CqeOffFiberGen, get32(sqe + SqeOffFiberGen))
+    set64(cqe + CqeOffTag, get64(sqe + SqeOffTag))
+    set64(cqe + CqeOffRes, result)
+    set64(cqe + CqeOffTs, nowNs)
+    set64(.cqBufSlot + (.cqTail & .mask) * 8, get32(sqe + SqeOffBufSlot))
+    .sqHead += 1
+    .cqTail += 1
+    return 1
+}
+
+share mut fn IoRing.reapCqe(outCqe: Ptr) -> i64 {
+    if .cqHead == .cqTail { return 0 }
+    let cqe: Ptr = .cq + (.cqHead & .mask) * IoRingCqeSize
+    let bufSlot: i64 = get64(.cqBufSlot + (.cqHead & .mask) * 8)
+    if outCqe != 0 { mem_copy(outCqe, cqe, IoRingCqeSize) }
+    set8(.bufOwned + bufSlot, 0)
+    .cqHead += 1
+    return 1
+}
+
+share fn IoRing.sqPending() -> i64 { return .sqTail - .sqHead }
+share fn IoRing.cqReady() -> i64   { return .cqTail - .cqHead }
+
+share fn ioRingProbeIoUring() -> i64 {
+    let params: Ptr = mem_alloc(128)
+    mem_zero(params, 128)
+    let fd: FileDesc = os_io_uring_setup(8, params)
+    if fd >= 0 {
+        os_close(fd)
+        return 1
+    }
+    return fd
+}

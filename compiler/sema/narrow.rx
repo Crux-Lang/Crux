@@ -1,0 +1,219 @@
+// Lexical scope stack, flow-sensitive optional narrowing (`x != none`), and did-you-mean hints.
+//
+// Local bindings and scope marks grow geometrically in `root_ext_desc` so deeply nested
+// functions never drop locals or lose move/extent tracking across LSP analyses.
+
+summon skeleton/driver
+
+const InitLocalCap: i64 = 512
+const InitScopeCap: i64 = 128
+
+mut locNames: Ptr   = 0
+mut locTypes: Ptr   = 0
+mut locOrigs: Ptr   = 0
+mut locMuts: Ptr    = 0
+mut locMoveds: Ptr  = 0
+mut locExtents: Ptr = 0
+mut locScopes: Ptr  = 0
+mut locSpans: Ptr   = 0
+mut localCap: i64   = 0
+
+share mut scopeLocalCount: i64 = 0
+share mut scopeMarks: Ptr      = 0
+mut scopeCap: i64              = 0
+share mut scopeDepth: i64      = 0
+
+share mut lastCheckWasEqNone: bool = false
+
+fn growScopeCol(oldBuf: Ptr, count: i64, nextCap: i64) -> Ptr {
+    let nextBuf: Ptr = mem_alloc(nextCap * 8)
+    if oldBuf != 0 and count > 0 { mem_copy(nextBuf, oldBuf, count * 8) }
+    return nextBuf
+}
+
+fn ensureLocalCap(needed: i64) {
+    if locNames != 0 and needed < localCap { return }
+    let prevExt: Extent = if root_ext_desc != 0 { extent_push_active(root_ext_desc) } else { 0 }
+    mut nextCap: i64 = if localCap > 0 { localCap } else { InitLocalCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    locNames   = growScopeCol(locNames, scopeLocalCount, nextCap)
+    locTypes   = growScopeCol(locTypes, scopeLocalCount, nextCap)
+    locOrigs   = growScopeCol(locOrigs, scopeLocalCount, nextCap)
+    locMuts    = growScopeCol(locMuts, scopeLocalCount, nextCap)
+    locMoveds  = growScopeCol(locMoveds, scopeLocalCount, nextCap)
+    locExtents = growScopeCol(locExtents, scopeLocalCount, nextCap)
+    locScopes  = growScopeCol(locScopes, scopeLocalCount, nextCap)
+    locSpans   = growScopeCol(locSpans, scopeLocalCount, nextCap)
+    localCap   = nextCap
+    if prevExt != 0 { extent_pop_active(prevExt) }
+}
+
+fn ensureScopeCap(needed: i64) {
+    if scopeMarks != 0 and needed < scopeCap { return }
+    let prevExt: Extent = if root_ext_desc != 0 { extent_push_active(root_ext_desc) } else { 0 }
+    mut nextCap: i64 = if scopeCap > 0 { scopeCap } else { InitScopeCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    scopeMarks = growScopeCol(scopeMarks, scopeDepth, nextCap)
+    scopeCap   = nextCap
+    if prevExt != 0 { extent_pop_active(prevExt) }
+}
+
+// Local binding metadata accessors
+share fn localName(id: LocalId) -> InternId   { return get64(locNames + id * 8) }
+share fn localType(id: LocalId) -> TypeId     { return get64(locTypes + id * 8) }
+share fn localOrigType(id: LocalId) -> TypeId { return get64(locOrigs + id * 8) }
+share fn localIsMut(id: LocalId) -> bool      { return get64(locMuts + id * 8) != 0 }
+share fn localIsMoved(id: LocalId) -> bool    { return get64(locMoveds + id * 8) != 0 }
+share fn localExtent(id: LocalId) -> i64      { return get64(locExtents + id * 8) }
+
+share fn setLocalMoved(id: LocalId, moved: bool) {
+    if id >= 0 and id < scopeLocalCount {
+        set64(locMoveds + id * 8, if moved { 1 } else { 0 })
+    }
+}
+
+share fn resetLocalAfterAssign(id: LocalId) {
+    if id >= 0 and id < scopeLocalCount {
+        set64(locMoveds + id * 8, 0)
+        set64(locTypes + id * 8, localOrigType(id))
+    }
+}
+
+share fn resetScopes() {
+    ensureLocalCap(0)
+    ensureScopeCap(0)
+    scopeLocalCount = 0
+    scopeDepth = 0
+}
+
+// Enter a new lexical scope
+share fn pushScope() -> i64 {
+    ensureScopeCap(scopeDepth)
+    set64(scopeMarks + scopeDepth * 8, scopeLocalCount)
+    scopeDepth += 1
+    return scopeDepth
+}
+
+// Leave the current lexical scope and pop its bindings
+share fn popScope() {
+    if scopeDepth > 0 {
+        scopeDepth -= 1
+        scopeLocalCount = get64(scopeMarks + scopeDepth * 8)
+    }
+}
+
+share fn bindLocal(name: InternId, ty: TypeId, isMut: bool, extDepth: i64, span: Span64) -> LocalId {
+    ensureLocalCap(scopeLocalCount)
+    let id: LocalId = scopeLocalCount
+    scopeLocalCount += 1
+    set64(locNames + id * 8, name)
+    set64(locTypes + id * 8, ty)
+    set64(locOrigs + id * 8, ty)
+    set64(locMuts + id * 8, if isMut { 1 } else { 0 })
+    set64(locMoveds + id * 8, 0)
+    set64(locExtents + id * 8, extDepth)
+    set64(locScopes + id * 8, scopeDepth)
+    set64(locSpans + id * 8, span)
+    return id
+}
+
+share fn findLocal(name: InternId) -> LocalId {
+    mut i: i64 = scopeLocalCount - 1
+    while i >= 0 {
+        if localName(i) == name { return i }
+        i -= 1
+    }
+    return -1
+}
+
+// Detect `x != none` or `x == none` on an optional local; sets `lastCheckWasEqNone`
+share fn detectNoneCheck(tree: Ptr, cond: CstNode) -> LocalId {
+    lastCheckWasEqNone = false
+    if cond <= 0 or cstKind(tree, cond) != NodeBinary { return -1 }
+    let tokens: Ptr = cstTokens(tree)
+    let op: i64 = streamKind(tokens, cstTok(tree, cond))
+    if op != TokBangEq and op != TokEqEq { return -1 }
+
+    let lhs: CstNode = cstNthChild(tree, cond, 0)
+    let rhs: CstNode = cstNthChild(tree, cond, 1)
+    mut ident: CstNode = 0
+    if cstKind(tree, lhs) == NodeIdent and cstKind(tree, rhs) == NodeLitNone {
+        ident = lhs
+    } else if cstKind(tree, rhs) == NodeIdent and cstKind(tree, lhs) == NodeLitNone {
+        ident = rhs
+    } else {
+        return -1
+    }
+
+    let id: LocalId = findLocal(streamVal(tokens, cstTok(tree, ident)))
+    if id < 0 or typeKind(stripSecType(localType(id))) != KindOpt { return -1 }
+    lastCheckWasEqNone = (op == TokEqEq)
+    return id
+}
+
+// Narrow an optional local `T?` to `T` and return its previous type for later restoration
+share fn narrowOptLocal(id: LocalId) -> TypeId {
+    if id < 0 or id >= scopeLocalCount { return TyError }
+    let prev: TypeId = localType(id)
+    let sec: i64     = typeSec(prev)
+    let base: TypeId = stripSecType(prev)
+    if typeKind(base) == KindOpt {
+        let inner: TypeId = typeP1(base)
+        set64(locTypes + id * 8, withSecType(inner, sec | typeSec(inner)))
+    }
+    return prev
+}
+
+share fn restoreLocalType(id: LocalId, prevType: TypeId) {
+    if id >= 0 and id < scopeLocalCount {
+        set64(locTypes + id * 8, prevType)
+    }
+}
+
+// Collect all locals proven non-none by a chain of `a != none and b != none`
+share fn collectNonNoneLocals(tree: Ptr, cond: CstNode, outLocs: Ptr, maxCount: i64) -> i64 {
+    if cond <= 0 or maxCount <= 0 { return 0 }
+    if cstKind(tree, cond) == NodeBinary and streamKind(cstTokens(tree), cstTok(tree, cond)) == TokAnd {
+        let left: i64  = collectNonNoneLocals(tree, cstNthChild(tree, cond, 0), outLocs, maxCount)
+        let right: i64 = collectNonNoneLocals(tree, cstNthChild(tree, cond, 1), outLocs + left * 8, maxCount - left)
+        return left + right
+    }
+    let id: LocalId = detectNoneCheck(tree, cond)
+    if id >= 0 and not lastCheckWasEqNone {
+        set64(outLocs, id)
+        return 1
+    }
+    return 0
+}
+
+struct BestHint {
+    dist: i64,
+    id:   InternId
+}
+
+fn tryCandidate(target: Ptr, targetLen: ByteLen, cand: InternId, mut best: BestHint) {
+    let dist: i64 = editDistance(target, targetLen, internPtr(cand), internLen(cand))
+    if dist > 0 and dist < best.dist {
+        best.dist = dist
+        best.id = cand
+    }
+}
+
+// Suggest the closest visible variable, global, or function name for an undefined identifier
+share fn suggestName(name: InternId, searchFns: bool) -> Ptr {
+    let target: Ptr        = internPtr(name)
+    let targetLen: ByteLen = internLen(name)
+    mut best: BestHint = BestHint { dist: 3, id: -1 }
+
+    if not searchFns {
+        for i of 0..scopeLocalCount  { tryCandidate(target, targetLen, localName(i), best) }
+        for i of 0..skelGlobalCount { tryCandidate(target, targetLen, globalName(i), best) }
+    } else {
+        for i of 0..skelFnCount   { tryCandidate(target, targetLen, skelFnName(i), best) }
+    }
+
+    if best.id >= 0 {
+        return formatDidYouMean(internPtr(best.id), internLen(best.id))
+    }
+    return 0
+}

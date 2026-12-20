@@ -1,0 +1,99 @@
+// RFC 8439 ChaCha20 stream cipher (256-bit key, 96-bit nonce, 32-bit counter).
+
+summon bootstrap/core/bytes
+
+const ChaChaMask32: i64 = 0xFFFFFFFF
+
+fn rotl32(val: i64, bits: i64) -> i64 {
+    let x: i64 = val & ChaChaMask32
+    return ((x << bits) | ushr64(x, 32 - bits)) & ChaChaMask32
+}
+
+// Load one little-endian 32-bit unsigned integer from ptr.
+fn loadU32Le(ptr: Ptr) -> i64 {
+    let b0: i64 = get8(ptr)
+    let b1: i64 = get8(ptr + 1) << 8
+    let b2: i64 = get8(ptr + 2) << 16
+    let b3: i64 = get8(ptr + 3) << 24
+    return b0 | b1 | b2 | b3
+}
+
+// Store one little-endian 32-bit unsigned integer to ptr.
+fn storeU32Le(ptr: Ptr, val: i64) {
+    set8(ptr + 0, val & 255)
+    set8(ptr + 1, (val >> 8) & 255)
+    set8(ptr + 2, (val >> 16) & 255)
+    set8(ptr + 3, (val >> 24) & 255)
+}
+
+// Apply one ChaCha20 quarter-round across four state words.
+fn chachaQuarterRound(mut state: [i64; 16], ai: i64, bi: i64, ci: i64, di: i64) {
+    mut a: i64 = state[ai]
+    mut b: i64 = state[bi]
+    mut c: i64 = state[ci]
+    mut d: i64 = state[di]
+
+    a = (a + b) & ChaChaMask32
+    d = rotl32(d ^ a, 16)
+    c = (c + d) & ChaChaMask32
+    b = rotl32(b ^ c, 12)
+    a = (a + b) & ChaChaMask32
+    d = rotl32(d ^ a, 8)
+    c = (c + d) & ChaChaMask32
+    b = rotl32(b ^ c, 7)
+
+    state[ai] = a
+    state[bi] = b
+    state[ci] = c
+    state[di] = d
+}
+
+// Generate one 64-byte ChaCha20 keystream block into outBlock (zero heap allocations).
+share fn chacha20Block(key: Ptr, counter: i64, nonce: Ptr, outBlock: Ptr) {
+    mut init: [i64; 16] = [0; 16]
+    init[0] = 0x61707865
+    init[1] = 0x3320646E
+    init[2] = 0x79622D32
+    init[3] = 0x6B206574
+    for i of 0..8 {
+        init[4 + i] = loadU32Le(key + i * 4)
+    }
+    init[12] = counter & ChaChaMask32
+    for i of 0..3 {
+        init[13 + i] = loadU32Le(nonce + i * 4)
+    }
+
+    mut work: [i64; 16] = init
+    for round of 0..10 {
+        chachaQuarterRound(work, 0, 4, 8, 12)
+        chachaQuarterRound(work, 1, 5, 9, 13)
+        chachaQuarterRound(work, 2, 6, 10, 14)
+        chachaQuarterRound(work, 3, 7, 11, 15)
+        chachaQuarterRound(work, 0, 5, 10, 15)
+        chachaQuarterRound(work, 1, 6, 11, 12)
+        chachaQuarterRound(work, 2, 7, 8, 13)
+        chachaQuarterRound(work, 3, 4, 9, 14)
+    }
+    for i of 0..16 {
+        storeU32Le(outBlock + i * 4, (work[i] + init[i]) & ChaChaMask32)
+    }
+}
+
+// XOR src[0..len] with the ChaCha20 keystream and write the result to dst.
+share fn chacha20Xor(key: Ptr, counter: i64, nonce: Ptr, src: Ptr, dst: Ptr, len: ByteLen) {
+    let block: Ptr = mem_alloc(64)
+    mut ctr: i64 = counter
+    mut off: i64 = 0
+    while off < len {
+        chacha20Block(key, ctr, nonce, block)
+        mut take: i64 = len - off
+        if take > 64 {
+            take = 64
+        }
+        for i of 0..take {
+            set8(dst + off + i, get8(src + off + i) ^ get8(block + i))
+        }
+        off += take
+        ctr += 1
+    }
+}

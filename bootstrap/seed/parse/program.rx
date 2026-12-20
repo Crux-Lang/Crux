@@ -1,0 +1,366 @@
+summon ./stmt
+
+fn parseSummonWithClause() -> i64 {
+    if not matchTok(Tok.With) { return 0 }
+    expectTok(Tok.Id)
+    if matchTok(Tok.Dot) { expectTok(Tok.Id) }
+    while matchTok(Tok.Comma) {
+        expectTok(Tok.Id)
+        if matchTok(Tok.Dot) { expectTok(Tok.Id) }
+    }
+    return 0
+}
+
+fn parseSummonPathBoot() -> i64 {
+    if matchTok(Tok.Dot) {
+        if matchTok(Tok.Slash) {
+            expectTok(Tok.Id)
+            while matchTok(Tok.Slash) { expectTok(Tok.Id) }
+        }
+        return 0
+    }
+    if matchTok(Tok.DotDot) {
+        expectTok(Tok.Slash)
+        while matchTok(Tok.DotDot) { expectTok(Tok.Slash) }
+        expectTok(Tok.Id)
+        while matchTok(Tok.Slash) { expectTok(Tok.Id) }
+        return 0
+    }
+    expectTok(Tok.Id)
+    if matchTok(Tok.Slash) {
+        expectTok(Tok.Id)
+        while matchTok(Tok.Slash) { expectTok(Tok.Id) }
+    } else {
+        while peekTok() == Tok.Dot and lexKind(parsePos + 1) == Tok.Id {
+            parsePos += 1
+            expectTok(Tok.Id)
+        }
+    }
+    return 0
+}
+
+fn parseSummonPicksBoot() -> i64 {
+    if not matchTok(Tok.LBrack) { return 0 }
+    while parseErr == 0 and not matchTok(Tok.RBrack) {
+        if peekTok() == Tok.Eof { break }
+        expectTok(Tok.Id)
+        if matchTok(Tok.Dot) { expectTok(Tok.Id) }
+        if matchTok(Tok.FatArrow) or matchTok(Tok.As) { expectTok(Tok.Id) }
+        matchTok(Tok.Comma)
+    }
+    return 0
+}
+
+fn parseSummonEntryBoot() -> i64 {
+    parseSummonPathBoot()
+    parseSummonWithClause()
+    if matchTok(Tok.FatArrow) or matchTok(Tok.As) { expectTok(Tok.Id) }
+    parseSummonPicksBoot()
+    parseSummonWithClause()
+    if matchTok(Tok.LBrace) {
+        while parseErr == 0 and not matchTok(Tok.RBrace) {
+            if peekTok() == Tok.Eof { break }
+            parseSummonEntryBoot()
+            matchTok(Tok.Semi)
+            matchTok(Tok.Comma)
+        }
+    }
+    return 0
+}
+
+fn parseSummonDecl() -> i64 {
+    if matchTok(Tok.When) {
+        expectTok(Tok.Id)
+        if matchTok(Tok.LParen) {
+            mut d: i64 = 1
+            while parseErr == 0 and d > 0 and peekTok() != Tok.Eof {
+                if matchTok(Tok.LParen) { d += 1 }
+                else if matchTok(Tok.RParen) { d -= 1 }
+                else { parsePos += 1 }
+            }
+        }
+    }
+    parseSummonWithClause()
+    if matchTok(Tok.LBrace) {
+        while parseErr == 0 and not matchTok(Tok.RBrace) {
+            if peekTok() == Tok.Eof { break }
+            parseSummonEntryBoot()
+            matchTok(Tok.Semi)
+            matchTok(Tok.Comma)
+        }
+        matchTok(Tok.Semi)
+        return 0
+    }
+    // Legacy `summon a, b from mod` support
+    if peekTok() == Tok.Id {
+        let saved: i64 = parsePos
+        parsePos += 1
+        if peekTok() == Tok.Comma or peekTok() == Tok.From {
+            while matchTok(Tok.Comma) { expectTok(Tok.Id) }
+            expectTok(Tok.From)
+            parseSummonPathBoot()
+            if matchTok(Tok.As) or matchTok(Tok.FatArrow) { expectTok(Tok.Id) }
+            matchTok(Tok.Semi)
+            return 0
+        }
+        parsePos = saved
+    }
+    parseSummonEntryBoot()
+    matchTok(Tok.Semi)
+    return 0
+}
+
+fn parseAliasDecl() -> i64 {
+    let aid: i64 = expectTok(Tok.Id)
+    expectTok(Tok.Assign)
+    let ty: i64 = parseType()
+    matchTok(Tok.Semi)
+    if parseAliasCount >= 256 {
+        parseFail("E-CAP-001", 70, lexSpan(aid), lexLen(aid), "too many type aliases (max 256)", 0, 0, 0)
+        return 0
+    }
+    let entry: Ptr = parseAliases + parseAliasCount * 24
+    set64(entry + 0, lexText(aid))
+    set64(entry + 8, lexLen(aid))
+    set64(entry + 16, ty)
+    parseAliasCount += 1
+    return 0
+}
+
+fn parseEnumDecl() -> i64 {
+    let eid: i64 = expectTok(Tok.Id)
+    expectTok(Tok.LBrace)
+    mut nextVal: i64 = 0
+    while parseErr == 0 and not matchTok(Tok.RBrace) {
+        if peekTok() == Tok.Eof {
+            parseErr = 20
+            addExpectedDiag(curSpan(), Tok.RBrace, Tok.Eof, 0, 0)
+            break
+        }
+        let vid: i64 = expectIdent()
+        mut val: i64 = nextVal
+        if matchTok(Tok.Assign) {
+            let sign: i64 = if matchTok(Tok.Minus) { -1 } else { 1 }
+            val = sign * lexNum(expectTok(Tok.Int))
+        }
+        if parseEnumCount >= 2048 {
+            parseFail("E-CAP-001", 70, lexSpan(vid), lexLen(vid), "too many enum variants (max 2048)", 0, 0, 0)
+            break
+        }
+        let entry: Ptr = parseEnums + parseEnumCount * 40
+        set64(entry + 0, lexText(eid))
+        set64(entry + 8, lexLen(eid))
+        set64(entry + 16, lexText(vid))
+        set64(entry + 24, lexLen(vid))
+        set64(entry + 32, val)
+        parseEnumCount += 1
+        nextVal = val + 1
+        matchTok(Tok.Comma)
+    }
+    matchTok(Tok.Semi)
+    return 0
+}
+
+fn parseStructDecl() -> i64 {
+    let sid: i64 = expectTok(Tok.Id)
+    if matchTok(Tok.Colon) { expectTok(Tok.Id) }
+    expectTok(Tok.LBrace)
+    mut fields: i64 = 0
+    while parseErr == 0 and not matchTok(Tok.RBrace) {
+        if peekTok() == Tok.Eof {
+            parseErr = 20
+            addExpectedDiag(curSpan(), Tok.RBrace, Tok.Eof, 0, 0)
+            break
+        }
+        let fid: i64 = expectIdent()
+        expectTok(Tok.Colon)
+        parseType()
+        if parseFieldCount >= 1024 or parseStructCount >= 256 {
+            parseFail("E-CAP-001", 70, lexSpan(fid), lexLen(fid), "struct or field table capacity exceeded", 0, 0, 0)
+            break
+        }
+        let entry: Ptr = parseFields + parseFieldCount * 32
+        set64(entry + 0, parseStructCount)
+        set64(entry + 8, lexText(fid))
+        set64(entry + 16, lexLen(fid))
+        set64(entry + 24, fields * 8)
+        parseFieldCount += 1
+        fields += 1
+        matchTok(Tok.Comma)
+    }
+    if parseStructCount < 256 {
+        let entry: Ptr = parseStructs + parseStructCount * 24
+        set64(entry + 0, lexText(sid))
+        set64(entry + 8, lexLen(sid))
+        set64(entry + 16, fields)
+        parseStructCount += 1
+    }
+    matchTok(Tok.Semi)
+    return 0
+}
+
+fn parseSpecDecl() -> i64 {
+    expectTok(Tok.Id)
+    if matchTok(Tok.Colon) {
+        expectTok(Tok.Id)
+        matchTok(Tok.Semi)
+        return 0
+    }
+    expectTok(Tok.LBrace)
+    mut depth: i64 = 1
+    while parseErr == 0 and depth > 0 and peekTok() != Tok.Eof {
+        if matchTok(Tok.LBrace) { depth += 1 }
+        else if matchTok(Tok.RBrace) { depth -= 1 }
+        else { parsePos += 1 }
+    }
+    matchTok(Tok.Semi)
+    return 0
+}
+
+fn parseParamList(countBox: Ptr) -> AstNode {
+    expectTok(Tok.LParen)
+    mut head: AstNode = 0
+    mut tail: AstNode = 0
+    mut count: i64 = 0
+    if not matchTok(Tok.RParen) {
+        while parseErr == 0 {
+            let pid: i64 = expectTok(Tok.Id)
+            let pty: i64 = parseOptType()
+            let node: AstNode = makeVar(lexText(pid), lexLen(pid))
+            astSetSpan(node, lexSpan(pid))
+            astSet(node, AstType, pty)
+            if head == 0 { head = node } else { astSet(tail, AstNext, node) }
+            tail = node
+            count += 1
+            if matchTok(Tok.Comma) {
+                if matchTok(Tok.RParen) { break }
+                continue
+            }
+            expectTok(Tok.RParen)
+            break
+        }
+    }
+    set64(countBox, count)
+    return head
+}
+
+fn parseFnDecl() -> AstNode {
+    let id: i64 = expectTok(Tok.Id)
+    let item: AstNode = astNew(Ast.Fn)
+    astSetSpan(item, lexSpan(id))
+    astSet(item, AstName, lexText(id))
+    astSet(item, AstNameLen, lexLen(id))
+
+    let countBox: Ptr = mem_alloc(8)
+    let params: AstNode = parseParamList(countBox)
+    if matchTok(Tok.With) {
+        expectTok(Tok.Id)
+        while matchTok(Tok.Comma) { expectTok(Tok.Id) }
+    }
+    let retTy: i64 = if matchTok(Tok.Arrow) { parseType() } else { TyI64 }
+
+    parseAfterCount = 0
+    parseLoopDepth = 0
+    parseRetType = retTy
+    astSet(item, AstA, parseBlock())
+    astSet(item, AstB, params)
+    astSet(item, AstExtra, get64(countBox))
+    astSet(item, AstType, retTy)
+    return item
+}
+
+fn parseGlobalDecl(isConst: bool) -> AstNode {
+    let id: i64 = expectTok(Tok.Id)
+    let ty: i64 = parseOptType()
+    expectTok(Tok.Assign)
+
+    let item: AstNode = astNew(Ast.Global)
+    astSetSpan(item, lexSpan(id))
+    astSet(item, AstName, lexText(id))
+    astSet(item, AstNameLen, lexLen(id))
+    astSet(item, AstExtra, if isConst { 1 } else { 0 })
+    let init: AstNode = parseExpr()
+    astSet(item, AstA, init)
+    astSet(item, AstType, ty)
+
+    if isConst and parseErr == 0 {
+        let buf: Ptr = mem_alloc(128)
+        if evalConstInit(init, ty, buf) {
+            registerConst(lexText(id), lexLen(id), buf, ty)
+        }
+    }
+    matchTok(Tok.Semi)
+    return item
+}
+
+// Prepend synthetic error flag and code globals when fail/catch is used
+fn prependErrGlobals(head: AstNode) -> AstNode {
+    let codeGlob: AstNode = astNew(Ast.Global)
+    astSet(codeGlob, AstName, "__crux_err_code")
+    astSet(codeGlob, AstNameLen, 15)
+    astSet(codeGlob, AstA, makeInt(0))
+    astSet(codeGlob, AstType, TyI64)
+
+    let flagGlob: AstNode = astNew(Ast.Global)
+    astSet(flagGlob, AstName, "__crux_err_flag")
+    astSet(flagGlob, AstNameLen, 15)
+    astSet(flagGlob, AstA, makeInt(0))
+    astSet(flagGlob, AstType, TyI64)
+
+    astSet(flagGlob, AstNext, codeGlob)
+    astSet(codeGlob, AstNext, head)
+    return flagGlob
+}
+
+share fn parseProgram() -> AstNode {
+    mut head: AstNode = 0
+    mut tail: AstNode = 0
+
+    while parseErr == 0 and peekTok() != Tok.Eof {
+        let shared: bool = matchTok(Tok.Share)
+        if matchTok(Tok.Summon) { parseSummonDecl() continue }
+        if matchTok(Tok.Alias) { parseAliasDecl() continue }
+        if matchTok(Tok.Enum)  { parseEnumDecl() continue }
+        if matchTok(Tok.Struct) {
+            if parseStrictS0 {
+                parseFail("E-SYN-002", 21, prevSpan(), 6, "'struct' is not allowed in strict S0 target", 0, 0, 0)
+                break
+            }
+            parseStructDecl()
+            continue
+        }
+        if matchTok(Tok.Spec) {
+            if parseStrictS0 {
+                parseFail("E-SYN-002", 21, prevSpan(), 4, "'spec' is not allowed in strict S0 target", 0, 0, 0)
+                break
+            }
+            parseSpecDecl()
+            continue
+        }
+
+        mut item: AstNode = 0
+        if matchTok(Tok.Const) {
+            item = parseGlobalDecl(true)
+        } else if matchTok(Tok.Mut) {
+            item = parseGlobalDecl(false)
+        } else if matchTok(Tok.Bake) {
+            expectTok(Tok.Fn)
+            item = parseFnDecl()
+            if item != 0 { astSet(item, AstOp, astGet(item, AstOp) | 1) }
+        } else if matchTok(Tok.Fn) {
+            item = parseFnDecl()
+        } else {
+            parseFail("E-SYN-002", 21, curSpan(), lexLen(parsePos), "expected top-level declaration ('fn', 'const', 'mut', 'enum', 'alias', 'summon')", 0, lexText(parsePos), lexLen(parsePos))
+            break
+        }
+
+        if shared and item != 0 and astGet(item, AstKind) == Ast.Fn {
+            astSet(item, AstOp, astGet(item, AstOp) | 2)
+        }
+        if head == 0 { head = item } else { astSet(tail, AstNext, item) }
+        tail = item
+    }
+
+    if parseNeedErr { return prependErrGlobals(head) }
+    return head
+}

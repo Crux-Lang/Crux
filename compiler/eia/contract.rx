@@ -1,0 +1,89 @@
+summon {
+    bootstrap/verify/eia/seal
+    bootstrap/abi/contract/entry
+    sema/skeleton/access
+    ssa/builders
+    codegen/mc
+}
+
+const RetTagInt: i64   = 1
+const RetTagFloat: i64 = 2
+
+struct ContractSyms {
+    ptr:  Ptr,
+    auth: i64
+}
+
+struct ContractTypes {
+    ptr:   Ptr,
+    count: i64
+}
+
+fn collectSymbols(epoch: i64, authMask: i64) -> ContractSyms {
+    let count: i64 = irFnCount
+    let syms: Ptr = mem_alloc(count * SymbolBytes + SymbolBytes)
+    mem_zero(syms, count * SymbolBytes + SymbolBytes)
+
+    mut combinedAuth: i64 = authMask
+    let key32: Ptr  = mem_alloc(32)
+    let sig32: Ptr  = mem_alloc(32)
+    let ptypes: Ptr = mem_alloc(64 * 8)
+
+    for fnId of 0..count {
+        let nameId: InternId = irFnName(fnId)
+        let name: Ptr        = internPtr(nameId)
+        let nameLen: ByteLen = internLen(nameId)
+        let paramCnt: i64    = irFnParamCount(fnId)
+        let retTag: i64      = if irFnRetF64(fnId) { RetTagFloat } else { RetTagInt }
+        let codeOff: i64     = if mcFnOffs != 0 { get64(mcFnOffs + fnId * 8) } else { 0 }
+        let skId: i64        = irFnSkelId(fnId)
+        let fnAuth: i64      = if skId >= 0 { skelFnAuth(skId) } else { authMask }
+        combinedAuth |= fnAuth
+
+        let limit: i64  = if paramCnt < 64 { paramCnt } else { 64 }
+        let pStart: i64 = if skId >= 0 { skelFnParamStart(skId) } else { 0 }
+        let pCount: i64 = if skId >= 0 { skelFnParamCount(skId) } else { 0 }
+        for i of 0..limit {
+            let ty: i64 = if skId >= 0 and i < pCount { skelParamType(pStart + i) } else { 1 }
+            set64(ptypes + i * 8, ty)
+        }
+        let key64: i64 = symbolKey(name, nameLen, key32)
+        signatureKey(name, nameLen, limit, ptypes, retTag, sig32)
+        writeSymbol(syms + fnId * SymbolBytes, key64, sig32, codeOff, epoch, fnAuth)
+    }
+
+    return ContractSyms { ptr: syms, auth: combinedAuth }
+}
+
+fn collectTypes() -> ContractTypes {
+    mut total: i64 = 0
+    for sid of 0..skelStructCount {
+        total += structFieldCount(sid)
+    }
+    let fields: Ptr = if total > 0 { mem_alloc(total * FieldBytes) } else { 0 }
+    let key32: Ptr  = mem_alloc(32)
+    mut pos: i64 = 0
+    for sid of 0..skelStructCount {
+        let sName: InternId = structName(sid)
+        let typeHash: i64   = typeKey(internPtr(sName), internLen(sName), key32)
+        let fStart: i64     = structFieldStart(sid)
+        let fCount: i64     = structFieldCount(sid)
+        for i of 0..fCount {
+            let fid: FieldId    = fStart + i
+            let fName: InternId = structFieldName(fid)
+            let fieldHash: i64  = fieldKey(internPtr(fName), internLen(fName), key32)
+            writeField(
+                fields + pos * FieldBytes, typeHash, fieldHash, structFieldOffset(fid),
+                fieldStorageBytes(structFieldType(fid))
+            )
+            pos += 1
+        }
+    }
+    return ContractTypes { ptr: fields, count: pos }
+}
+
+share fn emitIrContract(isa: i64, epoch: i64, authMask: i64) -> Ptr {
+    let syms: ContractSyms    = collectSymbols(epoch, authMask)
+    let fields: ContractTypes = collectTypes()
+    return eiaBuildBlob(isa, epoch, syms.auth, syms.ptr, irFnCount, fields.ptr, fields.count, 0, 0)
+}

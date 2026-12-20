@@ -1,0 +1,270 @@
+// WebAssembly opcodes, LEB128 encoding, and section staging.
+
+summon ssa/builders
+summon codegen/targets/wasm32/coalesce
+
+share const WmBufCap: i64     = 1048576
+share const WmRodataBase: i64 = 4096
+share const WmDataBase: i64   = 131072
+share const WmStackTop: i64   = 1048576
+share const WmIovecAddr: i64  = 256
+
+share const WasmSecCustom: i64 = 0
+share const WasmSecType: i64   = 1
+share const WasmSecImport: i64 = 2
+share const WasmSecFunc: i64   = 3
+share const WasmSecTable: i64  = 4
+share const WasmSecMemory: i64 = 5
+share const WasmSecGlobal: i64 = 6
+share const WasmSecExport: i64 = 7
+share const WasmSecElem: i64   = 9
+share const WasmSecCode: i64   = 10
+share const WasmSecData: i64   = 11
+
+share const WasmTypeVoid: i64    = 0x40
+share const WasmTypeFunc: i64    = 0x60
+share const WasmTypeFuncref: i64 = 0x70
+share const WasmTypeI64: i64     = 0x7E
+share const WasmTypeI32: i64     = 0x7F
+
+share const WasmMaxIcallArity: i64 = 16
+
+share const WasmUnreachable: i64       = 0x00
+share const WasmBlock: i64             = 0x02
+share const WasmLoop: i64              = 0x03
+share const WasmIf: i64                = 0x04
+share const WasmEnd: i64               = 0x0B
+share const WasmBr: i64                = 0x0C
+share const WasmBrIf: i64              = 0x0D
+share const WasmCall: i64              = 0x10
+share const WasmCallIndirect: i64      = 0x11
+share const WasmDrop: i64              = 0x1A
+share const WasmSelect: i64            = 0x1B
+share const WasmLocalGet: i64          = 0x20
+share const WasmLocalSet: i64          = 0x21
+share const WasmLocalTee: i64          = 0x22
+share const WasmGlobalGet: i64         = 0x23
+share const WasmGlobalSet: i64         = 0x24
+share const WasmI64Load: i64           = 0x29
+share const WasmI64Load8U: i64         = 0x31
+share const WasmI64Load32U: i64        = 0x35
+share const WasmI32Store: i64          = 0x36
+share const WasmI64Store: i64          = 0x37
+share const WasmI32Store8: i64         = 0x3A
+share const WasmI64Store8: i64         = 0x3C
+share const WasmI64Store32: i64        = 0x3E
+share const WasmI32Const: i64          = 0x41
+share const WasmI64Const: i64          = 0x42
+share const WasmI32Eqz: i64            = 0x45
+share const WasmI32Eq: i64             = 0x46
+share const WasmI64Eqz: i64            = 0x50
+share const WasmI64Eq: i64             = 0x51
+share const WasmI64Ne: i64             = 0x52
+share const WasmI64LtS: i64            = 0x53
+share const WasmI64LtU: i64            = 0x54
+share const WasmI64GtS: i64            = 0x55
+share const WasmI64LeS: i64            = 0x57
+share const WasmI64LeU: i64            = 0x58
+share const WasmI64GeS: i64            = 0x59
+share const WasmF64Eq: i64             = 0x61
+share const WasmF64Lt: i64             = 0x63
+share const WasmF64Le: i64             = 0x65
+share const WasmI32Add: i64            = 0x6A
+share const WasmI32Sub: i64            = 0x6B
+share const WasmI64Add: i64            = 0x7C
+share const WasmI64Sub: i64            = 0x7D
+share const WasmI64Mul: i64            = 0x7E
+share const WasmI64DivS: i64           = 0x7F
+share const WasmI64DivU: i64           = 0x80
+share const WasmI64RemS: i64           = 0x81
+share const WasmI64RemU: i64           = 0x82
+share const WasmI64And: i64            = 0x83
+share const WasmI64Or: i64             = 0x84
+share const WasmI64Xor: i64            = 0x85
+share const WasmI64Shl: i64            = 0x86
+share const WasmI64ShrS: i64           = 0x87
+share const WasmI64ShrU: i64           = 0x88
+share const WasmF64Neg: i64            = 0x9A
+share const WasmF64Add: i64            = 0xA0
+share const WasmF64Sub: i64            = 0xA1
+share const WasmF64Mul: i64            = 0xA2
+share const WasmF64Div: i64            = 0xA3
+share const WasmI32WrapI64: i64        = 0xA7
+share const WasmI64ExtendI32U: i64     = 0xAD
+share const WasmI64TruncF64S: i64      = 0xB0
+share const WasmF64ConvertI64S: i64    = 0xB9
+share const WasmI64ReinterpretF64: i64 = 0xBD
+share const WasmF64ReinterpretI64: i64 = 0xBF
+
+share struct WasmOutput {
+    data:        Ptr,
+    len:         ByteLen,
+    savedLocals: i64
+}
+
+share struct WasmEmitter {
+    buf:       Ptr,
+    pos:       i64,
+    sec:       Ptr,
+    spos:      i64,
+    allocaOff: Ptr,
+    coal:      WasmCoalescer
+}
+
+share fn wasmEmitterNew(instCapIn: i64) -> WasmEmitter {
+    let cap: i64 = if instCapIn > 256 { instCapIn } else { 256 }
+    return WasmEmitter {
+        buf:       mem_alloc(WmBufCap),
+        pos:       0,
+        sec:       mem_alloc(WmBufCap),
+        spos:      0,
+        allocaOff: mem_alloc(cap * 8),
+        coal:      wasmCoalescerNew(cap)
+    }
+}
+
+// Append one byte directly to the final Wasm module buffer.
+share mut fn WasmEmitter.b(val: i64) {
+    if .pos < WmBufCap {
+        set8(.buf + .pos, val & 255)
+        .pos += 1
+    }
+}
+
+share mut fn WasmEmitter.sb(val: i64) {
+    if .spos < WmBufCap {
+        set8(.sec + .spos, val & 255)
+        .spos += 1
+    }
+}
+
+share mut fn WasmEmitter.sbytes(ptr: Ptr, len: i64) {
+    if len <= 0 or .spos + len >= WmBufCap { return }
+    mem_copy(.sec + .spos, ptr, len)
+    .spos += len
+}
+
+// Encode an unsigned LEB128 integer into the section staging buffer.
+share mut fn WasmEmitter.suleb(val: i64) {
+    mut num: i64 = val
+    while true {
+        mut byteVal: i64 = num & 127
+        num = ushr64(num, 7)
+        if num != 0 { byteVal |= 128 }
+        .sb(byteVal)
+        if num == 0 { break }
+    }
+}
+
+// Encode an unsigned LEB128 integer directly into the final module buffer.
+share mut fn WasmEmitter.buleb(val: i64) {
+    mut num: i64 = val
+    while true {
+        mut byteVal: i64 = num & 127
+        num = ushr64(num, 7)
+        if num != 0 { byteVal |= 128 }
+        .b(byteVal)
+        if num == 0 { break }
+    }
+}
+
+// Encode a signed LEB128 integer into the section staging buffer.
+share mut fn WasmEmitter.ssleb(val: i64) {
+    mut num: i64 = val
+    while true {
+        mut byteVal: i64 = num & 127
+        num = num >> 7
+        let done: bool = (num == 0 and (byteVal & 64) == 0) or (num == -1 and (byteVal & 64) != 0)
+        if not done { byteVal |= 128 }
+        .sb(byteVal)
+        if done { break }
+    }
+}
+
+share mut fn WasmEmitter.sname(text: Ptr) {
+    let len: ByteLen = str_len(text)
+    .suleb(len)
+    .sbytes(text, len)
+}
+
+share mut fn WasmEmitter.flushSection(secId: i64) {
+    .b(secId)
+    .buleb(.spos)
+    if .spos > 0 and .pos + .spos <= WmBufCap {
+        mem_copy(.buf + .pos, .sec, .spos)
+        .pos += .spos
+    }
+    .spos = 0
+}
+
+share mut fn WasmEmitter.emitI32Const(val: i64) {
+    .sb(WasmI32Const)
+    .ssleb(val)
+}
+
+share mut fn WasmEmitter.emitI64Const(val: i64) {
+    .sb(WasmI64Const)
+    .ssleb(val)
+}
+
+// Emit a single-byte opcode followed by one unsigned LEB128 index.
+share mut fn WasmEmitter.emitOpU(op: i64, idx: i64) {
+    .sb(op)
+    .suleb(idx)
+}
+
+// Push the value of an SSA reference onto the Wasm operand stack.
+share mut fn WasmEmitter.emitGetRef(ref: SsaRef, paramCount: i64, instStart: InstId) {
+    let tag: i64 = refTag(ref)
+    let idx: i64 = refIdx(ref)
+    if tag == RefTagNone {
+        .emitI64Const(0)
+        return
+    }
+    .sb(WasmLocalGet)
+    if tag == RefTagParam {
+        .suleb(idx)
+        return
+    }
+    .suleb(.coal.localIndex(idx, paramCount, instStart))
+}
+
+// Pop the top-of-stack i64 value into the Wasm local for SSA instruction id.
+share mut fn WasmEmitter.emitSetInst(id: InstId, paramCount: i64, instStart: InstId) {
+    .sb(WasmLocalSet)
+    .suleb(.coal.localIndex(id, paramCount, instStart))
+}
+
+share mut fn WasmEmitter.emitWipeLoop(
+    a: SsaRef, b: SsaRef, paramCount: i64, instStart: InstId, locPtr: i64, locLen: i64
+) {
+    .emitGetRef(a, paramCount, instStart)
+    .sb(WasmI32WrapI64)
+    .emitOpU(WasmLocalSet, locPtr)
+    .emitGetRef(b, paramCount, instStart)
+    .sb(WasmI32WrapI64)
+    .emitOpU(WasmLocalSet, locLen)
+    .sb(WasmBlock)
+    .sb(WasmTypeVoid)
+    .sb(WasmLoop)
+    .sb(WasmTypeVoid)
+    .emitOpU(WasmLocalGet, locLen)
+    .sb(WasmI32Eqz)
+    .emitOpU(WasmBrIf, 1)
+    .emitOpU(WasmLocalGet, locPtr)
+    .emitI32Const(0)
+    .sb(WasmI32Store8)
+    .suleb(0)
+    .suleb(0)
+    .emitOpU(WasmLocalGet, locPtr)
+    .emitI32Const(1)
+    .sb(WasmI32Add)
+    .emitOpU(WasmLocalSet, locPtr)
+    .emitOpU(WasmLocalGet, locLen)
+    .emitI32Const(1)
+    .sb(WasmI32Sub)
+    .emitOpU(WasmLocalSet, locLen)
+    .emitOpU(WasmBr, 0)
+    .sb(WasmEnd)
+    .sb(WasmEnd)
+}

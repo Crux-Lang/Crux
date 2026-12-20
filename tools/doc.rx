@@ -1,0 +1,248 @@
+summon strbuf
+
+// Extracts `///` doc comments attached to top-level `share` declarations into Markdown.
+
+share struct DocResult {
+    data:  Ptr,
+    len:   ByteLen,
+    items: i64
+}
+
+share fn docSkipSpace(src: Ptr, pos: i64, endPos: i64) -> i64 {
+    mut idx: i64 = pos
+    while idx < endPos and (get8(src + idx) == ' ' or get8(src + idx) == '\t') {
+        idx += 1
+    }
+    return idx
+}
+
+share fn docStartsKw(src: Ptr, pos: i64, endPos: i64, kw: Ptr) -> bool {
+    let len: ByteLen = str_len(kw)
+    if pos + len > endPos {
+        return false
+    }
+    if not mem_eq(src + pos, kw, len) {
+        return false
+    }
+    if pos + len == endPos {
+        return true
+    }
+    return not chIsIdent(get8(src + pos + len))
+}
+
+fn docIsDeclKw(sigPtr: Ptr, start: i64, len: i64) -> bool {
+    if word_eq(sigPtr, start, len, "share") or word_eq(sigPtr, start, len, "mut") {
+        return true
+    }
+    if word_eq(sigPtr, start, len, "bake") or word_eq(sigPtr, start, len, "fn") {
+        return true
+    }
+    if word_eq(sigPtr, start, len, "struct") or word_eq(sigPtr, start, len, "enum") {
+        return true
+    }
+    if word_eq(sigPtr, start, len, "spec") or word_eq(sigPtr, start, len, "alias") {
+        return true
+    }
+    return word_eq(sigPtr, start, len, "const")
+}
+
+fn docEmitItem(sb: Ptr, kindLabel: Ptr, sigPtr: Ptr, sigLen: ByteLen, docSb: Ptr) {
+    mut nameStart: i64 = 0
+    mut idx: i64 = 0
+    while idx < sigLen {
+        while idx < sigLen and get8(sigPtr + idx) == ' ' {
+            idx += 1
+        }
+        let wordStart: i64 = idx
+        while idx < sigLen and chIsIdent(get8(sigPtr + idx)) {
+            idx += 1
+        }
+        if docIsDeclKw(sigPtr, wordStart, idx - wordStart) {
+            continue
+        }
+        nameStart = wordStart
+        break
+    }
+    mut nameEnd: i64 = nameStart
+    while nameEnd < sigLen and (chIsIdent(get8(sigPtr + nameEnd)) or get8(sigPtr + nameEnd) == '.') {
+        nameEnd += 1
+    }
+
+    sbPushCstr(sb, "### `")
+    if nameEnd > nameStart {
+        sbPushBytes(sb, sigPtr + nameStart, nameEnd - nameStart)
+    } else {
+        sbPushCstr(sb, "item")
+    }
+    sbPushCstr(sb, "` (")
+    sbPushCstr(sb, kindLabel)
+    sbPushCstr(sb, ")\n\n```crux\n")
+    sbPushBytes(sb, sigPtr, sigLen)
+    sbPushCstr(sb, "\n```\n\n")
+    if sbLen(docSb) > 0 {
+        sbPushBytes(sb, sbPtr(docSb), sbLen(docSb))
+        sbPushByte(sb, '\n')
+    }
+}
+
+// Classify a declaration starting at `share` (skipping optional `mut` / `bake` modifiers).
+share fn docClassifyShare(src: Ptr, pos: i64, endPos: i64) -> Ptr {
+    mut p: i64 = docSkipSpace(src, pos + 5, endPos)
+    if docStartsKw(src, p, endPos, "mut") {
+        p = docSkipSpace(src, p + 3, endPos)
+    }
+    if docStartsKw(src, p, endPos, "bake") {
+        p = docSkipSpace(src, p + 4, endPos)
+    }
+    if docStartsKw(src, p, endPos, "fn") { return "function" }
+    if docStartsKw(src, p, endPos, "struct") { return "struct" }
+    if docStartsKw(src, p, endPos, "enum") { return "enum" }
+    if docStartsKw(src, p, endPos, "spec") { return "spec" }
+    if docStartsKw(src, p, endPos, "alias") { return "alias" }
+    if docStartsKw(src, p, endPos, "const") { return "const" }
+    return 0
+}
+
+share fn docScanBraces(src: Ptr, start: i64, endPos: i64, depth: i64) -> i64 {
+    mut braceDepth: i64 = depth
+    mut inStr: bool = false
+    mut k: i64 = start
+    while k < endPos {
+        let ch: i64 = get8(src + k)
+        if ch == '"' {
+            inStr = not inStr
+            k += 1
+            continue
+        }
+        if inStr and ch == '\\' {
+            k += 2
+            continue
+        }
+        if not inStr {
+            if ch == '/' and k + 1 < endPos and get8(src + k + 1) == '/' {
+                break
+            }
+            if ch == '{' {
+                braceDepth += 1
+            } else if ch == '}' and braceDepth > 0 {
+                braceDepth -= 1
+            }
+        }
+        k += 1
+    }
+    return braceDepth
+}
+
+share fn docExtractMarkdown(modName: Ptr, src: Ptr, len: ByteLen) -> DocResult {
+    mut itemCount: i64 = 0
+    let out: Ptr = sbNew(len + 256)
+    let pendingDoc: Ptr = sbNew(512)
+    let sigBuf: Ptr = sbNew(512)
+
+    sbPushCstr(out, "# Module `")
+    if modName != 0 {
+        sbPushCstr(out, modName)
+    } else {
+        sbPushCstr(out, "unnamed")
+    }
+    sbPushCstr(out, "`\n\n")
+
+    mut pos: i64 = 0
+    mut braceDepth: i64 = 0
+    while pos < len {
+        let lineStart: i64 = pos
+        while pos < len and get8(src + pos) != '\n' {
+            pos += 1
+        }
+        let lineEnd: i64 = pos
+        if pos < len {
+            pos += 1
+        }
+
+        let start: i64 = docSkipSpace(src, lineStart, lineEnd)
+        mut endPos: i64 = lineEnd
+        while endPos > start and
+            (get8(src + endPos - 1) == ' ' or get8(src + endPos - 1) == '\t' or get8(src + endPos - 1) == '\r') {
+            endPos -= 1
+        }
+
+        if braceDepth == 0 and endPos - start >= 3 and mem_eq(src + start, "///", 3) {
+            mut docStart: i64 = start + 3
+            if docStart < endPos and get8(src + docStart) == ' ' {
+                docStart += 1
+            }
+            sbPushBytes(pendingDoc, src + docStart, endPos - docStart)
+            sbPushByte(pendingDoc, '\n')
+            continue
+        }
+
+        if braceDepth == 0 and docStartsKw(src, start, endPos, "share") {
+            let kindLabel: Ptr = docClassifyShare(src, start, endPos)
+            if kindLabel != 0 {
+                sbClear(sigBuf)
+                if str_eq(kindLabel, "function") {
+                    mut sigEnd: i64 = endPos
+                    for k of start..endPos {
+                        if get8(src + k) == '{' {
+                            sigEnd = k
+                            break
+                        }
+                    }
+                    while sigEnd > start and get8(src + sigEnd - 1) == ' ' {
+                        sigEnd -= 1
+                    }
+                    sbPushBytes(sigBuf, src + start, sigEnd - start)
+                    docEmitItem(out, kindLabel, sbPtr(sigBuf), sbLen(sigBuf), pendingDoc)
+                    itemCount += 1
+                    sbClear(pendingDoc)
+                } else if str_eq(kindLabel, "struct") or str_eq(kindLabel, "enum") or str_eq(kindLabel, "spec") {
+                    sbPushBytes(sigBuf, src + start, endPos - start)
+                    mut delta: i64 = 0
+                    for k of start..endPos {
+                        if get8(src + k) == '{' { delta += 1 }
+                        else if get8(src + k) == '}' { delta -= 1 }
+                    }
+                    while delta > 0 and pos < len {
+                        let blockStart: i64 = pos
+                        while pos < len and get8(src + pos) != '\n' {
+                            pos += 1
+                        }
+                        let blockEnd: i64 = pos
+                        if pos < len {
+                            pos += 1
+                        }
+                        mut trimEnd: i64 = blockEnd
+                        while trimEnd > blockStart and get8(src + trimEnd - 1) == '\r' {
+                            trimEnd -= 1
+                        }
+                        sbPushByte(sigBuf, '\n')
+                        sbPushBytes(sigBuf, src + blockStart, trimEnd - blockStart)
+                        for k of blockStart..trimEnd {
+                            if get8(src + k) == '{' { delta += 1 }
+                            else if get8(src + k) == '}' { delta -= 1 }
+                        }
+                    }
+                    docEmitItem(out, kindLabel, sbPtr(sigBuf), sbLen(sigBuf), pendingDoc)
+                    itemCount += 1
+                    sbClear(pendingDoc)
+                    continue
+                } else {
+                    sbPushBytes(sigBuf, src + start, endPos - start)
+                    docEmitItem(out, kindLabel, sbPtr(sigBuf), sbLen(sigBuf), pendingDoc)
+                    itemCount += 1
+                    sbClear(pendingDoc)
+                }
+            } else {
+                sbClear(pendingDoc)
+            }
+        } else if start < endPos and not (endPos - start >= 2 and mem_eq(src + start, "//", 2)) {
+            if braceDepth == 0 {
+                sbClear(pendingDoc)
+            }
+        }
+
+        braceDepth = docScanBraces(src, start, endPos, braceDepth)
+    }
+
+    return DocResult { data: sbFinish(out), len: sbLen(out), items: itemCount }
+}

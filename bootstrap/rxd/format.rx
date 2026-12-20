@@ -1,0 +1,203 @@
+summon core/bytes
+summon core/blake3
+
+// Status codes
+share const RxdOk: i64        = 0
+share const RxdErrSyntax: i64 = -1
+share const RxdErrEof: i64    = -2
+share const RxdErrEmpty: i64  = -3
+share const RxdErrMagic: i64  = -4
+share const RxdErrHeader: i64 = -5
+share const RxdErrBounds: i64 = -6
+share const RxdErrAlign: i64  = -7
+share const RxdErrOrder: i64  = -8
+share const RxdErrDepth: i64  = -9
+share const RxdErrUtf8: i64   = -10
+share const RxdErrHash: i64   = -11
+
+// Wire format constants
+share const RxdMagic: i64       = 0x00445852
+share const RxdVersion: i64     = 1
+share const RxdFlagLe: i64      = 1
+share const RxdFlagSealed: i64  = 2
+share const RxdFlagBlake3: i64  = 4
+share const RxdHeaderSize: i64  = 64
+share const RxdTrailerSize: i64 = 64
+share const RxdMaxDepth: i64    = 64
+share const RxdSlotSize: i64       = 16
+share const RxdPairSize: i64       = 32
+share const RxdSlotFlagInline: i64 = 1
+share const RxdInlineMaxLen: i64   = 7
+
+// Header field byte offsets
+share const RxdHeadMagic: i64     = 0
+share const RxdHeadVersion: i64   = 4
+share const RxdHeadFlags: i64     = 6
+share const RxdHeadSize: i64      = 8
+share const RxdHeadRootKind: i64  = 16
+share const RxdHeadRootSlots: i64 = 18
+share const RxdHeadMaxDepth: i64  = 20
+share const RxdHeadSchema: i64    = 24
+share const RxdHeadArena: i64     = 32
+share const RxdHeadTrailer: i64   = 40
+share const RxdHeadReserved: i64  = 48
+
+// Plate value kinds
+share enum RxdKind {
+    None,
+    Bool,
+    I64,
+    U64,
+    Str,
+    Blob,
+    Array,
+    Shape,
+    F64,
+    VecI64,
+}
+
+// Byte length of last emitted plate
+share mut rxdOutLen: ByteLen = 0
+
+// Round value up to power-of-two boundary
+share fn rxdAlign(val: i64, align: i64) -> i64 {
+    return (val + align - 1) & -align
+}
+
+share fn storeSlot(dst: Ptr, kind: i64, flags: i64, off: i64, word: i64) -> i64 {
+    let head: i64 = (kind & 255) | ((flags & 255) << 8) | ((off & 0xFFFFFFFFFFFF) << 16)
+    set64(dst + 0, head)
+    set64(dst + 8, word)
+    return 0
+}
+
+// Write a short UTF-8 string (<= 7 bytes) directly inside a 16-byte slot
+share fn storeInlineStr(dst: Ptr, src: Ptr, len: ByteLen) -> i64 {
+    storeSlot(dst, RxdKind.Str, RxdSlotFlagInline, 0, 0)
+    set8(dst + 8, len & 255)
+    if len > 0 { mem_copy(dst + 9, src, len) }
+    return 0
+}
+
+share fn slotIsInline(slot: Ptr) -> bool {
+    if slot == 0 { return false }
+    return ((get64(slot + 0) >> 8) & 255) == RxdSlotFlagInline
+}
+
+// Check UTF-8 continuation byte (0x80..0xBF)
+fn isContByte(b: i64) -> bool {
+    return (b & 0xC0) == 0x80
+}
+
+fn utf8Step(ptr: Ptr, pos: i64, len: ByteLen) -> i64 {
+    let b0: i64 = get8(ptr + pos)
+    if b0 < 0x80 { return 1 }
+    if b0 >= 0xC2 and b0 <= 0xDF {
+        if pos + 1 >= len or not isContByte(get8(ptr + pos + 1)) { return 0 }
+        return 2
+    }
+    if b0 >= 0xE0 and b0 <= 0xEF {
+        if pos + 2 >= len { return 0 }
+        let b1: i64 = get8(ptr + pos + 1)
+        let b2: i64 = get8(ptr + pos + 2)
+        if not isContByte(b1) or not isContByte(b2) { return 0 }
+        if b0 == 0xE0 and b1 < 0xA0 { return 0 }
+        if b0 == 0xED and b1 >= 0xA0 { return 0 }
+        return 3
+    }
+    if b0 >= 0xF0 and b0 <= 0xF4 {
+        if pos + 3 >= len { return 0 }
+        let b1: i64 = get8(ptr + pos + 1)
+        let b2: i64 = get8(ptr + pos + 2)
+        let b3: i64 = get8(ptr + pos + 3)
+        if not isContByte(b1) or not isContByte(b2) or not isContByte(b3) { return 0 }
+        if b0 == 0xF0 and b1 < 0x90 { return 0 }
+        if b0 == 0xF4 and b1 > 0x8F { return 0 }
+        return 4
+    }
+    return 0
+}
+
+// Validate RFC 3629 UTF-8 byte sequence
+share fn rxdValidUtf8(ptr: Ptr, len: ByteLen) -> bool {
+    mut pos: i64 = 0
+    while pos < len {
+        let step: i64 = utf8Step(ptr, pos, len)
+        if step == 0 { return false }
+        pos += step
+    }
+    return true
+}
+
+share fn slotKind(slot: Ptr) -> i64 {
+    if slot == 0 { return RxdKind.None }
+    return get64(slot + 0) & 255
+}
+
+share fn slotOff(slot: Ptr) -> i64 {
+    if slot == 0 { return 0 }
+    return ushr64(get64(slot + 0), 16)
+}
+
+share fn slotInt(slot: Ptr) -> i64 {
+    if slot == 0 { return 0 }
+    return get64(slot + 8)
+}
+
+share fn slotPtr(plate: RxdPlate, slot: Ptr) -> Ptr {
+    if slot == 0 { return 0 }
+    if slotIsInline(slot) { return slot + 9 }
+    return plate + slotOff(slot)
+}
+
+share fn slotLen(slot: Ptr) -> ByteLen {
+    if slot == 0 { return 0 }
+    if slotIsInline(slot) { return get8(slot + 8) }
+    return get64(slot + 8)
+}
+
+share fn slotCount(slot: Ptr) -> i64 {
+    if slot == 0 { return 0 }
+    return get64(slot + 8)
+}
+
+fn slotKeyEq(plate: RxdPlate, slot: Ptr, key: Ptr, len: ByteLen) -> bool {
+    if slotKind(slot) != RxdKind.Str or slotLen(slot) != len { return false }
+    return mem_eq(slotPtr(plate, slot), key, len)
+}
+
+fn findInTable(plate: RxdPlate, tab: i64, count: i64, key: Ptr) -> Ptr {
+    let len: ByteLen = str_len(key)
+    for i of 0..count {
+        let slot: Ptr = plate + tab + i * RxdPairSize
+        if slotKeyEq(plate, slot, key, len) {
+            return slot + RxdSlotSize
+        }
+    }
+    return 0
+}
+
+// Look up top-level shape field by key
+share fn plateFindRoot(plate: RxdPlate, key: Ptr) -> Ptr {
+    if plate == 0 or get16(plate + RxdHeadRootKind) != RxdKind.Shape { return 0 }
+    let count: i64 = get16(plate + RxdHeadRootSlots) / 2
+    return findInTable(plate, RxdHeaderSize, count, key)
+}
+
+// Look up nested shape field by key
+share fn plateFindField(plate: RxdPlate, shape: Ptr, key: Ptr) -> Ptr {
+    if plate == 0 or shape == 0 or slotKind(shape) != RxdKind.Shape { return 0 }
+    return findInTable(plate, slotOff(shape), slotCount(shape), key)
+}
+
+// Look up two-level section and field path
+share fn plateFindPath(plate: RxdPlate, section: Ptr, key: Ptr) -> Ptr {
+    let sub: Ptr = plateFindRoot(plate, section)
+    return plateFindField(plate, sub, key)
+}
+
+share fn plateVecAt(plate: RxdPlate, slot: Ptr, idx: i64) -> i64 {
+    if plate == 0 or slot == 0 or slotKind(slot) != RxdKind.VecI64 { return 0 }
+    if idx < 0 or idx >= slotCount(slot) { return 0 }
+    return get64(plate + slotOff(slot) + idx * 8)
+}

@@ -1,0 +1,460 @@
+summon bootstrap/core/bytes
+summon core/types
+
+share const F64SignBit: Float64Bits  = -9223372036854775807 - 1
+share const F64AbsMask: Float64Bits  = 0x7FFFFFFFFFFFFFFF
+share const F64ExpMask: Float64Bits  = 0x7FF0000000000000
+share const F64FracMask: Float64Bits = 0x000FFFFFFFFFFFFF
+share const F64ImplicitBit: i64           = 0x0010000000000000
+share const F64PosZero: Float64Bits  = 0
+share const F64NegZero: Float64Bits  = -9223372036854775807 - 1
+share const F64PosInf: Float64Bits   = 0x7FF0000000000000
+share const F64NegInf: Float64Bits   = -4503599627370496
+share const F64QNaN: Float64Bits      = 0x7FF8000000000000
+share const F64One: Float64Bits       = 0x3FF0000000000000
+
+share const F32QNaN: Float32Bits      = 0x7FC00000
+share const F32PosInf: Float32Bits   = 0x7F800000
+
+// Field extractors and IEEE-754 special-value predicates
+share fn f64Sign(val: Float64Bits) -> i64    { return ushr64(val, 63) & 1 }
+share fn f64Exp(val: Float64Bits) -> i64     { return ushr64(val, 52) & 0x7FF }
+share fn f64Frac(val: Float64Bits) -> i64    { return val & F64FracMask }
+share fn f64IsNaN(val: Float64Bits) -> bool { return f64Exp(val) == 0x7FF and f64Frac(val) != 0 }
+share fn f64IsInf(val: Float64Bits) -> bool { return f64Exp(val) == 0x7FF and f64Frac(val) == 0 }
+share fn f64IsZero(val: Float64Bits) -> bool { return (val & F64AbsMask) == 0 }
+share fn f64Neg(val: Float64Bits) -> Float64Bits { return val ^ F64SignBit }
+share fn f64Abs(val: Float64Bits) -> Float64Bits { return val & F64AbsMask }
+
+// Assemble (sign, biased exponent, fraction) into IEEE-754 binary64 bits
+share fn f64Pack(sign: i64, exp: i64, frac: i64) -> Float64Bits {
+    return ((sign & 1) << 63) | ((exp & 0x7FF) << 52) | (frac & F64FracMask)
+}
+
+share fn floatClz64(val: i64) -> i64 {
+    if val == 0 { return 64 }
+    mut x: i64 = val
+    mut count: i64 = 0
+    if ushr64(x, 32) == 0 {
+        count += 32
+        x = x << 32
+    }
+    if ushr64(x, 48) == 0 {
+        count += 16
+        x = x << 16
+    }
+    if ushr64(x, 56) == 0 {
+        count += 8
+        x = x << 8
+    }
+    if ushr64(x, 60) == 0 {
+        count += 4
+        x = x << 4
+    }
+    if ushr64(x, 62) == 0 {
+        count += 2
+        x = x << 2
+    }
+    if ushr64(x, 63) == 0 {
+        count += 1
+    }
+    return count
+}
+
+// Logical right shift while folding any shifted-out 1 bits into the LSB (sticky bit)
+share fn floatShrSticky(val: i64, shift: i64) -> i64 {
+    if shift <= 0 { return val }
+    if shift >= 64 { return if val != 0 { 1 } else { 0 } }
+    let mask: i64 = (1 << shift) - 1
+    let sticky: i64 = if (val & mask) != 0 { 1 } else { 0 }
+    return ushr64(val, shift) | sticky
+}
+
+share fn f64RoundPack(sign: i64, expIn: i64, sigIn: i64) -> Float64Bits {
+    if sigIn == 0 { return f64Pack(sign, 0, 0) }
+    mut exp: i64 = expIn
+    mut sig: i64 = sigIn
+
+    let lz: i64 = floatClz64(sig)
+    if lz < 8 {
+        let shift: i64 = 8 - lz
+        sig = floatShrSticky(sig, shift)
+        exp += shift
+    } else if lz > 8 {
+        let shift: i64 = lz - 8
+        sig = sig << shift
+        exp -= shift
+    }
+
+    if exp <= 0 {
+        sig = floatShrSticky(sig, 1 - exp)
+        exp = 0
+    }
+
+    let grs: i64 = sig & 7
+    mut mant: i64 = ushr64(sig, 3)
+    if grs > 4 or (grs == 4 and (mant & 1) != 0) {
+        mant += 1
+        if exp == 0 and mant == F64ImplicitBit {
+            exp = 1
+        } else if mant == (F64ImplicitBit << 1) {
+            mant = ushr64(mant, 1)
+            exp += 1
+        }
+    }
+
+    if exp >= 0x7FF { return f64Pack(sign, 0x7FF, 0) }
+    if exp == 0 and mant == 0 { return f64Pack(sign, 0, 0) }
+    return f64Pack(sign, exp, mant & F64FracMask)
+}
+
+// IEEE-754 equality (NaN != NaN, +0.0 == -0.0)
+share fn f64Eq(a: Float64Bits, b: Float64Bits) -> bool {
+    if f64IsNaN(a) or f64IsNaN(b) { return false }
+    if f64IsZero(a) and f64IsZero(b) { return true }
+    return a == b
+}
+
+// IEEE-754 less-than comparison
+share fn f64Lt(a: Float64Bits, b: Float64Bits) -> bool {
+    if f64IsNaN(a) or f64IsNaN(b) { return false }
+    if f64IsZero(a) and f64IsZero(b) { return false }
+    let signA: i64 = f64Sign(a)
+    let signB: i64 = f64Sign(b)
+    if signA != signB { return signA > signB }
+    let magA: i64 = a & F64AbsMask
+    let magB: i64 = b & F64AbsMask
+    return if signA == 0 { magA < magB } else { magA > magB }
+}
+
+// IEEE-754 less-than-or-equal comparison
+share fn f64Le(a: Float64Bits, b: Float64Bits) -> bool {
+    return f64Lt(a, b) or f64Eq(a, b)
+}
+
+// IEEE-754 binary64 addition
+share fn f64Add(a: Float64Bits, b: Float64Bits) -> Float64Bits {
+    if f64IsNaN(a) or f64IsNaN(b) { return F64QNaN }
+    let rawSignA: i64 = f64Sign(a)
+    let rawSignB: i64 = f64Sign(b)
+    let rawExpA: i64  = f64Exp(a)
+    let rawExpB: i64  = f64Exp(b)
+
+    if rawExpA == 0x7FF {
+        if rawExpB == 0x7FF and rawSignA != rawSignB { return F64QNaN }
+        return a
+    }
+    if rawExpB == 0x7FF { return b }
+    if f64IsZero(a) {
+        if f64IsZero(b) { return f64Pack(rawSignA & rawSignB, 0, 0) }
+        return b
+    }
+    if f64IsZero(b) { return a }
+
+    mut expA: i64  = if rawExpA == 0 { 1 } else { rawExpA }
+    mut expB: i64  = if rawExpB == 0 { 1 } else { rawExpB }
+    mut mantA: i64 = if rawExpA == 0 { f64Frac(a) << 3 } else { (F64ImplicitBit | f64Frac(a)) << 3 }
+    mut mantB: i64 = if rawExpB == 0 { f64Frac(b) << 3 } else { (F64ImplicitBit | f64Frac(b)) << 3 }
+    mut signA: i64 = rawSignA
+    mut signB: i64 = rawSignB
+
+    if expA < expB or (expA == expB and ult64(mantA, mantB)) {
+        let tmpExp: i64 = expA
+        expA = expB
+        expB = tmpExp
+        let tmpMant: i64 = mantA
+        mantA = mantB
+        mantB = tmpMant
+        let tmpSign: i64 = signA
+        signA = signB
+        signB = tmpSign
+    }
+
+    mantB = floatShrSticky(mantB, expA - expB)
+    if signA == signB { return f64RoundPack(signA, expA, mantA + mantB) }
+    let diff: i64 = mantA - mantB
+    if diff == 0 { return F64PosZero }
+    return f64RoundPack(signA, expA, diff)
+}
+
+// IEEE-754 binary64 subtraction
+share fn f64Sub(a: Float64Bits, b: Float64Bits) -> Float64Bits {
+    return f64Add(a, f64Neg(b))
+}
+
+// IEEE-754 binary64 multiplication via 27-bit split limbs
+share fn f64Mul(a: Float64Bits, b: Float64Bits) -> Float64Bits {
+    if f64IsNaN(a) or f64IsNaN(b) { return F64QNaN }
+    let sign: i64    = f64Sign(a) ^ f64Sign(b)
+    let rawExpA: i64 = f64Exp(a)
+    let rawExpB: i64 = f64Exp(b)
+
+    if rawExpA == 0x7FF or rawExpB == 0x7FF {
+        if f64IsZero(a) or f64IsZero(b) { return F64QNaN }
+        return f64Pack(sign, 0x7FF, 0)
+    }
+    if f64IsZero(a) or f64IsZero(b) { return f64Pack(sign, 0, 0) }
+
+    mut expA: i64  = if rawExpA == 0 { 1 } else { rawExpA }
+    mut expB: i64  = if rawExpB == 0 { 1 } else { rawExpB }
+    mut mantA: i64 = if rawExpA == 0 { f64Frac(a) } else { F64ImplicitBit | f64Frac(a) }
+    mut mantB: i64 = if rawExpB == 0 { f64Frac(b) } else { F64ImplicitBit | f64Frac(b) }
+
+    if rawExpA == 0 {
+        let sh: i64 = floatClz64(mantA) - 11
+        mantA = mantA << sh
+        expA -= sh
+    }
+    if rawExpB == 0 {
+        let sh: i64 = floatClz64(mantB) - 11
+        mantB = mantB << sh
+        expB -= sh
+    }
+
+    let mask27: i64 = 0x7FFFFFF
+    let aLo: i64 = mantA & mask27
+    let aHi: i64 = ushr64(mantA, 27)
+    let bLo: i64 = mantB & mask27
+    let bHi: i64 = ushr64(mantB, 27)
+
+    let p00: i64 = aLo * bLo
+    let p01: i64 = aLo * bHi + aHi * bLo
+    let p11: i64 = aHi * bHi
+    let mid: i64 = ushr64(p00, 27) + p01
+    let hi: i64  = p11 + ushr64(mid, 27)
+    let lo: i64  = ((mid & mask27) << 27) | (p00 & mask27)
+
+    let top56: i64  = (hi << 5) | ushr64(lo, 49)
+    let sticky: i64 = if (lo & ((1 << 49) - 1)) != 0 { 1 } else { 0 }
+    return f64RoundPack(sign, expA + expB - 1023, top56 | sticky)
+}
+
+// IEEE-754 binary64 long division (56 quotient bits + sticky remainder)
+share fn f64Div(a: Float64Bits, b: Float64Bits) -> Float64Bits {
+    if f64IsNaN(a) or f64IsNaN(b) { return F64QNaN }
+    let sign: i64    = f64Sign(a) ^ f64Sign(b)
+    let rawExpA: i64 = f64Exp(a)
+    let rawExpB: i64 = f64Exp(b)
+
+    if rawExpA == 0x7FF {
+        if rawExpB == 0x7FF { return F64QNaN }
+        return f64Pack(sign, 0x7FF, 0)
+    }
+    if rawExpB == 0x7FF { return f64Pack(sign, 0, 0) }
+    if f64IsZero(b) {
+        if f64IsZero(a) { return F64QNaN }
+        return f64Pack(sign, 0x7FF, 0)
+    }
+    if f64IsZero(a) { return f64Pack(sign, 0, 0) }
+
+    mut expA: i64  = if rawExpA == 0 { 1 } else { rawExpA }
+    mut expB: i64  = if rawExpB == 0 { 1 } else { rawExpB }
+    mut mantA: i64 = if rawExpA == 0 { f64Frac(a) } else { F64ImplicitBit | f64Frac(a) }
+    mut mantB: i64 = if rawExpB == 0 { f64Frac(b) } else { F64ImplicitBit | f64Frac(b) }
+
+    if rawExpA == 0 {
+        let sh: i64 = floatClz64(mantA) - 11
+        mantA = mantA << sh
+        expA -= sh
+    }
+    if rawExpB == 0 {
+        let sh: i64 = floatClz64(mantB) - 11
+        mantB = mantB << sh
+        expB -= sh
+    }
+
+    mut exp: i64 = expA - expB + 1023
+    if mantA < mantB {
+        mantA = mantA << 1
+        exp -= 1
+    }
+
+    mut rem: i64 = mantA
+    mut quot: i64 = 0
+    for bit of 0..56 {
+        quot = quot << 1
+        if rem >= mantB {
+            rem -= mantB
+            quot |= 1
+        }
+        rem = rem << 1
+    }
+    if rem != 0 { quot |= 1 }
+    return f64RoundPack(sign, exp, quot)
+}
+
+share fn f64FromI64(val: i64) -> Float64Bits {
+    if val == 0 { return F64PosZero }
+    if val == F64SignBit { return f64Pack(1, 1023 + 63, 0) }
+    mut sign: i64 = 0
+    mut mag: i64  = val
+    if mag < 0 {
+        sign = 1
+        mag = -mag
+    }
+    let msb: i64 = 63 - floatClz64(mag)
+    let exp: i64 = 1023 + msb
+    if msb <= 55 { return f64RoundPack(sign, exp, mag << (55 - msb)) }
+    return f64RoundPack(sign, exp, floatShrSticky(mag, msb - 55))
+}
+
+share fn f64ToI64(val: Float64Bits) -> i64 {
+    if f64IsNaN(val) or f64IsZero(val) { return 0 }
+    let sign: i64 = f64Sign(val)
+    let exp: i64  = f64Exp(val) - 1023
+    if exp < 0 { return 0 }
+    if exp >= 63 { return if sign != 0 { F64SignBit } else { 9223372036854775807 } }
+    let mant: i64 = F64ImplicitBit | f64Frac(val)
+    let mag: i64  = if exp >= 52 { mant << (exp - 52) } else { ushr64(mant, 52 - exp) }
+    return if sign != 0 { -mag } else { mag }
+}
+
+fn pow10(expIn: i64) -> Float64Bits {
+    mut base: Float64Bits = f64FromI64(10)
+    mut res: Float64Bits  = F64One
+    mut exp: i64 = expIn
+    while exp > 0 {
+        if (exp & 1) != 0 { res = f64Mul(res, base) }
+        base = f64Mul(base, base)
+        exp = exp >> 1
+    }
+    return res
+}
+
+fn parseExp(ptr: Ptr, pos: i64, len: ByteLen) -> i64 {
+    mut i: i64 = pos
+    mut sign: i64 = 1
+    if i < len and get8(ptr + i) == '-' {
+        sign = -1
+        i += 1
+    } else if i < len and get8(ptr + i) == '+' {
+        i += 1
+    }
+    mut val: i64 = 0
+    while i < len {
+        let ch: i64 = get8(ptr + i)
+        if ch == '_' {
+            i += 1
+            continue
+        }
+        if ch < '0' or ch > '9' { break }
+        if val < 10000 { val = val * 10 + (ch - '0') }
+        i += 1
+    }
+    return sign * val
+}
+
+share fn f64ParseDec(ptr: Ptr, len: ByteLen) -> Float64Bits {
+    if ptr == 0 or len <= 0 { return F64QNaN }
+    mut i: i64 = 0
+    mut sign: i64 = 0
+    if get8(ptr + i) == '-' {
+        sign = 1
+        i += 1
+    } else if get8(ptr + i) == '+' {
+        i += 1
+    }
+
+    mut mant: i64    = 0
+    mut digits: i64  = 0
+    mut seenDot: bool = false
+    mut exp10: i64   = 0
+    let maxSig: i64  = 900719925474098
+
+    while i < len {
+        let ch: i64 = get8(ptr + i)
+        if ch == '_' {
+            i += 1
+            continue
+        }
+        if ch == '.' and not seenDot {
+            seenDot = true
+            i += 1
+            continue
+        }
+        if ch == 'e' or ch == 'E' {
+            exp10 += parseExp(ptr, i + 1, len)
+            break
+        }
+        if ch < '0' or ch > '9' { break }
+        if mant <= maxSig {
+            mant = mant * 10 + (ch - '0')
+            if seenDot { exp10 -= 1 }
+        } else if not seenDot {
+            exp10 += 1
+        }
+        digits += 1
+        i += 1
+    }
+
+    if digits == 0 { return F64QNaN }
+    if mant == 0   { return f64Pack(sign, 0, 0) }
+
+    mut res: Float64Bits = f64FromI64(mant)
+    if exp10 > 0 {
+        if exp10 > 325 { return f64Pack(sign, 0x7FF, 0) }
+        res = f64Mul(res, pow10(exp10))
+    } else if exp10 < 0 {
+        mut e: i64 = -exp10
+        if e > 350 { return f64Pack(sign, 0, 0) }
+        while e > 300 {
+            res = f64Div(res, pow10(300))
+            e -= 300
+        }
+        res = f64Div(res, pow10(e))
+    }
+    return if sign != 0 { f64Neg(res) } else { res }
+}
+
+// Narrow an IEEE-754 f64 bit pattern to f32 using round-to-nearest-even
+share fn f64ToF32(val: Float64Bits) -> Float32Bits {
+    let sign: i64 = f64Sign(val)
+    let exp64: i64 = f64Exp(val)
+    let frac64: i64 = f64Frac(val)
+
+    if exp64 == 0x7FF {
+        if frac64 != 0 { return F32QNaN }
+        return (sign << 31) | F32PosInf
+    }
+    if f64IsZero(val) { return sign << 31 }
+
+    mut exp32: i64 = exp64 - 1023 + 127
+    mut sig: i64 = floatShrSticky(F64ImplicitBit | frac64, 26)
+    if exp32 <= 0 {
+        sig = floatShrSticky(sig, 1 - exp32)
+        exp32 = 0
+    }
+    let grs: i64 = sig & 7
+    mut mant: i64 = ushr64(sig, 3)
+    if grs > 4 or (grs == 4 and (mant & 1) != 0) {
+        mant += 1
+        if exp32 == 0 and mant == 0x800000 {
+            exp32 = 1
+        } else if mant == 0x1000000 {
+            mant = ushr64(mant, 1)
+            exp32 += 1
+        }
+    }
+    if exp32 >= 0xFF { return (sign << 31) | F32PosInf }
+    return ((sign << 31) | ((exp32 & 0xFF) << 23) | (mant & 0x7FFFFF)) & 0xFFFFFFFF
+}
+
+// Widen an IEEE-754 f32 bit pattern to f64 losslessly
+share fn f32ToF64(val: Float32Bits) -> Float64Bits {
+    let bits: i64 = val & 0xFFFFFFFF
+    let sign: i64 = ushr64(bits, 31) & 1
+    let exp32: i64 = ushr64(bits, 23) & 0xFF
+    let frac32: i64 = bits & 0x7FFFFF
+
+    if exp32 == 0xFF {
+        if frac32 != 0 { return F64QNaN }
+        return f64Pack(sign, 0x7FF, 0)
+    }
+    if exp32 == 0 {
+        if frac32 == 0 { return f64Pack(sign, 0, 0) }
+        let shift: i64 = floatClz64(frac32) - 40
+        let norm: i64 = (frac32 << shift) & 0x7FFFFF
+        return f64Pack(sign, 1023 - 126 - shift, norm << 29)
+    }
+    return f64Pack(sign, exp32 - 127 + 1023, frac32 << 29)
+}

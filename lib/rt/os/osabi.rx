@@ -1,0 +1,193 @@
+// Capability wire enforcement and OS syscall/flag translation tables
+
+summon bootstrap/core/bytes
+summon bootstrap/abi/defs
+
+// Portable file open intent flags
+share const OpenRead: i64    = 1 << 0
+share const OpenWrite: i64   = 1 << 1
+share const OpenCreate: i64  = 1 << 2
+share const OpenTrunc: i64   = 1 << 3
+share const OpenAppend: i64  = 1 << 4
+share const OpenExcl: i64    = 1 << 5
+share const OpenCloexec: i64 = 1 << 6
+
+// Portable CSL-24 syscall operation IDs
+share const OpArgsGet: i64   = 0
+share const OpExit: i64      = 1
+share const OpRead: i64      = 2
+share const OpWrite: i64     = 3
+share const OpOpen: i64      = 4
+share const OpClose: i64     = 5
+share const OpSeek: i64      = 6
+share const OpStat: i64      = 7
+share const OpFstat: i64     = 8
+share const OpMkdir: i64     = 9
+share const OpUnlink: i64    = 10
+share const OpRename: i64    = 11
+share const OpReaddir: i64   = 12
+share const OpAllocRw: i64   = 13
+share const OpFree: i64      = 14
+share const OpJitSeal: i64   = 15
+share const OpClockMono: i64 = 16
+share const OpClockWall: i64 = 17
+share const OpSleepNs: i64   = 18
+share const OpRandom: i64    = 19
+share const OpSpawnWait: i64 = 20
+share const OpSocket: i64    = 21
+share const OpConnect: i64   = 22
+share const OpPoll: i64      = 23
+
+fn isLinuxOs(osId: i64) -> bool {
+    return osId == ABI_OS_LINUX or osId == ABI_OS_ANDROID
+}
+
+fn isBsdOs(osId: i64) -> bool {
+    return osId == ABI_OS_DARWIN or osId == ABI_OS_OPENBSD or osId == ABI_OS_FREEBSD
+}
+
+// Enforce capability ceiling for target OS
+share fn enforceWireCaps(reachMask: i64, authMask: i64, osId: i64) -> i64 {
+    let allowed: i64 = authMask & abiOsMaxCaps(osId)
+    if (reachMask & (~allowed)) != 0 { return ABI_ERR_AUTH_ESCALATION }
+    return reachMask & allowed
+}
+
+fn accessModeBits(intent: i64) -> i64 {
+    let rd: bool = (intent & OpenRead) != 0
+    let wr: bool = (intent & OpenWrite) != 0
+    if rd and wr { return 2 }
+    if wr { return 1 }
+    return 0
+}
+
+fn linuxOpenBits(intent: i64) -> i64 {
+    mut flags: i64 = 0
+    if (intent & OpenCreate) != 0  { flags = flags | 0x40 }
+    if (intent & OpenExcl) != 0    { flags = flags | 0x80 }
+    if (intent & OpenTrunc) != 0   { flags = flags | 0x200 }
+    if (intent & OpenAppend) != 0  { flags = flags | 0x400 }
+    if (intent & OpenCloexec) != 0 { flags = flags | 0x80000 }
+    return flags
+}
+
+fn bsdOpenBits(intent: i64) -> i64 {
+    mut flags: i64 = 0
+    if (intent & OpenAppend) != 0  { flags = flags | 0x0008 }
+    if (intent & OpenCreate) != 0  { flags = flags | 0x0200 }
+    if (intent & OpenTrunc) != 0   { flags = flags | 0x0400 }
+    if (intent & OpenExcl) != 0    { flags = flags | 0x0800 }
+    if (intent & OpenCloexec) != 0 { flags = flags | 0x1000000 }
+    return flags
+}
+
+share fn encodeOpenFlags(osId: i64, intent: i64) -> i64 {
+    let base: i64 = accessModeBits(intent)
+    if isLinuxOs(osId) { return base | linuxOpenBits(intent) }
+    if isBsdOs(osId) { return base | bsdOpenBits(intent) }
+    return base
+}
+
+fn writeStatMeta(out: i64, mode: i64, size: i64, mtime: i64, inode: i64) {
+    set64(out + 0, mode)
+    set64(out + 8, size)
+    set64(out + 16, mtime)
+    set64(out + 24, inode)
+}
+
+fn unpackDarwinStat(rawStat: i64, outMeta: i64) {
+    writeStatMeta(
+        outMeta,
+        get16(rawStat + 4) & 0xFFFF,
+        get64(rawStat + 96),
+        get64(rawStat + 48),
+        get64(rawStat + 8)
+    )
+}
+
+fn unpackLinuxStat(isaId: i64, rawStat: i64, outMeta: i64) {
+    let modeOff: i64 = if isaId == ABI_ISA_X64 { 24 } else { 16 }
+    writeStatMeta(
+        outMeta,
+        get32(rawStat + modeOff) & 0xFFFFFFFF,
+        get64(rawStat + 48),
+        get64(rawStat + 88),
+        get64(rawStat + 8)
+    )
+}
+
+share fn unpackStat(osId: i64, isaId: i64, rawStat: i64, outMeta: i64) {
+    if osId == ABI_OS_DARWIN {
+        unpackDarwinStat(rawStat, outMeta)
+        return
+    }
+    unpackLinuxStat(isaId, rawStat, outMeta)
+}
+
+// Map CSL op to Linux x86-64 syscall
+fn linuxX64Syscall(op: i64) -> i64 {
+    when op {
+        OpExit      => { return 231 }
+        OpRead      => { return 0 }
+        OpWrite     => { return 1 }
+        OpOpen      => { return 257 }
+        OpClose     => { return 3 }
+        OpSeek      => { return 8 }
+        OpStat      => { return 262 }
+        OpFstat     => { return 5 }
+        OpMkdir     => { return 258 }
+        OpUnlink    => { return 263 }
+        OpRename    => { return 264 }
+        OpReaddir   => { return 217 }
+        OpAllocRw   => { return 9 }
+        OpFree      => { return 11 }
+        OpJitSeal   => { return 10 }
+        OpClockMono | OpClockWall => { return 228 }
+        OpSleepNs   => { return 35 }
+        OpRandom    => { return 318 }
+        OpSpawnWait => { return 57 }
+        OpSocket    => { return 41 }
+        OpConnect   => { return 42 }
+        OpPoll      => { return 7 }
+        _           => { return -1 }
+    }
+    return -1
+}
+
+// Map CSL op to ARM64/RV64 syscall
+fn linuxGenericSyscall(op: i64) -> i64 {
+    when op {
+        OpExit      => { return 94 }
+        OpRead      => { return 63 }
+        OpWrite     => { return 64 }
+        OpOpen      => { return 56 }
+        OpClose     => { return 57 }
+        OpSeek      => { return 62 }
+        OpStat      => { return 79 }
+        OpFstat     => { return 80 }
+        OpMkdir     => { return 34 }
+        OpUnlink    => { return 35 }
+        OpRename    => { return 38 }
+        OpReaddir   => { return 61 }
+        OpAllocRw   => { return 222 }
+        OpFree      => { return 215 }
+        OpJitSeal   => { return 226 }
+        OpClockMono | OpClockWall => { return 113 }
+        OpSleepNs   => { return 101 }
+        OpRandom    => { return 278 }
+        OpSpawnWait => { return 220 }
+        OpSocket    => { return 198 }
+        OpConnect   => { return 203 }
+        OpPoll      => { return 73 }
+        _           => { return -1 }
+    }
+    return -1
+}
+
+// Return Linux syscall number for ISA
+share fn linuxSyscallNr(isaId: i64, op: i64) -> i64 {
+    if isaId == ABI_ISA_X64 {
+        return linuxX64Syscall(op)
+    }
+    return linuxGenericSyscall(op)
+}

@@ -1,0 +1,139 @@
+summon ./os
+
+// Extent descriptor layout and limits
+const ExtOffBase: i64       = 0
+const ExtOffUsed: i64       = 8
+const ExtOffCap: i64        = 16
+const ExtOffFlags: i64      = 24
+const ExtOffMapSize: i64    = 32
+const ExtHdrSize: i64       = 64
+const DefaultExtentCap: i64 = 16777216
+const AlignMask8: i64       = -8
+const ArenaI64Max: i64      = 9223372036854775807
+const ExitOom: i64          = 70
+
+// Extent allocation policy flags
+share const EXT_FLAG_SECRET: i64 = 1
+share const EXT_FLAG_GUARD: i64  = 2
+
+// Global active and root extents
+share mut active_ext: Extent    = 0
+share mut root_ext_desc: Extent = 0
+
+fn initExtentHeader(ext: Extent, cap: ByteLen, flags: i64, mapSize: ByteLen) -> Extent {
+    set64(ext + ExtOffBase, ext + ExtHdrSize)
+    set64(ext + ExtOffUsed, 0)
+    set64(ext + ExtOffCap, cap)
+    set64(ext + ExtOffFlags, flags)
+    set64(ext + ExtOffMapSize, mapSize)
+    return ext
+}
+
+// Protect trailing guard page on demand
+fn applyGuardPage(mem: Ptr, dataSize: ByteLen, mapSize: ByteLen) -> bool {
+    if os_mprotect_none(mem + dataSize, PageSize) < 0 {
+        os_munmap(mem, mapSize)
+        return false
+    }
+    return true
+}
+
+fn wipeExtentBytes(ext: Extent, cap: ByteLen) -> i64 {
+    let base: Ptr = get64(ext + ExtOffBase)
+    for i of 0..cap {
+        set8(base + i, 0)
+    }
+    return 0
+}
+
+share fn extent_init(cap: ByteLen) -> Extent {
+    if root_ext_desc != 0 { return root_ext_desc }
+    let mapSize: ByteLen = (cap + PageSize + PageSize - 1) & PageMask
+    let mem: Ptr = os_mmap_rw(mapSize)
+    if mem == 0 { os_exit(ExitOom) }
+
+    root_ext_desc = initExtentHeader(mem, cap, 0, mapSize)
+    active_ext = root_ext_desc
+    return root_ext_desc
+}
+
+share fn extent_new_flags(cap: ByteLen, flags: i64) -> Extent {
+    if cap <= 0 { return 0 }
+    let useGuard: bool = (flags & EXT_FLAG_GUARD) != 0
+    mut dataSize: ByteLen = cap + ExtHdrSize
+    mut mapSize: ByteLen = dataSize
+    if useGuard {
+        dataSize = (cap + ExtHdrSize + PageSize - 1) & PageMask
+        mapSize = dataSize + PageSize
+    }
+
+    let mem: Ptr = os_mmap_rw(mapSize)
+    if mem == 0 { return 0 }
+    if useGuard and not applyGuardPage(mem, dataSize, mapSize) {
+        return 0
+    }
+    return initExtentHeader(mem, cap, flags, mapSize)
+}
+
+share fn extent_new(cap: ByteLen) -> Extent {
+    return extent_new_flags(cap, 0)
+}
+
+share fn extent_free(ext: Extent) -> i64 {
+    if ext == 0 { return 0 }
+    let cap: ByteLen = get64(ext + ExtOffCap)
+    mut mapSize: ByteLen = get64(ext + ExtOffMapSize)
+    if mapSize <= 0 { mapSize = cap + ExtHdrSize }
+
+    if (get64(ext + ExtOffFlags) & EXT_FLAG_SECRET) != 0 {
+        wipeExtentBytes(ext, cap)
+    }
+    return os_munmap(ext, mapSize)
+}
+
+// Switch active extent and return previous
+share fn extent_push_active(ext: Extent) -> Extent {
+    let prev: Extent = active_ext
+    active_ext = ext
+    return prev
+}
+
+share fn extent_pop_active(prev: Extent) -> i64 {
+    active_ext = prev
+    return 0
+}
+
+share fn extent_used(ext: Extent) -> ByteLen {
+    return get64(ext + ExtOffUsed)
+}
+
+share fn extent_reset(ext: Extent) -> i64 {
+    set64(ext + ExtOffUsed, 0)
+    return 0
+}
+
+// Try allocating aligned bytes from extent
+share fn extent_try_alloc(ext: Extent, size: ByteLen) -> Ptr {
+    if ext == 0 or size < 0 { return 0 }
+    let used: ByteLen = get64(ext + ExtOffUsed)
+    let cap: ByteLen = get64(ext + ExtOffCap)
+    let remaining: ByteLen = cap - used
+    if size > remaining or size > (ArenaI64Max - 7) { return 0 }
+
+    let aligned: ByteLen = (size + 7) & AlignMask8
+    if aligned > remaining { return 0 }
+
+    let ptr: Ptr = get64(ext + ExtOffBase) + used
+    set64(ext + ExtOffUsed, used + aligned)
+    return ptr
+}
+
+share fn mem_alloc(size: ByteLen) -> Ptr {
+    if active_ext == 0 { extent_init(DefaultExtentCap) }
+    let ptr: Ptr = extent_try_alloc(active_ext, size)
+    if ptr == 0 {
+        os_write(2, "bootstrap: extent overflow\n", 27)
+        os_exit(ExitOom)
+    }
+    return ptr
+}

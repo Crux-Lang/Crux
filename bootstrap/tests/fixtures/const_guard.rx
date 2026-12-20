@@ -1,0 +1,19 @@
+fn safeDiv(a: i64, b: i64) -> i64 {
+    if b == 0 { return 0 }
+    return a / b
+}
+
+fn main() -> i64 {
+    if false {
+        let bad1: i64 = (-9223372036854775807 - 1) / -1
+        let bad2: i64 = 1 / 0
+        let bad3: i64 = 1 << 99
+        say(bad1 + bad2 + bad3)
+    }
+    let q: i64 = safeDiv(84, 2)
+    let z: i64 = safeDiv(84, 0)
+    say(q)
+    say(z)
+    if q == 42 and z == 0 { return 0 }
+    return 1
+}

@@ -1,0 +1,206 @@
+summon {
+    ssa/dom
+    opt/stats
+    opt/passes/fold
+    opt/passes/dce
+    bootstrap/verify/proof
+}
+
+const GvnBuckets: i64     = 4096
+const GvnProbeLimit: i64  = 16
+const ProofRuleBranch: i64  = 401
+const ProofRuleCse: i64     = 403
+const ProofRuleReassoc: i64 = 405
+
+share mut optWitnessHash: Ptr = 0
+
+fn ensureWitnessHash() {
+    if optWitnessHash == 0 {
+        optWitnessHash = mem_alloc(32)
+        vcertInit(optWitnessHash)
+    }
+}
+
+fn isCommutativeOp(op: i64) -> bool {
+    if op == OpAdd or op == OpMul or op == OpAnd or op == OpOr or op == OpXor {
+        return true
+    }
+    return op == OpEq or op == OpNe or op == OpFAdd or op == OpFMul
+}
+
+fn isZeroOperandOp(op: i64) -> bool {
+    if op == OpJmp or op == OpIConst or op == OpFConst or op == OpSConst {
+        return true
+    }
+    return op == OpGAddr or op == OpFAddr or op == OpAlloca or op == OpTrap
+}
+
+// Replace a conditional branch on a constant condition with a direct jump.
+fn foldConstBranch(blockId: BlockId, id: InstId, cond: SsaRef, mut stats: OptStats) {
+    mut chosen: BlockId = instC(id)
+    if iConstVal(cond) != 0 {
+        chosen = instB(id)
+    }
+    setInstOp(id, OpJmp)
+    setInstA(id, RefNone)
+    setInstB(id, RefNone)
+    setInstC(id, RefNone)
+    setInstImm(id, chosen)
+    setBlockSuccs(blockId, chosen, -1)
+    stats.branchFolded += 1
+    vcertChainRule(optWitnessHash, ProofRuleBranch)
+}
+
+fn tryCancelAddSub(id: InstId, op: i64, a: SsaRef, b: SsaRef, mut stats: OptStats) -> bool {
+    if (op != OpAdd and op != OpSub) or not isIConstRef(b) {
+        return false
+    }
+    if refTag(a) != RefTagInst {
+        return false
+    }
+    let innerId: InstId = refIdx(a)
+    let innerOp: i64 = instOp(innerId)
+    if (innerOp != OpAdd and innerOp != OpSub) or instSec(innerId) != instSec(id) {
+        return false
+    }
+    let baseVal: SsaRef = instA(innerId)
+    let firstConstRef: SsaRef = instB(innerId)
+    if not isIConstRef(firstConstRef) {
+        return false
+    }
+    let firstConst: i64 = iConstVal(firstConstRef)
+    let secondConst: i64 = iConstVal(b)
+
+    mut signedFirst: i64 = -firstConst
+    if innerOp == OpAdd {
+        signedFirst = firstConst
+    }
+    mut signedSecond: i64 = -secondConst
+    if op == OpAdd {
+        signedSecond = secondConst
+    }
+    if signedFirst + signedSecond == 0 {
+        setInstCopy(id, baseVal, stats)
+        stats.reassoc += 1
+        vcertChainRule(optWitnessHash, ProofRuleReassoc)
+        return true
+    }
+    return false
+}
+
+// Deduplicate pure expressions against dominating instructions in the hash table.
+fn tryDomGvn(gvnTable: Ptr, curBlock: BlockId, id: InstId, op: i64, sec: i64, mut stats: OptStats) {
+    let ha: SsaRef = instA(id)
+    let hb: SsaRef = instB(id)
+    let hc: SsaRef = instC(id)
+    let hi: i64 = instImm(id)
+    let mask: i64 = GvnBuckets - 1
+    let hash: i64 = (op * 1000003) ^ (sec * 131) ^ (ha * 31337) ^ (hb * 65599) ^ (hc * 17) ^ hi
+
+    mut slot: i64 = hash & mask
+    for probe of 0..GvnProbeLimit {
+        let prev: InstId = get32(gvnTable + slot * 4)
+        if prev == 0 {
+            set32(gvnTable + slot * 4, id)
+            return
+        }
+        if instOp(prev) == op and instSec(prev) == sec and
+           instA(prev) == ha and instB(prev) == hb and
+           instC(prev) == hc and instImm(prev) == hi and
+           blockDominates(instBlock(prev), curBlock) {
+            setInstOp(id, OpCopy)
+            setInstA(id, makeInstRef(prev))
+            setInstB(id, RefNone)
+            setInstC(id, RefNone)
+            stats.cseMerged += 1
+            vcertChainRule(optWitnessHash, ProofRuleCse)
+            return
+        }
+        slot = (slot + 1) & mask
+    }
+}
+
+fn simplifyOneInst(blockId: BlockId, id: InstId, op: i64, mut stats: OptStats) {
+    if op == OpCall or op == OpICall or op == OpSyscall {
+        let argsOff: i64 = instA(id)
+        let argCount: i64 = instB(id)
+        for argIdx of 0..argCount {
+            setIrArg(argsOff, argIdx, resolveCopyRef(irArgAt(argsOff, argIdx)))
+        }
+        if op == OpICall {
+            setInstC(id, resolveCopyRef(instC(id)))
+        }
+        return
+    }
+    if op == OpPhi {
+        let argsOff: i64 = instA(id)
+        let predCount: i64 = instB(id)
+        for idx of 0..predCount {
+            setIrArg(argsOff, idx * 2 + 1, resolveCopyRef(irArgAt(argsOff, idx * 2 + 1)))
+        }
+        return
+    }
+    if op == OpBr {
+        let cond: SsaRef = resolveCopyRef(instA(id))
+        setInstA(id, cond)
+        if isIConstRef(cond) {
+            foldConstBranch(blockId, id, cond, stats)
+        }
+        return
+    }
+    if isZeroOperandOp(op) {
+        return
+    }
+    mut a: SsaRef = resolveCopyRef(instA(id))
+    mut b: SsaRef = resolveCopyRef(instB(id))
+    let c: SsaRef = resolveCopyRef(instC(id))
+
+    if isCommutativeOp(op) and (isIConstRef(a) or (not isIConstRef(b) and a > b)) {
+        let tmp: SsaRef = a
+        a = b
+        b = tmp
+    }
+    setInstA(id, a)
+    setInstB(id, b)
+    setInstC(id, c)
+    if not tryCancelAddSub(id, op, a, b, stats) {
+        foldOneInst(id, op, a, b, stats)
+    }
+}
+
+share fn runSimplifyPass(fnId: FnId, mut stats: OptStats) {
+    ensureWitnessHash()
+    let blockStart: BlockId = irFnBlockStart(fnId)
+    let blockCount: i64 = irFnBlockCount(fnId)
+    let blockEnd: BlockId = blockStart + blockCount
+    let instStart: InstId = irFnInstStart(fnId)
+    let instCount: i64 = irFnInstCount(fnId)
+    if instCount <= 0 {
+        return
+    }
+
+    buildDomTree(fnId)
+    let gvnTable: Ptr = mem_alloc(GvnBuckets * 4)
+    mem_zero(gvnTable, GvnBuckets * 4)
+
+    for rpoIdx of 0..domRpoCount {
+        let blockId: BlockId = blockStart + domRpoAt(rpoIdx)
+        mut id: InstId = blockHead(blockId)
+        while id != 0 {
+            mut op: i64 = instOp(id)
+            let sec: i64 = instSec(id)
+            if op == OpNop {
+                id = instNext(id)
+                continue
+            }
+            simplifyOneInst(blockId, id, op, stats)
+            op = instOp(id)
+            if isPureCseOp(op, sec) {
+                tryDomGvn(gvnTable, blockId, id, op, sec, stats)
+            }
+            id = instNext(id)
+        }
+    }
+
+    runDcePass(blockStart, blockEnd, instStart, instCount, stats)
+}

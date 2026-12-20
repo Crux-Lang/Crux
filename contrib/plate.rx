@@ -1,0 +1,112 @@
+summon bootstrap/rxd/plate
+
+// Maximum entries held in a single CoW plate store.
+const CowMaxEntries: i64 = 128
+
+share struct CowStore {
+    committed:      Ptr,
+    committedCount: i64,
+    staged:         Ptr,
+    stagedCount:    i64,
+    inTx:           bool,
+    version:        i64,
+    plate:          RxdPlate,
+    plateLen:       ByteLen
+}
+
+share fn cowNew() -> CowStore {
+    return CowStore {
+        committed:      mem_alloc(CowMaxEntries * 16),
+        committedCount: 0,
+        staged:         mem_alloc(CowMaxEntries * 16),
+        stagedCount:    0,
+        inTx:           false,
+        version:        0,
+        plate:          0,
+        plateLen:       0
+    }
+}
+
+share mut fn CowStore.beginTx() -> bool {
+    if .inTx {
+        return false
+    }
+    if .committedCount > 0 {
+        mem_copy(.staged, .committed, .committedCount * 16)
+    }
+    .stagedCount = .committedCount
+    .inTx = true
+    return true
+}
+
+share mut fn CowStore.put(key: Ptr, val: i64) -> bool {
+    if not .inTx {
+        return false
+    }
+    for i of 0..(.stagedCount) {
+        if str_eq(get64(.staged + i * 16), key) {
+            set64(.staged + i * 16 + 8, val)
+            return true
+        }
+    }
+    if .stagedCount >= CowMaxEntries {
+        return false
+    }
+    let keyLen: ByteLen = str_len(key)
+    let keyCopy: Ptr = mem_alloc(keyLen + 1)
+    mem_copy(keyCopy, key, keyLen + 1)
+    set64(.staged + .stagedCount * 16, keyCopy)
+    set64(.staged + .stagedCount * 16 + 8, val)
+    .stagedCount += 1
+    return true
+}
+
+share mut fn CowStore.commit() -> bool {
+    if not .inTx {
+        return false
+    }
+    if .stagedCount <= 0 {
+        .inTx = false
+        return true
+    }
+
+    let recs: Ptr = mem_alloc(.stagedCount * 32)
+    for i of 0..(.stagedCount) {
+        let base: Ptr = recs + i * 32
+        set64(base + 0, get64(.staged + i * 16))
+        set64(base + 8, RxdKind.I64)
+        set64(base + 16, get64(.staged + i * 16 + 8))
+        set64(base + 24, 0)
+    }
+    let nextPlate: RxdPlate = buildFlatPlate(recs, .stagedCount, 0)
+    let nextLen: ByteLen = rxdOutLen
+    if nextPlate == 0 or verifyPlate(nextPlate, nextLen) != RxdOk {
+        return false
+    }
+
+    mem_copy(.committed, .staged, .stagedCount * 16)
+    .committedCount = .stagedCount
+    .plate = nextPlate
+    .plateLen = nextLen
+    .version += 1
+    .inTx = false
+    return true
+}
+
+// Discard any uncommitted writes in the current transaction.
+share mut fn CowStore.rollback() {
+    .stagedCount = 0
+    .inTx = false
+}
+
+// Look up a committed integer key directly in the published RXD plate.
+share fn CowStore.get(key: Ptr) -> i64? {
+    if .plate == 0 {
+        return none
+    }
+    let slot: Ptr = plateFindRoot(.plate, key)
+    if slot == 0 {
+        return none
+    }
+    return slotInt(slot)
+}

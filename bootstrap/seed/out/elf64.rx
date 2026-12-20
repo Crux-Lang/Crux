@@ -1,0 +1,219 @@
+summon ./elfmeta
+
+const Elf64BaseVa: i64 = 0x400000
+const Elf64ErrIo: i64  = 73
+
+// Map target id to ELF64 machine code
+fn elf64Machine(tid: i64) -> i64 {
+    return ElfMachX64
+}
+
+fn elf64SframeAbi(tid: i64) -> i64 {
+    return 3
+}
+
+// Apply x86-64 ELF64 relocations
+fn patchElf64X64(at: i64, kind: i64, idx: i64, roVa: i64, bssVa: i64) -> i64 {
+    if kind == PatchFn { patchRel32(at, get64(emitFns + idx * FnRecSize + FnRecOff)) }
+    else if kind == PatchRo { set64(emitCode + at, roVa + idx) }
+    else if kind == PatchBss { set64(emitCode + at, bssVa + idx) }
+    else if kind >= PatchHelperLo and kind <= 16 { patchRel32(at, idx) }
+    return 0
+}
+
+// Apply all x86-64 ELF64 relocations
+fn patchElf64All(mach: i64, textVa: i64, roVa: i64, bssVa: i64) -> i64 {
+    for i of 0..emitPatchCount {
+        let rec: i64 = emitPatches + i * PatchRecSize
+        let at: i64 = get64(rec + PatchAt)
+        let kind: i64 = get64(rec + PatchKind)
+        let idx: i64 = get64(rec + PatchIdx)
+        patchElf64X64(at, kind, idx, roVa, bssVa)
+    }
+    return 0
+}
+
+// Build ELF64 section name string table
+fn buildElf64Shstr() -> i64 {
+    let tab: i64 = mem_alloc(128)
+    mem_zero(tab, 128)
+    mem_copy(tab + 1, ".rodata", 7)
+    mem_copy(tab + 9, ".sframe", 7)
+    mem_copy(tab + 17, ".text", 5)
+    mem_copy(tab + 23, ".bss", 4)
+    mem_copy(tab + 28, ".eia", 4)
+    mem_copy(tab + 33, ".shstrtab", 9)
+    mem_copy(tab + 43, ".openbsd.syscalls", 17)
+    mem_copy(tab + 61, ".note.openbsd.ident", 19)
+    mem_copy(tab + 81, ".crux_w64", 9)
+    return tab
+}
+
+// Write 64-byte ELF64 file header
+fn writeElf64Header(img: i64, osabi: i64, mach: i64, entryVa: i64, shdrOff: i64, phnum: i64, nsec: i64, shstrIdx: i64) -> i64 {
+    set8(img + 0, 0x7F)
+    set8(img + 1, 'E')
+    set8(img + 2, 'L')
+    set8(img + 3, 'F')
+    set8(img + 4, 2)
+    set8(img + 5, 1)
+    set8(img + 6, 1)
+    set8(img + 7, osabi)
+    set16(img + 16, 2)
+    set16(img + 18, mach)
+    set32(img + 20, 1)
+    set64(img + 24, entryVa)
+    set64(img + 32, 64)
+    set64(img + 40, shdrOff)
+    set16(img + 52, 64)
+    set16(img + 54, 56)
+    set16(img + 56, phnum)
+    set16(img + 58, if nsec > 0 { 64 } else { 0 })
+    set16(img + 60, nsec)
+    set16(img + 62, shstrIdx)
+    return 0
+}
+
+// Pad trailing .text bytes with trap instructions
+fn padElf64Text(img: i64, textOff: i64, textPad: i64, mach: i64) -> i64 {
+    mut pos: i64 = emitLen
+    if mach == ElfMachX64 {
+        while pos < textPad { set8(img + textOff + pos, 0xCC) pos += 1 }
+        return 0
+    }
+    let trap: i64 = if mach == ElfMachArm64 { 0xD4200000 } else { 0x00100073 }
+    while pos + 4 <= textPad {
+        set32(img + textOff + pos, trap)
+        pos += 4
+    }
+    return 0
+}
+
+// Emit full ELF64 executable with SFrame, W64, UEIA, and W128 footer
+share fn emitElf64(outPath: i64, entryOff: i64, targetId: i64, eiaBuf: i64, eiaLen: i64) -> i64 {
+    let page: i64 = targetPage(targetId)
+    let mach: i64 = elf64Machine(targetId)
+    let sfAbi: i64 = elf64SframeAbi(targetId)
+    let osabi: i64 = if targetId == TargetId.FreebsdX64 { 9 } else { 0 }
+    let isObsd: bool = needsPinSyscalls(targetId)
+    let wantSf: bool = targetUnwind(targetId) == UnwindId.SFrame
+
+    let phnum: i64 = if isObsd { 5 } else { 4 }
+    let roOff: i64 = 64 + phnum * 56
+    let frePerFn: i64 = if sfAbi == 3 { 6 } else { 8 }
+    let sfLen: i64 = if wantSf { 28 + emitFnCount * (20 + frePerFn) } else { 28 }
+    let sfOff: i64 = alignUp(roOff + emitRoLen, 8)
+
+    mut pinBuf: i64 = 0
+    mut pinLen: i64 = 0
+    let pinOff: i64 = alignUp(sfOff + sfLen, 8)
+    mut noteOff: i64 = 0
+    mut roEnd: i64 = sfOff + sfLen
+    if isObsd {
+        mut pcnt: i64 = emitScCount
+        if pcnt <= 0 { pcnt = 1 }
+        pinLen = pcnt * 8
+        noteOff = alignUp(pinOff + pinLen, 4)
+        roEnd = noteOff + 24
+    }
+
+    let textOff: i64 = alignUp(roEnd, page)
+    let textVa: i64 = Elf64BaseVa + textOff
+    let textPad: i64 = alignUp(emitLen, 16)
+    let bssVa: i64 = Elf64BaseVa + alignUp(textOff + textPad, page)
+    mut bssMem: i64 = emitBssSize
+    if bssMem < 64 { bssMem = 64 }
+    bssMem = alignUp(bssMem, page)
+
+    let sfBuf: i64 = buildSframeV2(sfAbi, textVa, Elf64BaseVa + sfOff)
+    if sframeOutLen != sfLen { return Elf64ErrIo }
+    if isObsd {
+        pinBuf = buildOpenbsdPins(textOff)
+        if pinOutLen != pinLen { return Elf64ErrIo }
+    }
+
+    patchElf64All(mach, textVa, Elf64BaseVa + roOff, bssVa)
+    if resealW64Hashes() != W128_OK { return Elf64ErrIo }
+
+    let shstr: i64 = buildElf64Shstr()
+    let shstrLen: i64 = 91
+    let nsec: i64 = if isObsd { 10 } else { 8 }
+    let eiaOff: i64 = textOff + textPad
+    let w64Off: i64 = alignUp(eiaOff + eiaLen, 8)
+    let w64Len: i64 = emitW64Count * W64_SIZE
+    let shstrOff: i64 = alignUp(w64Off + w64Len, 8)
+    let shdrOff: i64 = alignUp(shstrOff + shstrLen, 8)
+    let w128Off: i64 = shdrOff + nsec * 64
+    let imgSize: i64 = w128Off + 128
+
+    let img: i64 = mem_alloc(imgSize)
+    mem_zero(img, imgSize)
+    writeElf64Header(img, osabi, mach, textVa + entryOff, shdrOff, phnum, nsec, 6)
+
+    writePhdr64(img + 64,  ElfPtLoad, 4, 0, Elf64BaseVa, roEnd, roEnd, page)
+    writePhdr64(img + 120, ElfPtLoad, 5, textOff, textVa, textPad, textPad, page)
+    writePhdr64(img + 176, ElfPtLoad, 6, textOff, bssVa, 0, bssMem, page)
+    if isObsd {
+        writePhdr64(img + 232, ElfPtOpenbsdSyscalls, 4, pinOff, Elf64BaseVa + pinOff, pinLen, pinLen, 8)
+        writePhdr64(img + 288, ElfPtNote, 4, noteOff, Elf64BaseVa + noteOff, 24, 24, 4)
+    } else {
+        writePhdr64(img + 232, ElfPtGnuSframe, 4, sfOff, Elf64BaseVa + sfOff, sfLen, sfLen, 8)
+    }
+
+    mem_copy(img + roOff, emitRo, emitRoLen)
+    mem_copy(img + sfOff, sfBuf, sfLen)
+    if isObsd {
+        if pinLen > 0 { mem_copy(img + pinOff, pinBuf, pinLen) }
+        mem_copy(img + noteOff, buildOpenbsdIdent(), 24)
+    }
+    mem_copy(img + textOff, emitCode, emitLen)
+    padElf64Text(img, textOff, textPad, mach)
+    if eiaBuf != 0 and eiaLen > 0 { mem_copy(img + eiaOff, eiaBuf, eiaLen) }
+    if w64Len > 0 { mem_copy(img + w64Off, emitW64Blks, w64Len) }
+    mem_copy(img + shstrOff, shstr, shstrLen)
+
+    writeShdr64(img + shdrOff + 1 * 64, 1,  ElfShtProgbits, 2, Elf64BaseVa + roOff, roOff, emitRoLen, 8)
+    writeShdr64(img + shdrOff + 2 * 64, 9,  ElfShtGnuSframe, 2, Elf64BaseVa + sfOff, sfOff, sfLen, 8)
+    writeShdr64(img + shdrOff + 3 * 64, 17, ElfShtProgbits, 6, textVa, textOff, emitLen, 16)
+    writeShdr64(img + shdrOff + 4 * 64, 23, ElfShtNobits, 3, bssVa, textOff, bssMem, page)
+    writeShdr64(img + shdrOff + 5 * 64, 28, ElfShtProgbits, 0, 0, eiaOff, eiaLen, 8)
+    writeShdr64(img + shdrOff + 6 * 64, 33, ElfShtStrtab, 0, 0, shstrOff, shstrLen, 1)
+    if isObsd {
+        writeShdr64(img + shdrOff + 7 * 64, 43, ElfShtProgbits, 2, Elf64BaseVa + pinOff, pinOff, pinLen, 8)
+        writeShdr64(img + shdrOff + 8 * 64, 61, ElfShtNote, 2, Elf64BaseVa + noteOff, noteOff, 24, 4)
+        writeShdr64(img + shdrOff + 9 * 64, 81, ElfShtCruxW64, 0, 0, w64Off, w64Len, 8)
+    } else {
+        writeShdr64(img + shdrOff + 7 * 64, 81, ElfShtCruxW64, 0, 0, w64Off, w64Len, 8)
+    }
+
+    if eiaBuf != 0 and eiaLen > 0 {
+        if eiaSealContainer(img, w128Off) != EIA_OK { return Elf64ErrIo }
+    }
+    writeW128Footer(img, w128Off, textOff, roOff, emitRoLen)
+
+    if not write_whole_file(outPath, img, imgSize, 493) { return Elf64ErrIo }
+    return 0
+}
+
+// Emit minimal 2-segment x86-64 ELF64 binary
+share fn emitElf64Minimal(outPath: i64, entryOff: i64) -> i64 {
+    let hdrSize: i64 = 176
+    let textVa: i64 = Elf64BaseVa + hdrSize
+    let roOff: i64 = hdrSize + emitLen
+    let imgSize: i64 = hdrSize + emitLen + emitRoLen
+    let bssVa: i64 = Elf64BaseVa + alignUp(imgSize, 4096)
+    let bssMem: i64 = alignUp(emitBssSize + 64, 4096)
+
+    patchElf64All(ElfMachX64, textVa, Elf64BaseVa + roOff, bssVa)
+
+    let img: i64 = mem_alloc(imgSize)
+    mem_zero(img, imgSize)
+    writeElf64Header(img, 0, ElfMachX64, textVa + entryOff, 0, 2, 0, 0)
+    writePhdr64(img + 64,  ElfPtLoad, 5, 0, Elf64BaseVa, imgSize, imgSize, 4096)
+    writePhdr64(img + 120, ElfPtLoad, 6, 0, bssVa, 0, bssMem, 4096)
+    mem_copy(img + hdrSize, emitCode, emitLen)
+    mem_copy(img + roOff, emitRo, emitRoLen)
+
+    if not write_whole_file(outPath, img, imgSize, 493) { return Elf64ErrIo }
+    return 0
+}

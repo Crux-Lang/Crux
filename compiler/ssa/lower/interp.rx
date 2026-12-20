@@ -1,0 +1,187 @@
+summon ./state
+
+const InterpExprBudget: i64 = 128
+const InterpMinCap: i64     = 128
+const InterpDigitsCap: i64  = 24
+const AsciiZeroDigit: i64   = 48
+const AsciiMinusSign: i64   = 45
+
+fn interpAppendBytes(dataPtr: SsaRef, posSlot: SsaRef, srcPtr: SsaRef, srcLen: SsaRef) {
+    let idxSlot: SsaRef = emitAlloca(8)
+    emitStore64(idxSlot, emitConstI64(0))
+    let startPos: SsaRef = emitLoad64(posSlot)
+
+    let hdrBlk: BlockId = newIrBlock()
+    let bodyBlk: BlockId = newIrBlock()
+    let doneBlk: BlockId = newIrBlock()
+
+    emitJump(hdrBlk)
+    setIrBlock(hdrBlk)
+    let idx: SsaRef = emitLoad64(idxSlot)
+    emitBranch(emitCmp(OpSLt, idx, srcLen), bodyBlk, doneBlk)
+
+    setIrBlock(bodyBlk)
+    let ch: SsaRef = emitUnop(OpLoad8, SecFlagNone, TyI64, emitAdd(srcPtr, idx))
+    let dst: SsaRef = emitAdd(emitAdd(dataPtr, startPos), idx)
+    emitBinop(OpStore8, SecFlagNone, TyVoid, dst, ch)
+    emitStore64(idxSlot, emitAddOffset(idx, 1))
+    emitJump(hdrBlk)
+
+    setIrBlock(doneBlk)
+    emitStore64(posSlot, emitAdd(startPos, srcLen))
+}
+
+share fn interpAppendBool(dataPtr: SsaRef, posSlot: SsaRef, condVal: SsaRef) {
+    let trueBlk: BlockId = newIrBlock()
+    let falseBlk: BlockId = newIrBlock()
+    let doneBlk: BlockId = newIrBlock()
+    emitBranch(condVal, trueBlk, falseBlk)
+
+    setIrBlock(trueBlk)
+    let trueOff: i64 = addRodataStr("true", 4)
+    interpAppendBytes(dataPtr, posSlot, emitConstStr(trueOff), emitConstI64(4))
+    emitJump(doneBlk)
+
+    setIrBlock(falseBlk)
+    let falseOff: i64 = addRodataStr("false", 5)
+    interpAppendBytes(dataPtr, posSlot, emitConstStr(falseOff), emitConstI64(5))
+    emitJump(doneBlk)
+
+    setIrBlock(doneBlk)
+}
+
+share fn interpAppendInt(dataPtr: SsaRef, posSlot: SsaRef, val: SsaRef) {
+    let zeroBlk: BlockId = newIrBlock()
+    let nonZeroBlk: BlockId = newIrBlock()
+    let doneBlk: BlockId = newIrBlock()
+    emitBranch(emitCmp(OpEq, val, emitConstI64(0)), zeroBlk, nonZeroBlk)
+
+    setIrBlock(zeroBlk)
+    let pos0: SsaRef = emitLoad64(posSlot)
+    emitBinop(OpStore8, SecFlagNone, TyVoid, emitAdd(dataPtr, pos0), emitConstI64(AsciiZeroDigit))
+    emitStore64(posSlot, emitAddOffset(pos0, 1))
+    emitJump(doneBlk)
+
+    setIrBlock(nonZeroBlk)
+    let negBlk: BlockId = newIrBlock()
+    let digitsBlk: BlockId = newIrBlock()
+    emitBranch(emitCmp(OpSLt, val, emitConstI64(0)), negBlk, digitsBlk)
+
+    setIrBlock(negBlk)
+    let posNeg: SsaRef = emitLoad64(posSlot)
+    emitBinop(OpStore8, SecFlagNone, TyVoid, emitAdd(dataPtr, posNeg), emitConstI64(AsciiMinusSign))
+    emitStore64(posSlot, emitAddOffset(posNeg, 1))
+    emitJump(digitsBlk)
+
+    setIrBlock(digitsBlk)
+    let tmpBuf: SsaRef = emitAlloca(InterpDigitsCap)
+    let valSlot: SsaRef = emitAlloca(8)
+    let cntSlot: SsaRef = emitAlloca(8)
+    emitStore64(valSlot, val)
+    emitStore64(cntSlot, emitConstI64(0))
+
+    let divHdr: BlockId = newIrBlock()
+    let divBody: BlockId = newIrBlock()
+    let revInit: BlockId = newIrBlock()
+    emitJump(divHdr)
+
+    setIrBlock(divHdr)
+    let curVal: SsaRef = emitLoad64(valSlot)
+    emitBranch(emitCmp(OpNe, curVal, emitConstI64(0)), divBody, revInit)
+
+    setIrBlock(divBody)
+    let ten: SsaRef = emitConstI64(10)
+    let rem: SsaRef = emitBinop(OpSRem, SecFlagNone, TyI64, curVal, ten)
+    let signMask: SsaRef = emitBinop(OpAShr, SecFlagNone, TyI64, rem, emitConstI64(63))
+    let absRem: SsaRef = emitBinop(
+        OpSub, SecFlagNone, TyI64, emitBinop(OpXor, SecFlagNone, TyI64, rem, signMask), signMask
+    )
+    let digitCh: SsaRef = emitAdd(absRem, emitConstI64(AsciiZeroDigit))
+    let count: SsaRef = emitLoad64(cntSlot)
+    emitBinop(OpStore8, SecFlagNone, TyVoid, emitAdd(tmpBuf, count), digitCh)
+    emitStore64(cntSlot, emitAddOffset(count, 1))
+    emitStore64(valSlot, emitBinop(OpSDiv, SecFlagNone, TyI64, curVal, ten))
+    emitJump(divHdr)
+
+    setIrBlock(revInit)
+    let revSlot: SsaRef = emitAlloca(8)
+    emitStore64(revSlot, emitSubOffset(emitLoad64(cntSlot), 1))
+    let revHdr: BlockId = newIrBlock()
+    let revBody: BlockId = newIrBlock()
+    emitJump(revHdr)
+
+    setIrBlock(revHdr)
+    let revIdx: SsaRef = emitLoad64(revSlot)
+    emitBranch(emitCmp(OpSGe, revIdx, emitConstI64(0)), revBody, doneBlk)
+
+    setIrBlock(revBody)
+    let outCh: SsaRef = emitUnop(OpLoad8, SecFlagNone, TyI64, emitAdd(tmpBuf, revIdx))
+    let posCur: SsaRef = emitLoad64(posSlot)
+    emitBinop(OpStore8, SecFlagNone, TyVoid, emitAdd(dataPtr, posCur), outCh)
+    emitStore64(posSlot, emitAddOffset(posCur, 1))
+    emitStore64(revSlot, emitSubOffset(revIdx, 1))
+    emitJump(revHdr)
+
+    setIrBlock(doneBlk)
+}
+
+share fn lowerInterpStr(tree: Ptr, node: CstNode) -> SsaRef {
+    let tokens: Ptr = cstTokens(tree)
+    mut litBytes: i64 = 0
+    mut exprCount: i64 = 0
+
+    mut scan: CstNode = cstFirst(tree, node)
+    while scan != 0 {
+        if cstKind(tree, scan) == NodeLitStr {
+            litBytes += internLen(streamVal(tokens, cstTok(tree, scan)))
+        } else {
+            exprCount += 1
+        }
+        scan = cstNext(tree, scan)
+    }
+
+    mut cap: i64 = litBytes + exprCount * InterpExprBudget + 64
+    if cap < InterpMinCap { cap = InterpMinCap }
+    cap = (cap + 7) & (-8)
+
+    let raw: SsaRef = emitAlloca(cap + 16)
+    let dataPtr: SsaRef = emitAddOffset(raw, 8)
+    let posSlot: SsaRef = emitAlloca(8)
+    emitStore64(posSlot, emitConstI64(0))
+
+    mut sec: i64 = SecNone
+    mut child: CstNode = cstFirst(tree, node)
+    while child != 0 {
+        if cstKind(tree, child) == NodeLitStr {
+            let sid: InternId = streamVal(tokens, cstTok(tree, child))
+            let slen: i64 = internLen(sid)
+            if slen > 0 {
+                let off: i64 = addRodataStr(internPtr(sid), slen)
+                interpAppendBytes(dataPtr, posSlot, emitConstStr(off), emitConstI64(slen))
+            }
+        } else {
+            let val: SsaRef = lowerExpr(tree, child)
+            let valTy: TypeId = lowerLastType
+            sec |= typeSec(valTy)
+            let base: TypeId = stripSecType(valTy)
+            if typeKind(base) == KindStr {
+                let slen: SsaRef = emitLoad64(emitSubOffset(val, 8))
+                interpAppendBytes(dataPtr, posSlot, val, slen)
+            } else if typeKind(base) == KindBool {
+                interpAppendBool(dataPtr, posSlot, val)
+            } else if isFloatType(base) {
+                let intVal: SsaRef = emitUnop(OpF64ToI64, SecFlagNone, TyI64, val)
+                interpAppendInt(dataPtr, posSlot, intVal)
+            } else {
+                interpAppendInt(dataPtr, posSlot, val)
+            }
+        }
+        child = cstNext(tree, child)
+    }
+
+    let finalLen: SsaRef = emitLoad64(posSlot)
+    emitStore64(raw, finalLen)
+    emitBinop(OpStore8, SecFlagNone, TyVoid, emitAdd(dataPtr, finalLen), emitConstI64(0))
+    lowerLastType = withSecType(TyStr, sec)
+    return dataPtr
+}

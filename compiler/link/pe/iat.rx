@@ -1,0 +1,172 @@
+// PE32+ import directory (.idata) and IAT builder
+
+summon bootstrap/core/bytes
+summon bootstrap/abi/defs
+
+// PE32+ import table constants
+const PeIdtEntryBytes: i64 = 20
+const PeIdataClearBytes: i64 = 1024
+const PeImportSlotCap: i64 = 12
+
+// Align byte offset to 8 bytes
+fn alignPeEight(value: i64) -> i64 {
+    return (value + 7) & (-8)
+}
+
+// Compute aligned import directory table size
+fn calcIdtAligned(needBcrypt: bool) -> i64 {
+    let dllCount: i64 = if needBcrypt { 2 } else { 1 }
+    return alignPeEight((dllCount + 1) * PeIdtEntryBytes)
+}
+
+// Write aligned hint and symbol name
+fn writeHintName(out: Ptr, pos: i64, name: Ptr) -> i64 {
+    let length: i64 = str_len(name)
+    set16(out + pos, 0)
+    mem_copy(out + pos + 2, name, length + 1)
+    mut end: i64 = pos + 2 + length + 1
+    if (end & 1) != 0 {
+        set8(out + end, 0)
+        end += 1
+    }
+    return end
+}
+
+// Write aligned DLL name string
+fn writeDllName(out: Ptr, pos: i64, name: Ptr, byteLen: ByteLen) -> i64 {
+    mem_copy(out + pos, name, byteLen)
+    return (pos + byteLen + 1) & (-2)
+}
+
+fn pushImport(names: Ptr, count: i64, name: Ptr) -> i64 {
+    set64(names + count * 8, name)
+    return count + 1
+}
+
+fn collectKernelImports(wireMask: i64, names: Ptr) -> i64 {
+    mut count: i64 = 0
+    count = pushImport(names, count, "ExitProcess")
+    if (wireMask & CSL_GRP_STDIO) != 0 {
+        count = pushImport(names, count, "GetStdHandle")
+        count = pushImport(names, count, "WriteFile")
+        count = pushImport(names, count, "ReadFile")
+    }
+    if (wireMask & (CSL_GRP_MEM | CSL_GRP_JIT)) != 0 {
+        count = pushImport(names, count, "VirtualAlloc")
+        count = pushImport(names, count, "VirtualFree")
+    }
+    if (wireMask & CSL_GRP_JIT) != 0 {
+        count = pushImport(names, count, "VirtualProtect")
+        count = pushImport(names, count, "FlushInstructionCache")
+    }
+    if (wireMask & CSL_GRP_FS) != 0 {
+        count = pushImport(names, count, "CreateFileW")
+        count = pushImport(names, count, "CloseHandle")
+    }
+    return count
+}
+
+fn writeImportDesc(out: Ptr, descOffset: i64, idataRva: i64, iltOff: i64, dllOff: i64, iatOff: i64) {
+    set32(out + descOffset + 0, idataRva + iltOff)
+    set32(out + descOffset + 12, idataRva + dllOff)
+    set32(out + descOffset + 16, idataRva + iatOff)
+}
+
+fn writeThunkSlot(
+    out: Ptr,
+    iltOff: i64,
+    iatOff: i64,
+    slotIndex: i64,
+    hintRva: i64,
+    iatSlotRva: i64,
+    slotRvas: Ptr
+) {
+    set64(out + iltOff, hintRva)
+    set64(out + iatOff, hintRva)
+    if slotRvas != 0 {
+        set64(slotRvas + slotIndex * 8, iatSlotRva)
+    }
+}
+
+fn emitKernelThunks(
+    out: Ptr,
+    pos: i64,
+    idataRva: i64,
+    names: Ptr,
+    count: i64,
+    iltOff: i64,
+    iatOff: i64,
+    slotRvas: Ptr
+) -> i64 {
+    mut cur: i64 = pos
+    for i of 0..count {
+        let hintOff: i64 = cur
+        cur = writeHintName(out, cur, get64(names + i * 8))
+        let off: i64 = i * 8
+        writeThunkSlot(out, iltOff + off, iatOff + off, i, idataRva + hintOff, idataRva + iatOff + off, slotRvas)
+    }
+    return cur
+}
+
+fn emitKernelSection(
+    out: Ptr,
+    pos: i64,
+    idataRva: i64,
+    names: Ptr,
+    count: i64,
+    iltOff: i64,
+    iatOff: i64,
+    slotRvas: Ptr
+) -> i64 {
+    let dllOff: i64 = pos
+    let nextPos: i64 = writeDllName(out, pos, "KERNEL32.dll", 13)
+    writeImportDesc(out, 0, idataRva, iltOff, dllOff, iatOff)
+    return emitKernelThunks(out, nextPos, idataRva, names, count, iltOff, iatOff, slotRvas)
+}
+
+fn emitBcryptImport(
+    out: Ptr,
+    pos: i64,
+    idataRva: i64,
+    iltOff: i64,
+    iatOff: i64,
+    slotRvas: Ptr,
+    slotIndex: i64
+) -> i64 {
+    let dllOff: i64 = pos
+    mut cur: i64 = writeDllName(out, pos, "bcrypt.dll", 11)
+    let hintOff: i64 = cur
+    cur = writeHintName(out, cur, "BCryptGenRandom")
+    writeImportDesc(out, PeIdtEntryBytes, idataRva, iltOff, dllOff, iatOff)
+    writeThunkSlot(out, iltOff, iatOff, slotIndex, idataRva + hintOff, idataRva + iatOff, slotRvas)
+    return cur
+}
+
+fn writeIatMeta(meta: Ptr, iatRva: i64, kernelCount: i64, needBcrypt: bool) {
+    let extra: i64 = if needBcrypt { 1 } else { 0 }
+    set64(meta + 0, iatRva)
+    set64(meta + 8, (kernelCount + 1) * 8)
+    set64(meta + 16, kernelCount + extra)
+}
+
+// Emit PE32+ import directory and IAT
+share fn emitPeIat(wireMask: i64, idataRva: i64, out: Ptr, slotRvas: Ptr, meta: Ptr) -> i64 {
+    let names: Ptr = mem_alloc(PeImportSlotCap * 8)
+    let kernelCount: i64 = collectKernelImports(wireMask, names)
+    let needBcrypt: bool = (wireMask & CSL_GRP_RAND) != 0
+    let kernelIltOff: i64 = calcIdtAligned(needBcrypt)
+    let kernelIatOff: i64 = kernelIltOff + (kernelCount + 1) * 8
+    let bcryptIltOff: i64 = kernelIatOff + (kernelCount + 1) * 8
+    let bcryptIatOff: i64 = bcryptIltOff + 16
+    mut cur: i64 = if needBcrypt { bcryptIltOff + 32 } else { bcryptIltOff }
+
+    mem_zero(out, PeIdataClearBytes)
+    cur = emitKernelSection(out, cur, idataRva, names, kernelCount, kernelIltOff, kernelIatOff, slotRvas)
+    if needBcrypt {
+        cur = emitBcryptImport(out, cur, idataRva, bcryptIltOff, bcryptIatOff, slotRvas, kernelCount)
+    }
+    if meta != 0 {
+        writeIatMeta(meta, idataRva + kernelIatOff, kernelCount, needBcrypt)
+    }
+    return alignPeEight(cur)
+}

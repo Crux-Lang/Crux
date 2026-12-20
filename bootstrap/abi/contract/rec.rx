@@ -1,0 +1,84 @@
+summon core/bytes
+summon ./fmt
+
+share fn writeSymbol(dst: i64, key: i64, sig: i64, offset: i64, epoch: i64, auth: i64) -> i64 {
+    set64(dst + SymbolKey, key)
+    if sig != 0 { mem_copy(dst + SymbolSig, sig, 32) }
+    else { mem_zero(dst + SymbolSig, 32) }
+    set64(dst + SymbolCodeOffset, offset)
+    set64(dst + SymbolEpoch, epoch)
+    set64(dst + SymbolAuth, auth)
+    return 0
+}
+
+share fn writeField(dst: i64, owner: i64, field: i64, offset: i64, size: i64) -> i64 {
+    set64(dst + FieldOwner, owner)
+    set64(dst + FieldName, field)
+    set64(dst + FieldOffset, offset)
+    set64(dst + FieldSize, size)
+    return 0
+}
+
+// Encodes a 32-byte relocation hole record into dst
+share fn writeHole(dst: i64, offset: i64, kind: i64, required: i64, owner: i64, field: i64) -> i64 {
+    set64(dst + HoleOffset, offset)
+    set32(dst + HoleKind, kind)
+    set32(dst + HoleRequired, required)
+    set64(dst + HoleOwner, owner)
+    set64(dst + HoleName, field)
+    return 0
+}
+
+share fn symbolOffset(record: i64) -> i64 {
+    return get64(record + SymbolCodeOffset)
+}
+
+share fn fieldOffset(record: i64) -> i64 {
+    return get64(record + FieldOffset)
+}
+
+share fn fieldSize(record: i64) -> i64 {
+    return get64(record + FieldSize)
+}
+
+share fn holeOffset(record: i64) -> i64 {
+    return get64(record + HoleOffset)
+}
+
+share fn holeKind(record: i64) -> i64 {
+    return get32(record + HoleKind)
+}
+
+share fn holeRequired(record: i64) -> i64 {
+    return get32(record + HoleRequired)
+}
+
+share fn holeType(record: i64) -> i64 {
+    return get64(record + HoleOwner)
+}
+
+share fn holeField(record: i64) -> i64 {
+    return get64(record + HoleName)
+}
+
+share fn findSymbol(blob: i64, key: i64) -> i64 {
+    let count: i64 = get32(blob + HeaderSymbols)
+    let base: i64 = contractSymbols(blob)
+    for index of 0..count {
+        let record: i64 = base + index * SymbolBytes
+        if get64(record + SymbolKey) == key { return record }
+    }
+    return 0
+}
+
+share fn findField(blob: i64, owner: i64, field: i64) -> i64 {
+    let count: i64 = get32(blob + HeaderFields)
+    let base: i64 = contractFields(blob)
+    for index of 0..count {
+        let record: i64 = base + index * FieldBytes
+        if get64(record + FieldOwner) == owner and get64(record + FieldName) == field {
+            return record
+        }
+    }
+    return 0
+}

@@ -1,0 +1,179 @@
+summon bootstrap/core/bytes
+
+// Slab header layout (64 bytes).
+const SlabHdrBytes: i64 = 64
+const SlabOffSize:  i64 = 0
+const SlabOffCap:   i64 = 8
+const SlabOffLive:  i64 = 16
+const SlabOffBump:  i64 = 24
+const SlabOffFree:  i64 = 32
+const SlabOffData:  i64 = 40
+const SlabOffNext:  i64 = 48
+const SlabOffOps:   i64 = 56
+const SlabSlotLive: i64 = -2
+const SlabFreeEnd:  i64 = -1
+
+// Number of power-of-two size classes (16..2048 bytes).
+const SlabClassCount: i64 = 8
+
+share alias Slab      = i64
+share alias SlabCache = i64
+
+// Round a slot size up to an 8-byte boundary.
+fn slabAlign8(size: i64) -> i64 {
+    if size <= 8 {
+        return 8
+    }
+    return (size + 7) & (-8)
+}
+
+share fn slabNew(slotSize: ByteLen, slotCap: i64) -> Slab {
+    if slotSize <= 0 or slotCap <= 0 {
+        return 0
+    }
+    let aligned: ByteLen = slabAlign8(slotSize)
+    let hdr: Slab = mem_alloc(SlabHdrBytes)
+    let data: Ptr = mem_alloc(aligned * slotCap)
+    let links: Ptr = mem_alloc(slotCap * 8)
+    mem_zero(data, aligned * slotCap)
+    for i of 0..slotCap {
+        set64(links + i * 8, SlabFreeEnd)
+    }
+    set64(hdr + SlabOffSize, aligned)
+    set64(hdr + SlabOffCap, slotCap)
+    set64(hdr + SlabOffLive, 0)
+    set64(hdr + SlabOffBump, 0)
+    set64(hdr + SlabOffFree, SlabFreeEnd)
+    set64(hdr + SlabOffData, data)
+    set64(hdr + SlabOffNext, links)
+    set64(hdr + SlabOffOps, 0)
+    return hdr
+}
+
+share fn slabAlloc(slab: Slab) -> Ptr {
+    if slab == 0 {
+        return 0
+    }
+    let size: ByteLen = get64(slab + SlabOffSize)
+    let cap: i64 = get64(slab + SlabOffCap)
+    let data: Ptr = get64(slab + SlabOffData)
+    let links: Ptr = get64(slab + SlabOffNext)
+    let freeHead: i64 = get64(slab + SlabOffFree)
+
+    mut idx: i64 = -1
+    if freeHead >= 0 {
+        idx = freeHead
+        set64(slab + SlabOffFree, get64(links + idx * 8))
+    } else {
+        let bump: i64 = get64(slab + SlabOffBump)
+        if bump >= cap {
+            return 0
+        }
+        idx = bump
+        set64(slab + SlabOffBump, bump + 1)
+    }
+
+    set64(links + idx * 8, SlabSlotLive)
+    set64(slab + SlabOffLive, get64(slab + SlabOffLive) + 1)
+    set64(slab + SlabOffOps, get64(slab + SlabOffOps) + 1)
+    let ptr: Ptr = data + idx * size
+    mem_zero(ptr, size)
+    return ptr
+}
+
+share fn slabFree(slab: Slab, ptr: Ptr) -> i64 {
+    if slab == 0 or ptr == 0 {
+        return 0
+    }
+    let size: ByteLen = get64(slab + SlabOffSize)
+    let cap: i64 = get64(slab + SlabOffCap)
+    let data: Ptr = get64(slab + SlabOffData)
+    let off: i64 = ptr - data
+    if off < 0 or off >= cap * size {
+        return 0
+    }
+    if (off % size) != 0 {
+        return 0
+    }
+    let idx: i64 = off / size
+    let links: Ptr = get64(slab + SlabOffNext)
+    if get64(links + idx * 8) != SlabSlotLive {
+        return 0
+    }
+    set64(links + idx * 8, get64(slab + SlabOffFree))
+    set64(slab + SlabOffFree, idx)
+    set64(slab + SlabOffLive, get64(slab + SlabOffLive) - 1)
+    set64(slab + SlabOffOps, get64(slab + SlabOffOps) + 1)
+    return 1
+}
+
+share fn slabLive(slab: Slab) -> i64 {
+    if slab == 0 {
+        return 0
+    }
+    return get64(slab + SlabOffLive)
+}
+
+share fn slabCap(slab: Slab) -> i64 {
+    if slab == 0 {
+        return 0
+    }
+    return get64(slab + SlabOffCap)
+}
+
+// Return the aligned byte size of each slot.
+share fn slabSlotSize(slab: Slab) -> ByteLen {
+    if slab == 0 {
+        return 0
+    }
+    return get64(slab + SlabOffSize)
+}
+
+fn slabClassForSize(size: ByteLen) -> i64 {
+    if size <= 16 { return 0 }
+    if size <= 32 { return 1 }
+    if size <= 64 { return 2 }
+    if size <= 128 { return 3 }
+    if size <= 256 { return 4 }
+    if size <= 512 { return 5 }
+    if size <= 1024 { return 6 }
+    if size <= 2048 { return 7 }
+    return -1
+}
+
+fn slabClassBytes(cls: i64) -> ByteLen {
+    return 16 << cls
+}
+
+share fn slabCacheNew(slotsPerClass: i64) -> SlabCache {
+    if slotsPerClass <= 0 {
+        return 0
+    }
+    let cache: SlabCache = mem_alloc(SlabClassCount * 8)
+    for cls of 0..SlabClassCount {
+        set64(cache + cls * 8, slabNew(slabClassBytes(cls), slotsPerClass))
+    }
+    return cache
+}
+
+share fn slabCacheAlloc(cache: SlabCache, size: ByteLen) -> Ptr {
+    if cache == 0 or size <= 0 {
+        return 0
+    }
+    let cls: i64 = slabClassForSize(size)
+    if cls < 0 {
+        return 0
+    }
+    return slabAlloc(get64(cache + cls * 8))
+}
+
+share fn slabCacheFree(cache: SlabCache, ptr: Ptr, size: ByteLen) -> i64 {
+    if cache == 0 or ptr == 0 or size <= 0 {
+        return 0
+    }
+    let cls: i64 = slabClassForSize(size)
+    if cls < 0 {
+        return 0
+    }
+    return slabFree(get64(cache + cls * 8), ptr)
+}

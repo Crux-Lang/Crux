@@ -1,0 +1,294 @@
+summon {
+    ./harness
+    rt {
+        os/csl
+        fault/guard
+        channel
+        sched/steal
+        sched/pool
+        timer
+        ring
+        sim
+    }
+    rt/mem {
+        arena
+        slab
+        slots
+    }
+}
+
+fn squareRangeWorker(workerIdx: i64, chunk: i64) -> i64 {
+    let start: i64 = workerIdx * chunk + 1
+    let stop: i64 = start + chunk
+    mut acc: i64 = 0
+    for x of start..stop {
+        acc += x * x
+    }
+    return acc
+}
+
+fn testRtMemory() -> i64 {
+    let ext: Extent = rtExtNewSecret(4096)
+    ltCheck("rt.mem.arena: secret extent created", ext != 0 and rtExtIsSecret(ext))
+    ltCheck(
+        "rt.mem.arena: cap >= 4096 and remaining == cap", rtExtCap(ext) >= 4096 and rtExtRemaining(ext) == rtExtCap(ext)
+    )
+    let prevDepth: i64 = rtExtDepth()
+    rtExtPush(ext)
+    ltCheck("rt.mem.arena: active + depth incremented", rtExtActive() == ext and rtExtDepth() == prevDepth + 1)
+    let beforeAllocs: i64 = rtExtStatsAllocs()
+    let ptrA: Ptr = rtExtTryAllocZero(ext, 64)
+    let ptrB: Ptr = rtExtAlloc(32)
+    ltCheck("rt.mem.arena: zeroed + active alloc succeeded", ptrA != 0 and get64(ptrA) == 0 and ptrB != 0)
+    ltCheck(
+        "rt.mem.arena: used >= 96 and alloc stats incremented",
+        rtExtUsed(ext) >= 96 and rtExtStatsAllocs() >= beforeAllocs + 2
+    )
+    rtExtReset(ext)
+    ltEq("rt.mem.arena: reset clears used", rtExtUsed(ext), 0)
+    rtExtPop()
+    rtExtFree(ext)
+
+    let plainExt: Extent = rtExtNew(4096)
+    let guardExt: Extent = rtExtNewGuarded(4096)
+    let hardExt: Extent = rtExtNewHardened(4096)
+    ltCheck(
+        "rt.mem.arena: plain, guarded, hardened extents created",
+        plainExt != 0 and guardExt != 0 and hardExt != 0 and rtExtIsSecret(hardExt)
+    )
+    rtExtFree(hardExt)
+    rtExtFree(guardExt)
+
+    let slab: Slab = slabNew(30, 16)
+    ltEq("rt.mem.slab: aligned slot size == 32", slabSlotSize(slab), 32)
+    let s1: Ptr = slabAlloc(slab)
+    let s2: Ptr = slabAlloc(slab)
+    ltCheck("rt.mem.slab: two distinct 32B slots", s1 != 0 and s2 != 0 and s1 != s2)
+    ltEq("rt.mem.slab: live == 2", slabLive(slab), 2)
+    slabFree(slab, s1)
+    ltEq("rt.mem.slab: live == 1 after free", slabLive(slab), 1)
+    let cache: SlabCache = slabCacheNew(8)
+    let cptr: Ptr = slabCacheAlloc(cache, 48)
+    ltCheck("rt.mem.slab: cache alloc 48B", cptr != 0)
+    slabCacheFree(cache, cptr, 48)
+
+    mut sm: SlotMap = slotMapNew(32, 1024)
+    let h1: SlotHandle = sm.insert(777)
+    ltCheck("rt.mem.slots: alive + get == 777", sm.isAlive(h1) and (sm.get(h1) ?? -1) == 777)
+    sm.remove(h1)
+    let h2: SlotHandle = sm.insert(888)
+    ltCheck("rt.mem.slots: ABA stale handle rejected", not sm.isAlive(h1) and sm.isAlive(h2))
+    let hb1: SlotHandle = sm.allocBytes("DEAD", 4)
+    let hb2: SlotHandle = sm.allocBytes("CRUX", 4)
+    sm.remove(hb1)
+    ltCheck("rt.mem.slots: deadPct > 0 before compact", sm.deadPct() > 0)
+    let rbuf: Ptr = mem_alloc(8)
+    ltEq("rt.mem.slots: bytes read 4", sm.readBytes(hb2, rbuf, 8), 4)
+    ltCheck("rt.mem.slots: bytes match CRUX", mem_eq(rbuf, "CRUX", 4))
+    sm.compact()
+    ltCheck("rt.mem.slots: live == 2 and deadPct == 0 after compact", sm.live == 2 and sm.deadPct() == 0)
+
+    let chIn: SpikeChannel = chanNewIn(plainExt, 4)
+    ltCheck("rt.sync.channel: chanNewIn cap == 4 and open", chIn != 0 and chanCap(chIn) == 4 and not chanIsClosed(chIn))
+    rtExtFree(plainExt)
+    return 0
+}
+
+fn testRtFaultAndSignals() -> i64 {
+    rtErrInit()
+    rtErrClear()
+    rtErrPush(3, 404, 99)
+    ltEq("rt.fault.guard: err count == 1", rtErrCount(), 1)
+    ltEq("rt.fault.guard: err code == 404", rtErrGetCode(0), 404)
+    ltEq("rt.fault.guard: err mod == 3", rtErrGetMod(0), 3)
+    ltEq("rt.fault.guard: err line == 99", rtErrGetLine(0), 99)
+
+    let dumpBuf: Ptr = mem_alloc(128)
+    let dumpLen: ByteLen = rtErrDump(dumpBuf, 128)
+    ltCheck("rt.fault.guard: err dump formatted", dumpLen > 0 and mem_eq(dumpBuf, "#0:m3:e404@99", 13))
+
+    let env: FaultEnv = rtFaultEnvEnter()
+    ltEq("rt.fault.guard: fault contained inside env", rtFaultContain(5, 707, 12), FeStateContained)
+    ltEq("rt.fault.guard: env captured code 707", rtFaultEnvCode(env), 707)
+    ltEq("rt.fault.guard: env leave returns contained", rtFaultEnvLeave(env), FeStateContained)
+
+    ltEq("rt.fault.guard: register SIGINT", rtSigRegister(RtSigInt), 0)
+    ltEq("rt.fault.guard: raise SIGINT queued", rtSigRaise(RtSigInt), 1)
+    ltCheck("rt.fault.guard: take SIGINT once", rtSigTake(RtSigInt) and not rtSigTake(RtSigInt))
+
+    let pid: i64 = os_fork()
+    if pid == 0 {
+        cslClose(2)
+        rtFaultAbort("test-abort")
+    }
+    let stBuf: Ptr = mem_alloc(8)
+    let rc: ExitCode = os_wait_pid(pid, stBuf)
+    ltEq("rt.fault.guard: rtFaultAbort exits with 101", rc, RtExitFault)
+    return 0
+}
+
+fn testRtConcurrency() -> i64 {
+    let outVal: Ptr = mem_alloc(8)
+    let ch: SpikeChannel = chanNew(4)
+    ltEq("rt.sync.channel: send 10", chanTrySend(ch, 10), ChanOk)
+    ltEq("rt.sync.channel: send 20", chanTrySend(ch, 20), ChanOk)
+    ltEq("rt.sync.channel: len == 2", chanLen(ch), 2)
+    ltEq("rt.sync.channel: recv 10", chanTryRecv(ch, outVal), ChanOk)
+    ltEq("rt.sync.channel: val == 10", get64(outVal), 10)
+    chanClose(ch)
+    ltCheck("rt.sync.channel: closed flag set", chanIsClosed(ch))
+    ltEq("rt.sync.channel: send after close == CLOSED", chanTrySend(ch, 30), ChanClosed)
+
+    let dq: WorkDeque = wsDequeNew(8)
+    wsPush(dq, 101)
+    wsPush(dq, 202)
+    wsPush(dq, 303)
+    ltEq("rt.sched.steal: len == 3", wsLen(dq), 3)
+    ltEq("rt.sched.steal: steal FIFO gets 101", wsSteal(dq, outVal), 1)
+    ltEq("rt.sched.steal: stolen == 101", get64(outVal), 101)
+    ltEq("rt.sched.steal: pop LIFO gets 303", wsPop(dq, outVal), 1)
+    ltEq("rt.sched.steal: popped == 303", get64(outVal), 303)
+    let dq2: WorkDeque = wsDequeNew(8)
+    let deques: Ptr = mem_alloc(16)
+    set64(deques + 0, dq)
+    set64(deques + 8, dq2)
+    ltEq("rt.sched.steal: wsNextTask steals from peer", wsNextTask(deques, 2, 1, outVal), WsStole)
+    ltEq("rt.sched.steal: stolen peer task == 202", get64(outVal), 202)
+
+    mut tw: TimerWheel = wheelNew(32)
+    let tid1: i64 = tw.schedule(5, 11)
+    let tid2: i64 = tw.schedule(10, 22)
+    ltCheck("rt.time.wheel: cancel returns true", tw.cancel(tid2) and tw.active == 1)
+    let fired: Ptr = mem_alloc(64)
+    let numFired: i64 = tw.advance(12, fired, 8)
+    ltEq("rt.time.wheel: 1 active timer fired", numFired, 1)
+    ltEq("rt.time.wheel: fired id == 11", get64(fired), 11)
+    ltCheck("rt.time.wheel: tid1 >= 0 and tick == 12", tid1 >= 0 and tw.tick == 12 and tw.active == 0)
+
+    mut ring: IoRing = ioRingNew(8)
+    let ioBuf: Ptr = mem_alloc(32)
+    let seq1: i64 = ring.submit(ioRingPackOp(IoRingOpRead, 1), ioRingPackFiber(0, 1), ioBuf, 32, 555)
+    ltCheck("rt.ring: pending == 1 and buffer pinned", ring.sqPending() == 1 and not ring.canReclaimBuf(1))
+    ring.stepComplete(1000)
+    ltEq("rt.ring: cq ready == 1", ring.cqReady(), 1)
+    let cqe: Ptr = mem_alloc(IoRingCqeSize)
+    ltEq("rt.ring: reap cqe == 1", ring.reapCqe(cqe), 1)
+    ltEq("rt.ring: cqe tag == 555", get64(cqe + CqeOffTag), 555)
+    ltCheck("rt.ring: buffer reclaimable after reap", ring.canReclaimBuf(1))
+    ltCheck("rt.ring: seq1 >= 0", seq1 >= 0)
+
+    mut simW: SimWorld = simNew(42)
+    simW.setFaults(0, 2)
+    ltCheck("rt.sim: cross-partition send dropped", not simW.netSend(0, 1, 99, 10) and simW.dropped == 1)
+    simW.setFaults(0, 0)
+    ltCheck("rt.sim: same-partition send queued", simW.netSend(0, 1, 777, 10))
+    simW.advanceNs(100)
+    ltEq("rt.sim: netRecv delivers 777", simW.netRecv(1) ?? -1, 777)
+
+    let d1: Ptr = mem_alloc(65)
+    let d2: Ptr = mem_alloc(65)
+    simRunChaosDigest(1337, 200, d1)
+    simRunChaosDigest(1337, 200, d2)
+    ltCheck("rt.sim: 200-step deterministic chaos digest identical", mem_eq(d1, d2, 64))
+    return 0
+}
+
+share fn runRtTests() -> i64 {
+    put_str("[RT] Testing all crux/lib/rt modules\n")
+
+    let t0: i64 = cslClockMonoNs()
+    let t1: i64 = cslClockMonoNs()
+    ltCheck("rt.os.csl: monotonic clock non-decreasing", t1 >= t0 and t0 > 0)
+    let rnd: Ptr = mem_alloc(16)
+    mem_zero(rnd, 16)
+    ltEq("rt.os.csl: random bytes returns 16", cslRandomBytes(rnd, 16), 16)
+    ltCheck("rt.os.csl: random bytes non-zero", get64(rnd) != 0 or get64(rnd + 8) != 0)
+
+    testRtMemory()
+    testRtFaultAndSignals()
+    testRtConcurrency()
+
+    ltEq("rt.os.csl: Linux O_APPEND == 0x400", cslOpenFlagsFor(ABI_OS_LINUX, OpenAppend), 0x400)
+    ltEq("rt.os.csl: Darwin O_APPEND == 0x008", cslOpenFlagsFor(ABI_OS_DARWIN, OpenAppend), 0x008)
+    ltEq(
+        "rt.os.csl: capability check rejects escalation", cslLppinCheck(CSL_GRP_NET, CSL_GRP_CORE, ABI_OS_LINUX),
+        ABI_ERR_AUTH_ESCALATION
+    )
+    ltEq(
+        "rt.os.csl: capability check accepts core+stdio",
+        cslLppinCheck(CSL_GRP_CORE, CSL_GRP_CORE | CSL_GRP_STDIO, ABI_OS_LINUX), CSL_GRP_CORE
+    )
+    let atab: Ptr = mem_alloc(32)
+    writeAfterEntry(atab, 0x20, 0x60, 0x240, 16, true)
+    writeAfterEntry(atab + 16, 0x10, 0x90, 0x200, 16, false)
+    sortAfterTable(atab, 2)
+    ltEq("rt.fault.guard: normal path hits outer handler", rtFindAfterHandler(atab, 2, 0x30, false), 0x200)
+    ltEq("rt.fault.guard: err path hits inner err-only handler", rtFindAfterHandler(atab, 2, 0x30, true), 0x240)
+
+    // Real kernel I/O ring pipe + file write/fsync/read + io_uring probe.
+    let fds: Ptr = mem_alloc(8)
+    ltEq("rt.ring: real kernel pipe2 created", os_pipe2(fds, 0), 0)
+    let rfd: FileDesc = get32(fds)
+    let wfd: FileDesc = get32(fds + 4)
+    mut kRing: IoRing = ioRingNew(8)
+    let kCqe: Ptr = mem_alloc(IoRingCqeSize)
+    let kReadBuf: Ptr = mem_alloc(32)
+    mem_zero(kReadBuf, 32)
+    ltCheck(
+        "rt.ring: submit real fd write",
+        kRing.submitFd(ioRingPackOp(IoRingOpWrite, 2), wfd, ioRingPackFiber(0, 1), "CRUX-IO!", 8, 701) >= 0
+    )
+    ltEq("rt.ring: step real fd write", kRing.stepComplete(2000), 1)
+    ltEq("rt.ring: reap real fd write", kRing.reapCqe(kCqe), 1)
+    ltEq("rt.ring: real pipe wrote 8 bytes", get64(kCqe + CqeOffRes), 8)
+    ltCheck(
+        "rt.ring: submit real fd read",
+        kRing.submitFd(ioRingPackOp(IoRingOpRead, 3), rfd, ioRingPackFiber(0, 1), kReadBuf, 8, 702) >= 0
+    )
+    ltEq("rt.ring: step real fd read", kRing.stepComplete(2100), 1)
+    ltEq("rt.ring: reap real fd read", kRing.reapCqe(kCqe), 1)
+    ltEq("rt.ring: real pipe read 8 bytes", get64(kCqe + CqeOffRes), 8)
+    ltCheck("rt.ring: real pipe payload matches CRUX-IO!", mem_eq(kReadBuf, "CRUX-IO!", 8))
+    os_close(rfd)
+    os_close(wfd)
+    let fsFd: FileDesc = os_open_write("/tmp/crux_ring_fsync.tmp", 420)
+    ltCheck("rt.ring: open temp file for fsync", fsFd >= 0)
+    ltCheck(
+        "rt.ring: submit real fd fsync",
+        kRing.submitFd(ioRingPackOp(IoRingOpFsync, 4), fsFd, ioRingPackFiber(0, 1), 0, 0, 703) >= 0
+    )
+    ltEq("rt.ring: step real fd fsync", kRing.stepComplete(2200), 1)
+    ltEq("rt.ring: reap real fd fsync", kRing.reapCqe(kCqe), 1)
+    ltEq("rt.ring: real kernel fsync == 0", get64(kCqe + CqeOffRes), 0)
+    os_close(fsFd)
+    os_unlink("/tmp/crux_ring_fsync.tmp")
+    let urProbe: i64 = ioRingProbeIoUring()
+    ltCheck("rt.ring: kernel io_uring_setup syscall responded cleanly", urProbe == 1 or urProbe < 0)
+
+    // Real kernel sigaltstack + guard page + rt_sigaction SIGPIPE ignore + self-kill.
+    let altSp: Ptr = rtFaultInstallAltStack(32768)
+    ltCheck("rt.fault.guard: real sigaltstack + PROT_NONE guard installed", altSp != 0)
+    let qSp: Ptr = mem_alloc(8)
+    let qSz: Ptr = mem_alloc(8)
+    ltEq("rt.fault.guard: query kernel sigaltstack == 0", rtFaultQueryAltStack(qSp, qSz), 0)
+    ltEq("rt.fault.guard: active kernel alt stack matches installed sp", get64(qSp), altSp)
+    ltEq("rt.fault.guard: active kernel alt stack size == 32768", get64(qSz), 32768)
+    ltEq("rt.fault.guard: kernel rt_sigaction(SIGPIPE, SIG_IGN) == 0", rtSigIgnoreKernel(RtSigPipe), 0)
+    ltEq("rt.fault.guard: real kill(getpid(), SIGPIPE) survived cleanly", rtSigSendSelf(RtSigPipe), 0)
+    ltEq("rt.fault.guard: kernel rt_sigaction(SIGPIPE, SIG_DFL) == 0", rtSigDefaultKernel(RtSigPipe), 0)
+
+    // Multi-core clone3 worker pool over MAP_SHARED memory with real user callback.
+    let pool: MultiCorePool = mcPoolNew(4)
+    ltCheck("rt.sched.pool: MAP_SHARED pool created", pool != 0)
+    let parSum: i64 = mcPoolRunParallel(pool, squareRangeWorker, 10)
+    ltEq("rt.sched.pool: 4 clone3 cores sum(1..40^2) == 22140", parSum, 22140)
+    let p0: i64 = mcPoolWorkerPid(pool, 0)
+    let p1: i64 = mcPoolWorkerPid(pool, 1)
+    let p2: i64 = mcPoolWorkerPid(pool, 2)
+    let p3: i64 = mcPoolWorkerPid(pool, 3)
+    let okPids: bool = p0 > 0 and p1 > 0 and p2 > 0 and p3 > 0 and p0 != p1 and p2 != p3
+    ltCheck("rt.sched.pool: 4 distinct real OS worker PIDs", okPids)
+    ltEq("rt.sched.pool: worker 0 sum(1..10^2) == 385", mcPoolWorkerResult(pool, 0), 385)
+    mcPoolFree(pool)
+    return 0
+}

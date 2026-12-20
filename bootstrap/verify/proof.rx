@@ -1,0 +1,177 @@
+// Build-verification certificates, regression energy bounds, and divergence bisection.
+//
+// `vcert*` maintains a 32-byte BLAKE3 hash chain of optimization rewrite rules applied
+// during Stage-0 SSA folding so rebuilds can verify identical rewrite histories across
+// generations (`C2 == C3`).
+
+summon {
+    core/bytes
+    core/blake3
+    ./relax
+}
+
+// Initialize a 32-byte optimization rewrite-chain certificate.
+share fn vcertInit(cert32: i64) -> i64 {
+    blake3_hash("CRUX_VCERT_INIT_V1", 18, cert32)
+    return 0
+}
+
+// Fold one applied optimization rule ID into the running 32-byte certificate digest.
+share fn vcertChainRule(cert32: i64, ruleId: i64) -> i64 {
+    let buf: i64 = mem_alloc(40)
+    mem_copy(buf, cert32, 32)
+    set64(buf + 32, ruleId)
+    blake3_hash(buf, 40, cert32)
+    return 0
+}
+
+share const LBES_OK: i64 = 0
+share const LBES_ERR_FORBIDDEN_SYM: i64 = -1
+share const LBES_ERR_LSP_RSS: i64 = -2
+share const LBES_ERR_ENERGY: i64 = -3
+share const LSP_RSS_LIMIT_BYTES: i64 = 33554432
+
+share fn lbesCheck(
+    unauthSyscalls: i64,
+    dynamicSyms: i64,
+    lspRssBytes: i64,
+    latNs: i64,
+    baseLatNs: i64,
+    sigmaLatNs: i64,
+    memBytes: i64,
+    baseMemBytes: i64,
+    sigmaMemBytes: i64,
+    kLimit: i64
+) -> i64 {
+    if unauthSyscalls > 0 or dynamicSyms > 0 { return LBES_ERR_FORBIDDEN_SYM }
+    if lspRssBytes >= LSP_RSS_LIMIT_BYTES { return LBES_ERR_LSP_RSS }
+    if sigmaLatNs <= 0 or sigmaMemBytes <= 0 { return LBES_ERR_ENERGY }
+
+    let dLat: i64 = absI64(latNs - baseLatNs)
+    let dMem: i64 = absI64(memBytes - baseMemBytes)
+    let zLat: i64 = (dLat * 100) / sigmaLatNs
+    let zMem: i64 = (dMem * 100) / sigmaMemBytes
+    let energyX10000: i64 = zLat * zLat + zMem * zMem
+    let limitX10000: i64 = kLimit * kLimit * 10000
+    if energyX10000 > limitX10000 { return LBES_ERR_ENERGY }
+    return LBES_OK
+}
+
+share fn npwcComputeRoot(
+    hSrc: i64, hDdc: i64, hOpt: i64, hBslu: i64, hLbes: i64, hW128: i64, outHex65: i64
+) -> i64 {
+    let cat: i64 = mem_alloc(384)
+    mem_copy(cat + 0, hSrc, 64)
+    mem_copy(cat + 64, hDdc, 64)
+    mem_copy(cat + 128, hOpt, 64)
+    mem_copy(cat + 192, hBslu, 64)
+    mem_copy(cat + 256, hLbes, 64)
+    mem_copy(cat + 320, hW128, 64)
+    blake3_hex(cat, 384, outHex65)
+    return 0
+}
+
+share fn npwcVerifyRoot(
+    hSrc: i64, hDdc: i64, hOpt: i64, hBslu: i64, hLbes: i64, hW128: i64, expectedHex65: i64
+) -> bool {
+    let actual: i64 = mem_alloc(65)
+    npwcComputeRoot(hSrc, hDdc, hOpt, hBslu, hLbes, hW128, actual)
+    return str_eq(actual, expectedHex65)
+}
+
+share fn bisectBuildDivergence(
+    wholeA: i64, wholeB: i64,
+    secA: i64, secB: i64, nsecs: i64,
+    symA: i64, symB: i64, nsyms: i64
+) -> i64 {
+    if mem_eq(wholeA, wholeB, 32) { return 0 }
+
+    mut badSec: i64 = -1
+    for s of 0..nsecs {
+        if not mem_eq(secA + s * 32, secB + s * 32, 32) {
+            badSec = s
+            break
+        }
+    }
+
+    if badSec == 1 {
+        for i of 0..nsyms {
+            if not mem_eq(symA + i * 32, symB + i * 32, 32) {
+                return 200 + i
+            }
+        }
+    }
+
+    if badSec >= 0 { return 100 + badSec }
+    return 199
+}
+
+share fn runFaultInjections() -> i64 {
+    let wholeA: i64 = mem_alloc(32)
+    let wholeB: i64 = mem_alloc(32)
+    let secA: i64 = mem_alloc(4 * 32)
+    let secB: i64 = mem_alloc(4 * 32)
+    let symA: i64 = mem_alloc(4 * 32)
+    let symB: i64 = mem_alloc(4 * 32)
+
+    blake3_hash("WHOLE", 5, wholeA)
+    blake3_hash("RODATA", 6, secA + 0)
+    blake3_hash("TEXT", 4, secA + 32)
+    blake3_hash("EIA", 3, secA + 64)
+    blake3_hash("SFRAME", 6, secA + 96)
+    blake3_hash("SYM0", 4, symA + 0)
+    blake3_hash("SYM1", 4, symA + 32)
+    blake3_hash("SYM2", 4, symA + 64)
+    blake3_hash("SYM3", 4, symA + 96)
+
+    mut okCnt: i64 = 0
+
+    mem_copy(wholeB, wholeA, 32)
+    mem_copy(secB, secA, 4 * 32)
+    mem_copy(symB, symA, 4 * 32)
+    set8(wholeB, get8(wholeB) ^ 1)
+    set8(secB + 32, get8(secB + 32) ^ 1)
+    set8(symB + 2 * 32, get8(symB + 2 * 32) ^ 1)
+    if bisectBuildDivergence(wholeA, wholeB, secA, secB, 4, symA, symB, 4) == 202 { okCnt += 1 }
+
+    mem_copy(wholeB, wholeA, 32)
+    mem_copy(secB, secA, 4 * 32)
+    mem_copy(symB, symA, 4 * 32)
+    set8(wholeB, get8(wholeB) ^ 2)
+    set8(secB + 32, get8(secB + 32) ^ 2)
+    mem_copy(symB + 32, symA + 64, 32)
+    mem_copy(symB + 64, symA + 32, 32)
+    if bisectBuildDivergence(wholeA, wholeB, secA, secB, 4, symA, symB, 4) == 201 { okCnt += 1 }
+
+    mem_copy(wholeB, wholeA, 32)
+    mem_copy(secB, secA, 4 * 32)
+    mem_copy(symB, symA, 4 * 32)
+    set8(wholeB, get8(wholeB) ^ 3)
+    set8(secB + 0, get8(secB + 0) ^ 3)
+    if bisectBuildDivergence(wholeA, wholeB, secA, secB, 4, symA, symB, 4) == 100 { okCnt += 1 }
+
+    mem_copy(wholeB, wholeA, 32)
+    mem_copy(secB, secA, 4 * 32)
+    mem_copy(symB, symA, 4 * 32)
+    set8(wholeB, get8(wholeB) ^ 4)
+    set8(secB + 32, get8(secB + 32) ^ 4)
+    set8(symB + 0, get8(symB + 0) ^ 4)
+    if bisectBuildDivergence(wholeA, wholeB, secA, secB, 4, symA, symB, 4) == 200 { okCnt += 1 }
+
+    mem_copy(wholeB, wholeA, 32)
+    mem_copy(secB, secA, 4 * 32)
+    mem_copy(symB, symA, 4 * 32)
+    set8(wholeB, get8(wholeB) ^ 5)
+    set8(secB + 32, get8(secB + 32) ^ 5)
+    set8(symB + 3 * 32, get8(symB + 3 * 32) ^ 5)
+    if bisectBuildDivergence(wholeA, wholeB, secA, secB, 4, symA, symB, 4) == 203 { okCnt += 1 }
+
+    mem_copy(wholeB, wholeA, 32)
+    mem_copy(secB, secA, 4 * 32)
+    mem_copy(symB, symA, 4 * 32)
+    set8(wholeB, get8(wholeB) ^ 6)
+    set8(secB + 64, get8(secB + 64) ^ 6)
+    if bisectBuildDivergence(wholeA, wholeB, secA, secB, 4, symA, symB, 4) == 102 { okCnt += 1 }
+
+    return okCnt
+}

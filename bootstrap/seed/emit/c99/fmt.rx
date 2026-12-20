@@ -1,0 +1,177 @@
+summon core/bytes
+summon seed/emit/common
+
+share const C99ErrCap: i64 = 70
+
+// Output buffer cursor, error code, and local suffix counter
+share mut c99Buf: i64 = 0
+share mut c99Len: i64 = 0
+share mut c99Cap: i64 = 0
+share mut c99Err: i64 = 0
+share mut c99Uid: i64 = 0
+
+share fn c99Char(ch: i64) -> i64 {
+    if c99Len >= c99Cap {
+        c99Err = C99ErrCap
+        return 0
+    }
+    set8(c99Buf + c99Len, ch)
+    c99Len += 1
+    return 0
+}
+
+// Single-character structural helpers
+share fn c99Lbrace() -> i64 { return c99Char(123) }
+share fn c99Rbrace() -> i64 { return c99Char(125) }
+share fn c99Nl() -> i64     { return c99Char(10) }
+
+share fn c99Slice(ptr: i64, len: i64) -> i64 {
+    if len <= 0 { return 0 }
+    if c99Len + len > c99Cap {
+        c99Err = C99ErrCap
+        return 0
+    }
+    mem_copy(c99Buf + c99Len, ptr, len)
+    c99Len += len
+    return 0
+}
+
+share fn c99Str(text: i64) -> i64 {
+    return c99Slice(text, str_len(text))
+}
+
+share fn c99Line(text: i64) -> i64 {
+    c99Str(text)
+    return c99Nl()
+}
+
+share fn c99Indent(depth: i64) -> i64 {
+    for i of 0..depth {
+        c99Str("    ")
+    }
+    return 0
+}
+
+share fn c99Dec(val: i64) -> i64 {
+    if val == 0 { return c99Char('0') }
+    let tmp: i64 = mem_alloc(32)
+    mut x: i64 = val
+    mut cnt: i64 = 0
+    while x > 0 {
+        set8(tmp + cnt, '0' + (x % 10))
+        x = x / 10
+        cnt += 1
+    }
+    mut k: i64 = cnt - 1
+    while k >= 0 {
+        c99Char(get8(tmp + k))
+        k -= 1
+    }
+    return 0
+}
+
+share fn c99Ident(ptr: i64, len: i64) -> i64 {
+    c99Str("cx_")
+    return c99Slice(ptr, len)
+}
+
+share fn c99IdentUid(ptr: i64, len: i64, uid: i64) -> i64 {
+    c99Ident(ptr, len)
+    if uid > 0 {
+        c99Char('_')
+        c99Dec(uid)
+    }
+    return 0
+}
+
+share fn c99VarIdent(ptr: i64, len: i64) -> i64 {
+    let idx: i64 = emitFindLocal(ptr, len)
+    if idx >= 0 {
+        return c99IdentUid(ptr, len, get64(emitLocs + idx * LocRecSize + LocOff))
+    }
+    return c99Ident(ptr, len)
+}
+
+share fn c99U64Hex(val: i64) -> i64 {
+    let hex: i64 = "0123456789abcdef"
+    c99Str("0x")
+    mut shift: i64 = 60
+    while shift >= 0 {
+        c99Char(get8(hex + (ushr64(val, shift) & 15)))
+        shift -= 4
+    }
+    return c99Str("ULL")
+}
+
+share fn c99LimbsLit(buf: i64) -> i64 {
+    c99Lbrace()
+    c99Lbrace()
+    for i of 0..16 {
+        if i > 0 { c99Str(", ") }
+        c99U64Hex(get64(buf + i * 8))
+    }
+    c99Rbrace()
+    return c99Rbrace()
+}
+
+share fn c99U1024Lit(buf: i64) -> i64 {
+    c99Str("((rt_u1024)")
+    c99LimbsLit(buf)
+    return c99Str(")")
+}
+
+share fn c99I64Lit(val: i64) -> i64 {
+    let lim: i64 = -9223372036854775807 - 1
+    if val == lim { return c99Str("(-9223372036854775807LL - 1LL)") }
+    if val < 0 {
+        c99Str("(-")
+        c99I64Lit(-val)
+        return c99Str(")")
+    }
+    if val == 0 { return c99Str("0LL") }
+    c99Dec(val)
+    return c99Str("LL")
+}
+
+fn c99EscChar(ch: i64, hex: i64) -> i64 {
+    when ch {
+        10 => {
+            c99Char(92)
+            return c99Char('n')
+        }
+        13 => {
+            c99Char(92)
+            return c99Char('r')
+        }
+        9 => {
+            c99Char(92)
+            return c99Char('t')
+        }
+        34 => {
+            c99Char(92)
+            return c99Char(34)
+        }
+        92 => {
+            c99Char(92)
+            return c99Char(92)
+        }
+        32..=126 => { return c99Char(ch) }
+        _ => {
+            c99Char(92)
+            c99Char('x')
+            c99Char(get8(hex + ((ch >> 4) & 15)))
+            return c99Char(get8(hex + (ch & 15)))
+        }
+    }
+}
+
+share fn c99StrLit(ptr: i64, len: i64) -> i64 {
+    let hex: i64 = "0123456789abcdef"
+    c99Str("((int64_t)(intptr_t)")
+    c99Char(34)
+    for i of 0..len {
+        c99EscChar(get8(ptr + i), hex)
+    }
+    c99Char(34)
+    return c99Str(")")
+}

@@ -1,0 +1,177 @@
+// Stage-0 host ELF64, portable C99 DDC parity, and offline EIA ISA patcher/relink tests.
+
+fn testStage0TargetsAndDdcParity(rootDir: i64) -> i64 {
+    let pIw: i64 = mem_alloc(8)
+    let pKw: i64 = mem_alloc(8)
+    set64(pIw, join_path(rootDir, "tests/fixtures/int_widths.rx"))
+    set64(pKw, join_path(rootDir, "tests/fixtures/crux_keywords.rx"))
+
+    let wantIw: i64 = expectedIntWidthsStdout()
+
+    let fX64: i64  = "/tmp/p1_m_x64"
+    let fObsd: i64 = "/tmp/p1_m_openbsd"
+    let fFbsd: i64 = "/tmp/p1_m_freebsd"
+    let fC99: i64  = "/tmp/p1_m_iw.c"
+
+    btCheckEq("compile x86_64-linux-none", compileFiles("x86_64-linux-none", fX64, pIw, 1), 0)
+    btCheckEq("compile x86_64-openbsd-none", compileFiles("x86_64-openbsd-none", fObsd, pIw, 1), 0)
+    btCheckEq("compile x86_64-freebsd-none", compileFiles("x86_64-freebsd-none", fFbsd, pIw, 1), 0)
+    btCheckEq("compile c99-posix-none (int_widths)", compileFiles("c99-posix-none", fC99, pIw, 1), 0)
+
+    let bX64: i64 = read_whole_file(fX64)
+    let sX64: i64 = io_last_len
+    btCheckEq("verify x86_64-linux-none", verifyBinary(bX64, sX64), EIA_OK)
+
+    let bOb: i64 = read_whole_file(fObsd)
+    let sOb: i64 = io_last_len
+    btCheckEq("verify x86_64-openbsd-none", verifyBinary(bOb, sOb), EIA_OK)
+
+    let bFb: i64 = read_whole_file(fFbsd)
+    let sFb: i64 = io_last_len
+    btCheckEq("verify x86_64-freebsd-none", verifyBinary(bFb, sFb), EIA_OK)
+    btCheckEq("freebsd EI_OSABI == 9", get8(bFb + 7), 9)
+
+    btCheckEq("live exec x86_64-linux-none", runBinCapture(fX64), 0)
+    btCheckOutEq("x86_64 int_widths stdout exact", capOutPtr, capOutLen, wantIw)
+
+    btCheckEq("live c99 gcc compile+run", runShCapture("PATH=/usr/bin:/bin /usr/bin/gcc -std=c99 -O2 -Wall -Wextra -Werror /tmp/p1_m_iw.c -o /tmp/p1_c99_gcc && /tmp/p1_c99_gcc"), 0)
+    btCheckOutEq("c99 gcc int_widths stdout exact", capOutPtr, capOutLen, wantIw)
+
+    btCheckEq("live c99 clang compile+run", runShCapture("TMPDIR=/tmp PATH=/usr/bin:/bin /usr/bin/clang -std=c99 -O2 -Wall -Wextra -Werror /tmp/p1_m_iw.c -o /tmp/p1_c99_clang && /tmp/p1_c99_clang"), 0)
+    btCheckOutEq("c99 clang int_widths stdout exact", capOutPtr, capOutLen, wantIw)
+
+    btCheckEq("kw compile x86_64", compileFiles("x86_64-linux-none", "/tmp/p1_kw_x64", pKw, 1), 0)
+    btCheckEq("kw live x86_64", runBinCapture("/tmp/p1_kw_x64"), 0)
+    btCheckOutEq("kw x86_64 stdout == 250", capOutPtr, capOutLen, "250\n")
+
+    btCheckEq("kw compile c99", compileFiles("c99-posix-none", "/tmp/p1_kw.c", pKw, 1), 0)
+    btCheckEq("kw live c99 gcc", runShCapture("PATH=/usr/bin:/bin /usr/bin/gcc -std=c99 -O2 -Wall -Wextra -Werror /tmp/p1_kw.c -o /tmp/p1_kw_gcc && /tmp/p1_kw_gcc"), 0)
+    btCheckOutEq("kw c99 gcc stdout == 250", capOutPtr, capOutLen, "250\n")
+    btCheckEq("kw live c99 clang", runShCapture("TMPDIR=/tmp PATH=/usr/bin:/bin /usr/bin/clang -std=c99 -O2 -Wall -Wextra -Werror /tmp/p1_kw.c -o /tmp/p1_kw_clang && /tmp/p1_kw_clang"), 0)
+    btCheckOutEq("kw c99 clang stdout == 250", capOutPtr, capOutLen, "250\n")
+
+    if bX64 != 0 and sX64 > 4096 {
+        set8(bX64 + 4096, get8(bX64 + 4096) ^ 1)
+        btCheckEq("tamper 1-bit elf64 rejected (-3)", eiaVerifyContainer(bX64, sX64), EIA_ERR_SEAL)
+    } else { btCheckTrue("tamper 1-bit elf64 rejected (-3)", false) }
+
+    let arEia: i64 = eiaBuildBlob(EIA_ISA_X64, 1, CapFs, 0, 0, 0, 0, 0, 0)
+    let arImg: i64 = arBuildArchive("CODEBYTES1234567", 16, arEia, eiaOutLen)
+    let arSz: i64 = relinkOutLen
+    btCheckEq("verify unix .a archive ueia", eiaVerifyContainer(arImg, arSz), EIA_OK)
+    set8(arImg + 70, get8(arImg + 70) ^ 1)
+    btCheckEq("tamper 1-bit unix .a rejected (-3)", eiaVerifyContainer(arImg, arSz), EIA_ERR_SEAL)
+
+    os_unlink(fX64) os_unlink(fObsd) os_unlink(fFbsd) os_unlink(fC99)
+    os_unlink("/tmp/p1_c99_gcc") os_unlink("/tmp/p1_c99_clang")
+    os_unlink("/tmp/p1_kw_x64") os_unlink("/tmp/p1_kw.c")
+    os_unlink("/tmp/p1_kw_gcc") os_unlink("/tmp/p1_kw_clang")
+    return 0
+}
+
+fn testIsaPatcherAndRelink() -> i64 {
+    let code: i64 = mem_alloc(64)
+
+    mem_zero(code, 64)
+    eiaPatchFlags = 0
+    btCheckEq("patch x64 disp32 valid", eiaPatchIsa(code, 64, 4, EIA_PATCH_X64_DISP32, -128), EIA_OK)
+    btCheckEq("patch x64 disp32 value", get32(code + 4), -128 & 0xFFFFFFFF)
+    btCheckEq("patch x64 frame > 4096 triggers chkstk", eiaPatchIsa(code, 64, 8, EIA_PATCH_X64_FRAME_SZ, 8192), EIA_OK)
+    btCheckTrue("chkstk flag set", (eiaPatchFlags & EIA_FLAG_NEEDS_CHKSTK) != 0)
+
+    set32(code + 16, 0xF9400000)
+    btCheckEq("patch arm64 imm12 valid (64)", eiaPatchIsa(code, 64, 16, EIA_PATCH_ARM64_IMM12, 64), EIA_OK)
+    btCheckEq("patch arm64 imm12 encoded", get32(code + 16), 0xF9400000 | (8 << 10))
+    btCheckEq("patch arm64 imm12 unaligned (-6)", eiaPatchIsa(code, 64, 16, EIA_PATCH_ARM64_IMM12, 12), EIA_ERR_HOLE_ALIGN)
+    btCheckEq("patch arm64 imm12 overflow (-5)", eiaPatchIsa(code, 64, 16, EIA_PATCH_ARM64_IMM12, 40000), EIA_ERR_HOLE_RANGE)
+    set32(code + 20, 0x94000000)
+    btCheckEq("patch arm64 bl26 valid", eiaPatchIsa(code, 64, 20, EIA_PATCH_ARM64_BL26, 256), EIA_OK)
+    btCheckEq("patch arm64 bl26 unaligned (-6)", eiaPatchIsa(code, 64, 20, EIA_PATCH_ARM64_BL26, 2), EIA_ERR_HOLE_ALIGN)
+    btCheckEq("patch arm64 bl26 overflow (-5)", eiaPatchIsa(code, 64, 20, EIA_PATCH_ARM64_BL26, 200000000), EIA_ERR_HOLE_RANGE)
+
+    set32(code + 24, 0x00053503)
+    btCheckEq("patch rv64 imm12 valid (-16)", eiaPatchIsa(code, 64, 24, EIA_PATCH_RV64_IMM12, -16), EIA_OK)
+    btCheckEq("patch rv64 imm12 overflow (-5)", eiaPatchIsa(code, 64, 24, EIA_PATCH_RV64_IMM12, 4096), EIA_ERR_HOLE_RANGE)
+    set32(code + 28, 0x000000EF)
+    btCheckEq("patch rv64 jal20 valid", eiaPatchIsa(code, 64, 28, EIA_PATCH_RV64_JAL20, 1024), EIA_OK)
+    btCheckEq("patch rv64 jal20 unaligned (-6)", eiaPatchIsa(code, 64, 28, EIA_PATCH_RV64_JAL20, 3), EIA_ERR_HOLE_ALIGN)
+    btCheckEq("patch rv64 jal20 overflow (-5)", eiaPatchIsa(code, 64, 28, EIA_PATCH_RV64_JAL20, 2000000), EIA_ERR_HOLE_RANGE)
+
+    set32(code + 32, 0xE5900000)
+    btCheckEq("patch arm32 imm12 valid (+64)", eiaPatchIsa(code, 64, 32, EIA_PATCH_ARM32_IMM12, 64), EIA_OK)
+    btCheckEq("patch arm32 imm12 encoded", get32(code + 32), 0xE5900040)
+    btCheckEq("patch arm32 imm12 overflow (-5)", eiaPatchIsa(code, 64, 32, EIA_PATCH_ARM32_IMM12, 5000), EIA_ERR_HOLE_RANGE)
+
+    set16(code + 36, 0x0000)
+    btCheckEq("patch msp430 imm16 valid", eiaPatchIsa(code, 64, 36, EIA_PATCH_MSP430_IMM16, 0x1234), EIA_OK)
+    btCheckEq("patch msp430 imm16 value", get16(code + 36), 0x1234)
+    btCheckEq("patch msp430 imm16 overflow (-5)", eiaPatchIsa(code, 64, 36, EIA_PATCH_MSP430_IMM16, 70000), EIA_ERR_HOLE_RANGE)
+
+    set16(code + 40, 0xC000)
+    btCheckEq("patch avr rjmp12 valid (+16B)", eiaPatchIsa(code, 64, 40, EIA_PATCH_AVR_RJMP12, 16), EIA_OK)
+    btCheckEq("patch avr rjmp12 encoded", get16(code + 40), 0xC008)
+    btCheckEq("patch avr rjmp12 unaligned (-6)", eiaPatchIsa(code, 64, 40, EIA_PATCH_AVR_RJMP12, 3), EIA_ERR_HOLE_ALIGN)
+    btCheckEq("patch avr rjmp12 overflow (-5)", eiaPatchIsa(code, 64, 40, EIA_PATCH_AVR_RJMP12, 5000), EIA_ERR_HOLE_RANGE)
+
+    let th: i64 = eiaFnv64("UserRec", 7)
+    let fh: i64 = eiaFnv64("balance", 7)
+
+    let holes: i64 = mem_alloc(HoleBytes)
+    writeHole(holes, 4, EIA_PATCH_X64_DISP32, 8, th, fh)
+
+    let cliCode: i64 = mem_alloc(16)
+    mem_zero(cliCode, 16)
+    set8(cliCode + 0, 0x48) set8(cliCode + 1, 0x8B) set8(cliCode + 2, 0x87) set8(cliCode + 8, 0xC3)
+    let cEia: i64 = eiaBuildBlob(EIA_ISA_X64, 1, CapAlloc | CapFs, 0, 0, 0, 0, holes, 1)
+    let cliBuf: i64 = arBuildArchive(cliCode, 16, cEia, eiaOutLen)
+    let cliSz: i64 = relinkOutLen
+
+    let tV2: i64 = mem_alloc(FieldBytes)
+    writeField(tV2, th, fh, 24, 16)
+    let pEia: i64 = eiaBuildBlob(EIA_ISA_X64, 2, CapFs, 0, 0, tV2, 1, 0, 0)
+    let pAr: i64 = arBuildArchive("PROV2", 5, pEia, eiaOutLen)
+    let pArSz: i64 = relinkOutLen
+
+    btCheckEq("offline relink x64 client + v2 provider", eiaRelinkBuffers(cliBuf, cliSz, pAr, pArSz), EIA_OK)
+    let relinked: i64 = eiaRelinkBuf
+    btCheckEq("relinked archive passes ueia verify", eiaVerifyContainer(relinked, cliSz), EIA_OK)
+
+    writeField(tV2, th, fh, 24, 4)
+    let pNar: i64 = eiaBuildBlob(EIA_ISA_X64, 2, CapFs, 0, 0, tV2, 1, 0, 0)
+    let arNar: i64 = arBuildArchive("N", 1, pNar, eiaOutLen)
+    btCheckEq("relink rejects field narrowing (-13)", eiaRelinkBuffers(cliBuf, cliSz, arNar, relinkOutLen), EIA_ERR_NARROW)
+
+    writeField(tV2, th, fh, 24, 8)
+    let pAuth: i64 = eiaBuildBlob(EIA_ISA_X64, 2, CapNet, 0, 0, tV2, 1, 0, 0)
+    let arAuth: i64 = arBuildArchive("A", 1, pAuth, eiaOutLen)
+    btCheckEq("relink rejects auth expansion (-15)", eiaRelinkBuffers(cliBuf, cliSz, arAuth, relinkOutLen), EIA_ERR_AUTH)
+
+    let pOld: i64 = eiaBuildBlob(EIA_ISA_X64, 0, CapFs, 0, 0, tV2, 1, 0, 0)
+    let arOld: i64 = arBuildArchive("O", 1, pOld, eiaOutLen)
+    btCheckEq("relink rejects epoch downgrade (-16)", eiaRelinkBuffers(cliBuf, cliSz, arOld, relinkOutLen), EIA_ERR_EPOCH)
+
+    let pMaj: i64 = eiaBuildBlob(EIA_ISA_X64, 2, CapFs, 0, 0, tV2, 1, 0, 0)
+    set16(pMaj + HeaderMajor, 3)
+    let arMaj: i64 = arBuildArchive("M", 1, pMaj, eiaOutLen)
+    btCheckEq("relink rejects major mismatch (-9)", eiaRelinkBuffers(cliBuf, cliSz, arMaj, relinkOutLen), EIA_ERR_MAJOR)
+
+    set32(code + 16, 0xD503201F)
+    btCheckEq("patch arm64 imm12 rejects bad insn (-20)", eiaPatchIsa(code, 64, 16, EIA_PATCH_ARM64_IMM12, 64), EIA_ERR_BAD_INSN)
+    let ovHoles: i64 = mem_alloc(HoleBytes * 2)
+    writeHole(ovHoles + 0, 0, EIA_PATCH_X64_DISP32, 8, th, fh)
+    writeHole(ovHoles + HoleBytes, 2, EIA_PATCH_X64_DISP32, 8, th, fh)
+    let cOvEia: i64 = eiaBuildBlob(EIA_ISA_X64, 1, CapFs, 0, 0, 0, 0, ovHoles, 2)
+    let cOvAr: i64 = arBuildArchive("1234567890123456", 16, cOvEia, eiaOutLen)
+    let cOvSz: i64 = relinkOutLen
+    let pOvEia: i64 = eiaBuildBlob(EIA_ISA_X64, 2, CapFs, 0, 0, tV2, 1, 0, 0)
+    let pOvAr: i64 = arBuildArchive("P", 1, pOvEia, eiaOutLen)
+    btCheckEq("relink rejects overlapping holes (-21)", eiaRelinkBuffers(cOvAr, cOvSz, pOvAr, relinkOutLen), EIA_ERR_RELOC_OVERLAP)
+    return 0
+}
+
+fn runTestMultiOsEia(rootDir: i64, bootC1Exe: i64) -> i64 {
+    put_str("\n[6/7] test_stage0_eia\n")
+    testStage0TargetsAndDdcParity(rootDir)
+    testIsaPatcherAndRelink()
+    return 0
+}

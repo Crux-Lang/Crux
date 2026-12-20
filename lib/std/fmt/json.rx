@@ -1,0 +1,441 @@
+// Zero-dependency RFC 8259 JSON builder and recursive-descent parser.
+//
+// `JsonObj` serializes directly into an extent-backed growing byte buffer with JSON string
+// escaping; parser routines validate nesting depth (`JsonMaxDepth = 64`), UTF-8 escapes,
+// and number grammar without constructing an intermediate DOM unless requested.
+
+summon std/text/bytes
+
+const JsonInitCap:  i64 = 256
+const JsonMaxDepth: i64 = 64
+
+share struct JsonObj {
+    data:  Ptr,
+    len:   ByteLen,
+    cap:   ByteLen,
+    count: i64
+}
+
+struct JsonParser {
+    src: Ptr,
+    len: ByteLen,
+    pos: i64
+}
+
+fn jsonNextCap(curCap: ByteLen, need: ByteLen) -> ByteLen {
+    mut cap: ByteLen = curCap * 2
+    if cap < JsonInitCap {
+        cap = JsonInitCap
+    }
+    while cap < need {
+        cap *= 2
+    }
+    return cap
+}
+
+fn jsonWriteEscaped(dst: Ptr, start: ByteLen, ptr: Ptr, len: ByteLen) -> ByteLen {
+    mut pos: ByteLen = start
+    set8(dst + pos, '"')
+    pos += 1
+    for i of 0..len {
+        let ch: i64 = get8(ptr + i)
+        if ch == '"' {
+            set8(dst + pos, '\\')
+            set8(dst + pos + 1, '"')
+            pos += 2
+        } else if ch == '\\' {
+            set8(dst + pos, '\\')
+            set8(dst + pos + 1, '\\')
+            pos += 2
+        } else if ch == '\n' {
+            set8(dst + pos, '\\')
+            set8(dst + pos + 1, 'n')
+            pos += 2
+        } else if ch == '\r' {
+            set8(dst + pos, '\\')
+            set8(dst + pos + 1, 'r')
+            pos += 2
+        } else if ch == '\t' {
+            set8(dst + pos, '\\')
+            set8(dst + pos + 1, 't')
+            pos += 2
+        } else {
+            set8(dst + pos, ch)
+            pos += 1
+        }
+    }
+    set8(dst + pos, '"')
+    pos += 1
+    set8(dst + pos, 0)
+    return pos
+}
+
+share fn jsonObjNew() -> JsonObj {
+    let data: Ptr = mem_alloc(JsonInitCap + 1)
+    set8(data, '{')
+    set8(data + 1, 0)
+    return JsonObj {
+        data:  data,
+        len:   1,
+        cap:   JsonInitCap,
+        count: 0
+    }
+}
+
+share mut fn JsonObj.str(key: Ptr, val: Ptr) {
+    let klen: ByteLen = str_len(key)
+    let vlen: ByteLen = str_len(val)
+    let need: ByteLen = .len + (klen + vlen) * 2 + 8
+    if need > .cap {
+        let nextCap: ByteLen = jsonNextCap(.cap, need)
+        let nextData: Ptr = mem_alloc(nextCap + 1)
+        mem_copy(nextData, .data, .len)
+        .data = nextData
+        .cap = nextCap
+    }
+    if .count > 0 {
+        set8(.data + .len, ',')
+        .len += 1
+    }
+    .len = jsonWriteEscaped(.data, .len, key, klen)
+    set8(.data + .len, ':')
+    .len += 1
+    .len = jsonWriteEscaped(.data, .len, val, vlen)
+    .count += 1
+}
+
+share mut fn JsonObj.i64(key: Ptr, val: i64) {
+    let klen: ByteLen = str_len(key)
+    let need: ByteLen = .len + klen * 2 + 32
+    if need > .cap {
+        let nextCap: ByteLen = jsonNextCap(.cap, need)
+        let nextData: Ptr = mem_alloc(nextCap + 1)
+        mem_copy(nextData, .data, .len)
+        .data = nextData
+        .cap = nextCap
+    }
+    if .count > 0 {
+        set8(.data + .len, ',')
+        .len += 1
+    }
+    .len = jsonWriteEscaped(.data, .len, key, klen)
+    set8(.data + .len, ':')
+    .len += 1
+    if val == 0 {
+        set8(.data + .len, '0')
+        .len += 1
+    } else {
+        mut num: i64 = val
+        if num < 0 {
+            set8(.data + .len, '-')
+            .len += 1
+        }
+        let start: ByteLen = .len
+        while num != 0 {
+            mut rem: i64 = num % 10
+            if rem < 0 {
+                rem = -rem
+            }
+            set8(.data + .len, '0' + rem)
+            .len += 1
+            num = num / 10
+        }
+        mut lo: ByteLen = start
+        mut hi: ByteLen = .len - 1
+        while lo < hi {
+            let tmp: i64 = get8(.data + lo)
+            set8(.data + lo, get8(.data + hi))
+            set8(.data + hi, tmp)
+            lo += 1
+            hi -= 1
+        }
+    }
+    set8(.data + .len, 0)
+    .count += 1
+}
+
+share mut fn JsonObj.bool(key: Ptr, val: bool) {
+    let klen: ByteLen = str_len(key)
+    let need: ByteLen = .len + klen * 2 + 12
+    if need > .cap {
+        let nextCap: ByteLen = jsonNextCap(.cap, need)
+        let nextData: Ptr = mem_alloc(nextCap + 1)
+        mem_copy(nextData, .data, .len)
+        .data = nextData
+        .cap = nextCap
+    }
+    if .count > 0 {
+        set8(.data + .len, ',')
+        .len += 1
+    }
+    .len = jsonWriteEscaped(.data, .len, key, klen)
+    set8(.data + .len, ':')
+    .len += 1
+    if val {
+        mem_copy(.data + .len, "true", 4)
+        .len += 4
+    } else {
+        mem_copy(.data + .len, "false", 5)
+        .len += 5
+    }
+    set8(.data + .len, 0)
+    .count += 1
+}
+
+share mut fn JsonObj.null(key: Ptr) {
+    let klen: ByteLen = str_len(key)
+    let need: ByteLen = .len + klen * 2 + 12
+    if need > .cap {
+        let nextCap: ByteLen = jsonNextCap(.cap, need)
+        let nextData: Ptr = mem_alloc(nextCap + 1)
+        mem_copy(nextData, .data, .len)
+        .data = nextData
+        .cap = nextCap
+    }
+    if .count > 0 {
+        set8(.data + .len, ',')
+        .len += 1
+    }
+    .len = jsonWriteEscaped(.data, .len, key, klen)
+    set8(.data + .len, ':')
+    .len += 1
+    mem_copy(.data + .len, "null", 4)
+    .len += 4
+    set8(.data + .len, 0)
+    .count += 1
+}
+
+share mut fn JsonObj.finish() -> Ptr {
+    if .len + 2 > .cap {
+        let nextCap: ByteLen = jsonNextCap(.cap, .len + 2)
+        let nextData: Ptr = mem_alloc(nextCap + 1)
+        mem_copy(nextData, .data, .len)
+        .data = nextData
+        .cap = nextCap
+    }
+    set8(.data + .len, '}')
+    .len += 1
+    set8(.data + .len, 0)
+    return .data
+}
+
+mut fn JsonParser.skipWs() {
+    while .pos < .len {
+        let ch: i64 = get8(.src + .pos)
+        if ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r' {
+            .pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+mut fn JsonParser.parseStr() -> bool {
+    if .pos >= .len or get8(.src + .pos) != '"' {
+        return false
+    }
+    .pos += 1
+    while .pos < .len {
+        let ch: i64 = get8(.src + .pos)
+        if ch == '"' {
+            .pos += 1
+            return true
+        }
+        if ch < 32 {
+            return false
+        }
+        if ch == '\\' {
+            .pos += 1
+            if .pos >= .len {
+                return false
+            }
+            let esc: i64 = get8(.src + .pos)
+            let okEsc: bool = esc == '"' or esc == '\\' or esc == '/' or
+                esc == 'b' or esc == 'f' or esc == 'n' or esc == 'r' or
+                esc == 't' or esc == 'u'
+            if not okEsc {
+                return false
+            }
+        }
+        .pos += 1
+    }
+    return false
+}
+
+mut fn JsonParser.parseNum() -> bool {
+    if .pos < .len and get8(.src + .pos) == '-' {
+        .pos += 1
+    }
+    let start: i64 = .pos
+    while .pos < .len and get8(.src + .pos) >= '0' and get8(.src + .pos) <= '9' {
+        .pos += 1
+    }
+    if .pos == start {
+        return false
+    }
+    if .pos < .len and get8(.src + .pos) == '.' {
+        .pos += 1
+        let fracStart: i64 = .pos
+        while .pos < .len and get8(.src + .pos) >= '0' and get8(.src + .pos) <= '9' {
+            .pos += 1
+        }
+        if .pos == fracStart {
+            return false
+        }
+    }
+    if .pos < .len and (get8(.src + .pos) == 'e' or get8(.src + .pos) == 'E') {
+        .pos += 1
+        if .pos < .len and (get8(.src + .pos) == '+' or get8(.src + .pos) == '-') {
+            .pos += 1
+        }
+        let expStart: i64 = .pos
+        while .pos < .len and get8(.src + .pos) >= '0' and get8(.src + .pos) <= '9' {
+            .pos += 1
+        }
+        if .pos == expStart {
+            return false
+        }
+    }
+    return true
+}
+
+// Recursively parse and validate any JSON value up to JsonMaxDepth.
+mut fn JsonParser.parseVal(depth: i64) -> bool {
+    if depth > JsonMaxDepth {
+        return false
+    }
+    .skipWs()
+    if .pos >= .len {
+        return false
+    }
+    let ch: i64 = get8(.src + .pos)
+    if ch == '"' {
+        return .parseStr()
+    }
+    if ch == '-' or (ch >= '0' and ch <= '9') {
+        return .parseNum()
+    }
+    if ch == '{' {
+        .pos += 1
+        .skipWs()
+        if .pos < .len and get8(.src + .pos) == '}' {
+            .pos += 1
+            return true
+        }
+        while true {
+            .skipWs()
+            if not .parseStr() {
+                return false
+            }
+            .skipWs()
+            if .pos >= .len or get8(.src + .pos) != ':' {
+                return false
+            }
+            .pos += 1
+            if not .parseVal(depth + 1) {
+                return false
+            }
+            .skipWs()
+            if .pos >= .len {
+                return false
+            }
+            let sep: i64 = get8(.src + .pos)
+            .pos += 1
+            if sep == '}' {
+                return true
+            }
+            if sep != ',' {
+                return false
+            }
+        }
+    }
+    if ch == '[' {
+        .pos += 1
+        .skipWs()
+        if .pos < .len and get8(.src + .pos) == ']' {
+            .pos += 1
+            return true
+        }
+        while true {
+            if not .parseVal(depth + 1) {
+                return false
+            }
+            .skipWs()
+            if .pos >= .len {
+                return false
+            }
+            let sep: i64 = get8(.src + .pos)
+            .pos += 1
+            if sep == ']' {
+                return true
+            }
+            if sep != ',' {
+                return false
+            }
+        }
+    }
+    if .pos + 4 <= .len and mem_eq(.src + .pos, "true", 4) {
+        .pos += 4
+        return true
+    }
+    if .pos + 5 <= .len and mem_eq(.src + .pos, "false", 5) {
+        .pos += 5
+        return true
+    }
+    if .pos + 4 <= .len and mem_eq(.src + .pos, "null", 4) {
+        .pos += 4
+        return true
+    }
+    return false
+}
+
+share fn jsonValidate(src: Ptr, len: ByteLen) -> bool {
+    mut p: JsonParser = JsonParser { src: src, len: len, pos: 0 }
+    if not p.parseVal(0) {
+        return false
+    }
+    p.skipWs()
+    return p.pos == p.len
+}
+
+share fn jsonFindI64(src: Ptr, len: ByteLen, key: Ptr) -> i64? {
+    let keyLen: ByteLen = str_len(key)
+    let pat: Ptr = mem_alloc(keyLen + 3)
+    set8(pat, '"')
+    mem_copy(pat + 1, key, keyLen)
+    set8(pat + 1 + keyLen, '"')
+    let idx: i64 = bytesFind(src, len, pat, keyLen + 2)
+    if idx < 0 {
+        return none
+    }
+    mut pos: i64 = idx + keyLen + 2
+    while pos < len and (get8(src + pos) == ' ' or get8(src + pos) == '\t') {
+        pos += 1
+    }
+    if pos >= len or get8(src + pos) != ':' {
+        return none
+    }
+    pos += 1
+    while pos < len and (get8(src + pos) == ' ' or get8(src + pos) == '\t') {
+        pos += 1
+    }
+    mut neg: bool = false
+    if pos < len and get8(src + pos) == '-' {
+        neg = true
+        pos += 1
+    }
+    mut val: i64 = 0
+    mut digits: i64 = 0
+    while pos < len and get8(src + pos) >= '0' and get8(src + pos) <= '9' {
+        val = val * 10 + (get8(src + pos) - '0')
+        digits += 1
+        pos += 1
+    }
+    if digits == 0 {
+        return none
+    }
+    if neg {
+        return -val
+    }
+    return val
+}

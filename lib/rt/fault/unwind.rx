@@ -1,0 +1,75 @@
+// Scoped `after` cleanup table builder, sorter, and binary-search PC lookup.
+
+summon bootstrap/core/bytes
+
+share const AfterErrOnly: i64 = 1 << 28
+
+const AfterEntryBytes: i64 = 16
+const AfterFrameMask: i64  = 0x0FFFFFFF
+
+share fn writeAfterEntry(dst: Ptr, pcStart: i64, pcEnd: i64, thunkOff: i64, frameSize: i64, errOnly: bool) {
+    set32(dst + 0, pcStart)
+    set32(dst + 4, pcEnd)
+    set32(dst + 8, thunkOff)
+    mut flags: i64 = frameSize & AfterFrameMask
+    if errOnly { flags = flags | AfterErrOnly }
+    set32(dst + 12, flags)
+}
+
+fn afterEntryBefore(entries: Ptr, index: i64, keyStart: i64, keyEnd: i64) -> bool {
+    let rec: Ptr = entries + index * AfterEntryBytes
+    let curStart: i64 = get32(rec + 0) & 0xFFFFFFFF
+    let curEnd: i64 = get32(rec + 4) & 0xFFFFFFFF
+    return curStart < keyStart or (curStart == keyStart and curEnd >= keyEnd)
+}
+
+share fn sortAfterTable(entries: Ptr, count: i64) {
+    let tmp: Ptr = mem_alloc(AfterEntryBytes)
+    for i of 1..count {
+        mem_copy(tmp, entries + i * AfterEntryBytes, AfterEntryBytes)
+        let keyStart: i64 = get32(tmp + 0) & 0xFFFFFFFF
+        let keyEnd: i64 = get32(tmp + 4) & 0xFFFFFFFF
+        mut j: i64 = i - 1
+        while j >= 0 and not afterEntryBefore(entries, j, keyStart, keyEnd) {
+            mem_copy(entries + (j + 1) * AfterEntryBytes, entries + j * AfterEntryBytes, AfterEntryBytes)
+            j -= 1
+        }
+        mem_copy(entries + (j + 1) * AfterEntryBytes, tmp, AfterEntryBytes)
+    }
+}
+
+fn upperBoundAfter(entries: Ptr, count: i64, relPc: i64) -> i64 {
+    mut lo: i64 = 0
+    mut hi: i64 = count
+    while lo < hi {
+        let mid: i64 = lo + ((hi - lo) >> 1)
+        let startPc: i64 = get32(entries + mid * AfterEntryBytes + 0) & 0xFFFFFFFF
+        if startPc <= relPc { lo = mid + 1 } else { hi = mid }
+    }
+    return lo
+}
+
+share fn findAfterHandler(entries: Ptr, count: i64, relPc: i64, isErrPath: bool) -> i64 {
+    if count <= 0 or entries == 0 { return -1 }
+    mut idx: i64 = upperBoundAfter(entries, count, relPc) - 1
+    mut bestThunk: i64 = -1
+    mut bestSpan: i64 = 0x7FFFFFFFFFFFFFFF
+    while idx >= 0 {
+        let rec: Ptr = entries + idx * AfterEntryBytes
+        let pcStart: i64 = get32(rec + 0) & 0xFFFFFFFF
+        let pcEnd: i64 = get32(rec + 4) & 0xFFFFFFFF
+        if relPc >= pcStart and relPc < pcEnd {
+            let flags: i64 = get32(rec + 12) & 0xFFFFFFFF
+            let errOnly: bool = (flags & AfterErrOnly) != 0
+            if not errOnly or isErrPath {
+                let span: i64 = pcEnd - pcStart
+                if span < bestSpan {
+                    bestSpan = span
+                    bestThunk = get32(rec + 8) & 0xFFFFFFFF
+                }
+            }
+        }
+        idx -= 1
+    }
+    return bestThunk
+}

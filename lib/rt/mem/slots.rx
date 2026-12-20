@@ -1,0 +1,201 @@
+summon bootstrap/core/bytes
+
+const SmLow32: i64 = 0xFFFFFFFF
+
+share alias SlotHandle = i64
+
+share struct SlotMap {
+    cap:       i64,
+    used:      i64,
+    freeHead:  i64,
+    live:      i64,
+    slab:      Ptr,
+    slabCap:   ByteLen,
+    slabUsed:  ByteLen,
+    liveBytes: ByteLen,
+    gens:      Ptr,
+    offs:      Ptr,
+    lens:      Ptr
+}
+
+// Round a byte length up to an 8-byte boundary.
+fn slotAlign8(size: ByteLen) -> ByteLen {
+    return (size + 7) & (-8)
+}
+
+share fn slotMapNew(slotCap: i64, slabCap: ByteLen) -> SlotMap {
+    mut cap: i64 = slotCap
+    if cap <= 0 {
+        cap = 1
+    }
+    let gens: Ptr = mem_alloc(cap * 8)
+    let offs: Ptr = mem_alloc(cap * 8)
+    let lens: Ptr = mem_alloc(cap * 8)
+    mem_zero(gens, cap * 8)
+    mem_zero(offs, cap * 8)
+    mem_zero(lens, cap * 8)
+    mut slab: Ptr = 0
+    if slabCap > 0 {
+        slab = mem_alloc(slabCap)
+        mem_zero(slab, slabCap)
+    }
+    return SlotMap {
+        cap:       cap,
+        used:      0,
+        freeHead:  -1,
+        live:      0,
+        slab:      slab,
+        slabCap:   slabCap,
+        slabUsed:  0,
+        liveBytes: 0,
+        gens:      gens,
+        offs:      offs,
+        lens:      lens
+    }
+}
+
+mut fn SlotMap.acquire() -> i64 {
+    if .freeHead >= 0 {
+        let idx: i64 = .freeHead
+        .freeHead = get64(.offs + idx * 8)
+        return idx
+    }
+    if .used >= .cap {
+        return -1
+    }
+    let idx: i64 = .used
+    .used += 1
+    return idx
+}
+
+share fn SlotMap.isAlive(handle: SlotHandle) -> bool {
+    if handle == 0 {
+        return false
+    }
+    let idx: i64 = handle & SmLow32
+    let gen: i64 = ushr64(handle, 32) & SmLow32
+    if idx < 0 or idx >= .cap {
+        return false
+    }
+    return get64(.gens + idx * 8) == gen and (gen & 1) == 1
+}
+
+share mut fn SlotMap.insert(val: i64) -> SlotHandle {
+    let idx: i64 = .acquire()
+    if idx < 0 {
+        return 0
+    }
+    let nextGen: i64 = get64(.gens + idx * 8) + 1
+    set64(.gens + idx * 8, nextGen)
+    set64(.offs + idx * 8, val)
+    set64(.lens + idx * 8, 0)
+    .live += 1
+    return (nextGen << 32) | (idx & SmLow32)
+}
+
+share fn SlotMap.get(handle: SlotHandle) -> i64? {
+    if not .isAlive(handle) {
+        return none
+    }
+    let idx: i64 = handle & SmLow32
+    return get64(.offs + idx * 8)
+}
+
+share mut fn SlotMap.allocBytes(src: Ptr, len: ByteLen) -> SlotHandle {
+    if len <= 0 {
+        return 0
+    }
+    let need: ByteLen = slotAlign8(len)
+    if .slabUsed + need > .slabCap {
+        return 0
+    }
+    let idx: i64 = .acquire()
+    if idx < 0 {
+        return 0
+    }
+    mem_copy(.slab + .slabUsed, src, len)
+    let nextGen: i64 = get64(.gens + idx * 8) + 1
+    set64(.gens + idx * 8, nextGen)
+    set64(.offs + idx * 8, .slabUsed)
+    set64(.lens + idx * 8, len)
+    .slabUsed += need
+    .liveBytes += need
+    .live += 1
+    return (nextGen << 32) | (idx & SmLow32)
+}
+
+share fn SlotMap.readBytes(handle: SlotHandle, outPtr: Ptr, maxLen: ByteLen) -> ByteLen {
+    if not .isAlive(handle) {
+        return -1
+    }
+    let idx: i64 = handle & SmLow32
+    let off: i64 = get64(.offs + idx * 8)
+    let len: ByteLen = get64(.lens + idx * 8)
+    if len <= 0 or len > maxLen {
+        return -1
+    }
+    mem_copy(outPtr, .slab + off, len)
+    return len
+}
+
+share mut fn SlotMap.remove(handle: SlotHandle) -> bool {
+    if not .isAlive(handle) {
+        return false
+    }
+    let idx: i64 = handle & SmLow32
+    let len: ByteLen = get64(.lens + idx * 8)
+    if len > 0 {
+        .liveBytes -= slotAlign8(len)
+    }
+    set64(.gens + idx * 8, get64(.gens + idx * 8) + 1)
+    set64(.offs + idx * 8, .freeHead)
+    set64(.lens + idx * 8, 0)
+    .freeHead = idx
+    .live -= 1
+    return true
+}
+
+share fn SlotMap.deadPct() -> i64 {
+    if .slabUsed <= 0 {
+        return 0
+    }
+    return ((.slabUsed - .liveBytes) * 100) / .slabUsed
+}
+
+share mut fn SlotMap.compact() -> ByteLen {
+    let oldUsed: ByteLen = .slabUsed
+    if oldUsed <= .liveBytes {
+        return 0
+    }
+    mut scratchCap: ByteLen = .liveBytes + 64
+    if scratchCap < 4096 {
+        scratchCap = 4096
+    }
+    let tmpExt: Extent = extent_new(scratchCap)
+    if tmpExt == 0 {
+        return 0
+    }
+    after { extent_free(tmpExt) }
+
+    let scratch: Ptr = extent_try_alloc(tmpExt, .liveBytes + 8)
+    mut cursor: ByteLen = 0
+    for i of 0..(.used) {
+        let gen: i64 = get64(.gens + i * 8)
+        let len: ByteLen = get64(.lens + i * 8)
+        if (gen & 1) == 1 and len > 0 {
+            let oldOff: ByteLen = get64(.offs + i * 8)
+            mem_copy(scratch + cursor, .slab + oldOff, len)
+            set64(.offs + i * 8, cursor)
+            cursor += slotAlign8(len)
+        }
+    }
+    if cursor > 0 {
+        mem_copy(.slab, scratch, cursor)
+    }
+    if oldUsed > cursor {
+        mem_zero(.slab + cursor, oldUsed - cursor)
+    }
+    .slabUsed = cursor
+    .liveBytes = cursor
+    return oldUsed - cursor
+}

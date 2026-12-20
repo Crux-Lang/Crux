@@ -1,0 +1,298 @@
+summon ./enc
+
+// 16-limb (1024-bit) carry-propagating add/sub loop: [rdi] op= [rsi] (op = 0x11 adc | 0x19 sbb).
+fn x64EmitAluCarryLoop(op: i64) -> i64 {
+    emitByte(0xF8)                                             // clc
+    x64MovRcxImm32(16)                                         // mov rcx, 16
+    let loop: i64 = emitLen
+    emitByte(0x48) emitByte(0x8B) emitByte(0x06)               // mov rax, [rsi]
+    emitByte(0x48) emitByte(op) emitByte(0x07)                 // adc/sbb [rdi], rax
+    emitByte(0x48) emitByte(0x8D) emitByte(0x7F) emitByte(0x08) // lea rdi, [rdi + 8] (preserves CF)
+    emitByte(0x48) emitByte(0x8D) emitByte(0x76) emitByte(0x08) // lea rsi, [rsi + 8] (preserves CF)
+    emitByte(0x48) emitByte(0xFF) emitByte(0xC9)               // dec rcx (preserves CF)
+    x64JccTo(X64CcNe, loop)                                    // jne loop
+    x64Ret()
+    return 0
+}
+
+// 16-limb two's-complement negation: [rdi] = 0 - [rdi].
+fn x64EmitAluNegLoop() -> i64 {
+    emitByte(0x4D) emitByte(0x31) emitByte(0xC0)               // xor r8, r8 (clears CF)
+    x64MovRcxImm32(16)                                         // mov rcx, 16
+    let loop: i64 = emitLen
+    emitByte(0x4C) emitByte(0x89) emitByte(0xC0)               // mov rax, r8 (0)
+    emitByte(0x48) emitByte(0x1B) emitByte(0x07)               // sbb rax, [rdi]
+    emitByte(0x48) emitByte(0x89) emitByte(0x07)               // mov [rdi], rax
+    emitByte(0x48) emitByte(0x8D) emitByte(0x7F) emitByte(0x08) // lea rdi, [rdi + 8]
+    emitByte(0x48) emitByte(0xFF) emitByte(0xC9)               // dec rcx
+    x64JccTo(X64CcNe, loop)                                    // jne loop
+    x64Ret()
+    return 0
+}
+
+// 16-limb bitwise loop: [rdi] op= [rsi] (op = 0x21 and | 0x09 or | 0x31 xor).
+fn x64EmitAluBitLoop(op: i64) -> i64 {
+    x64MovRcxImm32(16)                                         // mov rcx, 16
+    let loop: i64 = emitLen
+    emitByte(0x48) emitByte(0x8B) emitByte(0x06)               // mov rax, [rsi]
+    emitByte(0x48) emitByte(op) emitByte(0x07)                 // and/or/xor [rdi], rax
+    emitByte(0x48) emitByte(0x83) emitByte(0xC7) emitByte(0x08) // add rdi, 8
+    emitByte(0x48) emitByte(0x83) emitByte(0xC6) emitByte(0x08) // add rsi, 8
+    emitByte(0x48) emitByte(0xFF) emitByte(0xC9)               // dec rcx
+    x64JccTo(X64CcNe, loop)                                    // jne loop
+    x64Ret()
+    return 0
+}
+
+// Runtime dispatch helper for 1024-bit ALU ops (rdx selects WideAlu variant).
+share fn x64EmitAlu1024() -> i64 {
+    let start: i64 = emitLen
+
+    emitByte(0x48) emitByte(0x83) emitByte(0xFA) emitByte(WideAlu.Add) // cmp rdx, WideAlu.Add
+    let trySub: i64 = x64Jcc(X64CcNe)
+    x64EmitAluCarryLoop(0x11)                                          // adc
+
+    patchRel32(trySub, emitLen)
+    emitByte(0x48) emitByte(0x83) emitByte(0xFA) emitByte(WideAlu.Sub) // cmp rdx, WideAlu.Sub
+    let tryNeg: i64 = x64Jcc(X64CcNe)
+    x64EmitAluCarryLoop(0x19)                                          // sbb
+
+    patchRel32(tryNeg, emitLen)
+    emitByte(0x48) emitByte(0x83) emitByte(0xFA) emitByte(WideAlu.Neg) // cmp rdx, WideAlu.Neg
+    let tryAnd: i64 = x64Jcc(X64CcNe)
+    x64EmitAluNegLoop()
+
+    patchRel32(tryAnd, emitLen)
+    emitByte(0x48) emitByte(0x83) emitByte(0xFA) emitByte(WideAlu.And) // cmp rdx, WideAlu.And
+    let tryOr: i64 = x64Jcc(X64CcNe)
+    x64EmitAluBitLoop(0x21)                                            // and
+
+    patchRel32(tryOr, emitLen)
+    emitByte(0x48) emitByte(0x83) emitByte(0xFA) emitByte(WideAlu.Or)  // cmp rdx, WideAlu.Or
+    let tryXor: i64 = x64Jcc(X64CcNe)
+    x64EmitAluBitLoop(0x09)                                            // or
+
+    patchRel32(tryXor, emitLen)
+    x64EmitAluBitLoop(0x31)                                            // xor
+    return start
+}
+
+// Zero 16-limb stack accumulator at [rbx + r8*8].
+fn x64EmitMulZeroAcc() -> i64 {
+    x64ZeroRax()                                               // xor eax, eax
+    emitByte(0x4D) emitByte(0x31) emitByte(0xC0)               // xor r8, r8
+    let loop: i64 = emitLen
+    emitByte(0x4A) emitByte(0x89) emitByte(0x04) emitByte(0xC3) // mov [rbx + r8*8], rax
+    emitByte(0x49) emitByte(0xFF) emitByte(0xC0)               // inc r8
+    emitByte(0x49) emitByte(0x83) emitByte(0xF8) emitByte(0x10) // cmp r8, 16
+    x64JccTo(X64CcLt, loop)                                    // jl loop
+    return 0
+}
+
+// Schoolbook inner step: [rbx + r10*8] += r14[r8] * r15[r9] with carry ripple.
+fn x64EmitMulStep() -> i64 {
+    emitByte(0x4B) emitByte(0x8B) emitByte(0x04) emitByte(0xC6) // mov rax, [r14 + r8*8]
+    emitByte(0x4B) emitByte(0xF7) emitByte(0x24) emitByte(0xCF) // mul qword [r15 + r9*8] -> rdx:rax
+    emitByte(0x4A) emitByte(0x01) emitByte(0x04) emitByte(0xD3) // add [rbx + r10*8], rax
+    emitByte(0x48) emitByte(0x83) emitByte(0xD2) emitByte(0x00) // adc rdx, 0
+    emitByte(0x49) emitByte(0xFF) emitByte(0xC2)               // inc r10
+    emitByte(0x49) emitByte(0x83) emitByte(0xFA) emitByte(0x10) // cmp r10, 16
+    let skip1: i64 = x64Jcc(X64CcGe)                           // jge done
+    emitByte(0x4A) emitByte(0x01) emitByte(0x14) emitByte(0xD3) // add [rbx + r10*8], rdx
+    let skip2: i64 = x64Jcc(X64CcAe)                           // jae done (no carry)
+
+    let cloop: i64 = emitLen
+    emitByte(0x49) emitByte(0xFF) emitByte(0xC2)               // inc r10
+    emitByte(0x49) emitByte(0x83) emitByte(0xFA) emitByte(0x10) // cmp r10, 16
+    let skip3: i64 = x64Jcc(X64CcGe)                           // jge done
+    emitByte(0x4A) emitByte(0x83) emitByte(0x04) emitByte(0xD3) emitByte(0x01) // add qword [rbx + r10*8], 1
+    x64JccTo(X64CcB, cloop)                                    // jb cloop (carry out)
+
+    let next: i64 = emitLen
+    patchRel32(skip1, next)
+    patchRel32(skip2, next)
+    patchRel32(skip3, next)
+    return 0
+}
+
+// 1024-bit schoolbook multiply: [rdi] *= [rsi] using a 128-byte stack accumulator in rbx.
+share fn x64EmitMul1024(copyOff: i64) -> i64 {
+    let start: i64 = emitLen
+    emitByte(0x53) emitByte(0x41) emitByte(0x56) emitByte(0x41) emitByte(0x57) // push rbx; push r14; push r15
+    x64SubRsp(128)
+    emitByte(0x49) emitByte(0x89) emitByte(0xFE)               // mov r14, rdi (dst/lhs)
+    emitByte(0x49) emitByte(0x89) emitByte(0xF7)               // mov r15, rsi (rhs)
+    emitByte(0x48) emitByte(0x89) emitByte(0xE3)               // mov rbx, rsp (acc)
+
+    x64EmitMulZeroAcc()
+
+    emitByte(0x4D) emitByte(0x31) emitByte(0xC0)               // xor r8, r8 (outer limb index)
+    let outer: i64 = emitLen
+    emitByte(0x49) emitByte(0x83) emitByte(0xF8) emitByte(0x10) // cmp r8, 16
+    let doneOuter: i64 = x64Jcc(X64CcGe)
+
+    emitByte(0x4D) emitByte(0x31) emitByte(0xC9)               // xor r9, r9 (inner limb index)
+    let inner: i64 = emitLen
+    emitByte(0x4D) emitByte(0x89) emitByte(0xC2)               // mov r10, r8
+    emitByte(0x4D) emitByte(0x01) emitByte(0xCA)               // add r10, r9 (dst limb = i + j)
+    emitByte(0x49) emitByte(0x83) emitByte(0xFA) emitByte(0x10) // cmp r10, 16
+    let doneInner: i64 = x64Jcc(X64CcGe)
+
+    x64EmitMulStep()
+    emitByte(0x49) emitByte(0xFF) emitByte(0xC1)               // inc r9
+    x64JmpTo(inner)
+
+    patchRel32(doneInner, emitLen)
+    emitByte(0x49) emitByte(0xFF) emitByte(0xC0)               // inc r8
+    x64JmpTo(outer)
+
+    patchRel32(doneOuter, emitLen)
+    emitByte(0x4C) emitByte(0x89) emitByte(0xF7)               // mov rdi, r14
+    emitByte(0x48) emitByte(0x89) emitByte(0xDE)               // mov rsi, rbx
+    x64CallLocal(copyOff)
+    x64AddRsp(128)
+    emitByte(0x41) emitByte(0x5F) emitByte(0x41) emitByte(0x5E) emitByte(0x5B) // pop r15; pop r14; pop rbx
+    x64Ret()
+    return start
+}
+
+// 1024-bit left shift by r8 limbs + cl bits (cl in 0..63), iterating high-to-low.
+fn x64EmitShiftLeft() -> i64 {
+    emitByte(0x49) emitByte(0xC7) emitByte(0xC1) emitU32(15)   // mov r9, 15
+    let loop: i64 = emitLen
+    emitByte(0x4D) emitByte(0x89) emitByte(0xCA)               // mov r10, r9
+    emitByte(0x4D) emitByte(0x29) emitByte(0xC2)               // sub r10, r8 (src limb)
+    let inBounds: i64 = x64Jcc(X64CcNs)
+    x64ZeroRax()
+    emitByte(0x4A) emitByte(0x89) emitByte(0x04) emitByte(0xCF) // mov [rdi + r9*8], rax
+    let next: i64 = x64Jmp()
+
+    patchRel32(inBounds, emitLen)
+    emitByte(0x4A) emitByte(0x8B) emitByte(0x04) emitByte(0xD7) // mov rax, [rdi + r10*8]
+    emitByte(0x48) emitByte(0x31) emitByte(0xF6)               // xor rsi, rsi
+    emitByte(0x4D) emitByte(0x85) emitByte(0xD2)               // test r10, r10
+    let noPrev: i64 = x64Jcc(X64CcEq)
+    emitByte(0x4A) emitByte(0x8B) emitByte(0x74) emitByte(0xD7) emitByte(0xF8) // mov rsi, [rdi + r10*8 - 8]
+    patchRel32(noPrev, emitLen)
+    emitByte(0x48) emitByte(0x0F) emitByte(0xA5) emitByte(0xF0) // shld rax, rsi, cl
+    emitByte(0x4A) emitByte(0x89) emitByte(0x04) emitByte(0xCF) // mov [rdi + r9*8], rax
+
+    patchRel32(next, emitLen)
+    emitByte(0x49) emitByte(0xFF) emitByte(0xC9)               // dec r9
+    x64JccTo(X64CcNs, loop)
+    x64Ret()
+    return 0
+}
+
+// 1024-bit right shift by r8 limbs + cl bits, sign-filling out-of-range limbs from r11.
+fn x64EmitShiftRight() -> i64 {
+    emitByte(0x4D) emitByte(0x31) emitByte(0xC9)               // xor r9, r9
+    let loop: i64 = emitLen
+    emitByte(0x4D) emitByte(0x89) emitByte(0xCA)               // mov r10, r9
+    emitByte(0x4D) emitByte(0x01) emitByte(0xC2)               // add r10, r8 (src limb)
+    emitByte(0x49) emitByte(0x83) emitByte(0xFA) emitByte(0x0F) // cmp r10, 15
+    let inBounds: i64 = x64Jcc(X64CcLe)
+    emitByte(0x4E) emitByte(0x89) emitByte(0x1C) emitByte(0xCF) // mov [rdi + r9*8], r11
+    let next: i64 = x64Jmp()
+
+    patchRel32(inBounds, emitLen)
+    emitByte(0x4A) emitByte(0x8B) emitByte(0x04) emitByte(0xD7) // mov rax, [rdi + r10*8]
+    emitByte(0x4C) emitByte(0x89) emitByte(0xDE)               // mov rsi, r11
+    emitByte(0x49) emitByte(0x83) emitByte(0xFA) emitByte(0x0F) // cmp r10, 15
+    let noNext: i64 = x64Jcc(X64CcEq)
+    emitByte(0x4A) emitByte(0x8B) emitByte(0x74) emitByte(0xD7) emitByte(0x08) // mov rsi, [rdi + r10*8 + 8]
+    patchRel32(noNext, emitLen)
+    emitByte(0x48) emitByte(0x0F) emitByte(0xAD) emitByte(0xF0) // shrd rax, rsi, cl
+    emitByte(0x4A) emitByte(0x89) emitByte(0x04) emitByte(0xCF) // mov [rdi + r9*8], rax
+
+    patchRel32(next, emitLen)
+    emitByte(0x49) emitByte(0xFF) emitByte(0xC1)               // inc r9
+    emitByte(0x49) emitByte(0x83) emitByte(0xF9) emitByte(0x10) // cmp r9, 16
+    x64JccTo(X64CcLt, loop)
+    return 0
+}
+
+// 1024-bit shift entrypoint: [rdi] shifted by rsi bits (rdx selects left / signed / unsigned right).
+share fn x64EmitShift1024() -> i64 {
+    let start: i64 = emitLen
+    emitByte(0x48) emitByte(0x81) emitByte(0xE6) emitU32(1023) // and rsi, 1023
+    let done: i64 = x64Jcc(X64CcEq)
+    emitByte(0x49) emitByte(0x89) emitByte(0xF0)               // mov r8, rsi
+    emitByte(0x49) emitByte(0xC1) emitByte(0xE8) emitByte(0x06) // shr r8, 6 (limb count)
+    emitByte(0x48) emitByte(0x89) emitByte(0xF1)               // mov rcx, rsi
+    emitByte(0x48) emitByte(0x83) emitByte(0xE1) emitByte(0x3F) // and rcx, 63 (bit offset)
+
+    emitByte(0x4D) emitByte(0x31) emitByte(0xDB)               // xor r11, r11 (fill = 0)
+    emitByte(0x48) emitByte(0x83) emitByte(0xFA) emitByte(WideShift.RightSigned) // cmp rdx, RightSigned
+    let skipFill: i64 = x64Jcc(X64CcNe)
+    emitByte(0x4C) emitByte(0x8B) emitByte(0x5F) emitByte(0x78) // mov r11, [rdi + 120] (top limb)
+    emitByte(0x49) emitByte(0xC1) emitByte(0xFB) emitByte(0x3F) // sar r11, 63 (sign mask)
+    patchRel32(skipFill, emitLen)
+
+    emitByte(0x48) emitByte(0x85) emitByte(0xD2)               // test rdx, rdx
+    let right: i64 = x64Jcc(X64CcNe)
+    x64EmitShiftLeft()
+
+    patchRel32(right, emitLen)
+    x64EmitShiftRight()
+
+    patchRel32(done, emitLen)
+    x64Ret()
+    return start
+}
+
+// 1024-bit three-way compare ([rdi] vs [rsi], rdx != 0 for signed) returning -1 / 0 / +1 in rax.
+share fn x64EmitCmp1024() -> i64 {
+    let start: i64 = emitLen
+    emitByte(0x48) emitByte(0x8B) emitByte(0x47) emitByte(0x78) // mov rax, [rdi + 120]
+    emitByte(0x48) emitByte(0x3B) emitByte(0x46) emitByte(0x78) // cmp rax, [rsi + 120]
+    let eqTop: i64 = x64Jcc(X64CcEq)
+    emitByte(0x48) emitByte(0x85) emitByte(0xD2)               // test rdx, rdx
+    let sgnTop: i64 = x64Jcc(X64CcNe)
+    emitByte(0x48) emitByte(0x3B) emitByte(0x46) emitByte(0x78) // cmp rax, [rsi + 120] (unsigned)
+    let lt1: i64 = x64Jcc(X64CcB)
+    let gt1: i64 = x64Jmp()
+    patchRel32(sgnTop, emitLen)
+    emitByte(0x48) emitByte(0x3B) emitByte(0x46) emitByte(0x78) // cmp rax, [rsi + 120] (signed)
+    let lt2: i64 = x64Jcc(X64CcLt)
+    let gt2: i64 = x64Jmp()
+
+    patchRel32(eqTop, emitLen)
+    emitByte(0x49) emitByte(0xC7) emitByte(0xC0) emitU32(14)   // mov r8, 14 (remaining limbs 14..0)
+    let loop: i64 = emitLen
+    emitByte(0x4A) emitByte(0x8B) emitByte(0x04) emitByte(0xC7) // mov rax, [rdi + r8*8]
+    emitByte(0x4A) emitByte(0x3B) emitByte(0x04) emitByte(0xC6) // cmp rax, [rsi + r8*8]
+    let lt3: i64 = x64Jcc(X64CcB)
+    let gt3: i64 = x64Jcc(X64CcA)
+    emitByte(0x49) emitByte(0xFF) emitByte(0xC8)               // dec r8
+    x64JccTo(X64CcNs, loop)
+    x64ZeroRax()
+    x64Ret()
+
+    let less: i64 = emitLen
+    patchRel32(lt1, less) patchRel32(lt2, less) patchRel32(lt3, less)
+    x64MovRaxImm32(-1)
+    x64Ret()
+
+    let more: i64 = emitLen
+    patchRel32(gt1, more) patchRel32(gt2, more) patchRel32(gt3, more)
+    x64MovRaxImm32(1)
+    x64Ret()
+    return start
+}
+
+// Return 1 in rax if any of the 16 limbs at [rdi] is non-zero, else 0.
+share fn x64EmitTruthy1024() -> i64 {
+    let start: i64 = emitLen
+    x64ZeroRax()
+    emitByte(0x4D) emitByte(0x31) emitByte(0xC0)               // xor r8, r8
+    let loop: i64 = emitLen
+    emitByte(0x4A) emitByte(0x0B) emitByte(0x04) emitByte(0xC7) // or rax, [rdi + r8*8]
+    emitByte(0x49) emitByte(0xFF) emitByte(0xC0)               // inc r8
+    emitByte(0x49) emitByte(0x83) emitByte(0xF8) emitByte(0x10) // cmp r8, 16
+    x64JccTo(X64CcLt, loop)
+    x64TestRax()
+    x64SetccAl(X64SetNe)
+    x64Ret()
+    return start
+}

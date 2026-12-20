@@ -1,0 +1,227 @@
+summon ./state
+
+fn ssaBinOp(tok: i64) -> i64 {
+    when tok {
+        Tok.Plus    => { return SsaOp.Add }
+        Tok.Minus   => { return SsaOp.Sub }
+        Tok.Star    => { return SsaOp.Mul }
+        Tok.Slash   => { return SsaOp.Div }
+        Tok.Percent => { return SsaOp.Mod }
+        Tok.Amp     => { return SsaOp.And }
+        Tok.Pipe    => { return SsaOp.Or }
+        Tok.Caret   => { return SsaOp.Xor }
+        Tok.Shl     => { return SsaOp.Shl }
+        Tok.Shr     => { return SsaOp.Shr }
+        _           => { return SsaOp.Cmp }
+    }
+}
+
+fn lowerIfExpr(node: AstNode) -> i64 {
+    let cond: i64 = lowerExpr(astGet(node, AstA))
+    let cur: i64 = ssaCurBlk
+    let tb: i64 = ssaNewBlk(cur, -1)
+    let eb: i64 = ssaNewBlk(cur, -1)
+    set64(blkSucc0 + cur * 8, tb)
+    set64(blkSucc1 + cur * 8, eb)
+    ssaEmit(SsaOp.Br, cond, tb, eb, TyU0)
+
+    ssaCurBlk = tb
+    let tv: i64 = lowerExpr(astGet(node, AstB))
+    let tbEnd: i64 = ssaCurBlk
+
+    ssaCurBlk = eb
+    let ev: i64 = lowerExpr(astGet(node, AstC))
+    let ebEnd: i64 = ssaCurBlk
+
+    let merge: i64 = ssaNewBlk(tbEnd, ebEnd)
+    set64(blkSucc0 + tbEnd * 8, merge)
+    ssaEmitIn(tbEnd, SsaOp.Jmp, merge, -1, 0, TyU0)
+    set64(blkSucc0 + ebEnd * 8, merge)
+    ssaEmitIn(ebEnd, SsaOp.Jmp, merge, -1, 0, TyU0)
+    ssaCurBlk = merge
+    return ssaEmitIn(merge, SsaOp.Phi, tv, ev, 0, TyI64)
+}
+
+fn lowerCallExpr(node: AstNode) -> i64 {
+    mut a0: i64 = -1
+    mut a1: i64 = -1
+    mut arg: AstNode = astGet(node, AstA)
+    mut idx: i64 = 0
+    while arg != 0 {
+        let val: i64 = lowerExpr(arg)
+        if idx == 0 { a0 = val }
+        else if idx == 1 { a1 = val }
+        idx += 1
+        arg = astGet(arg, AstNext)
+    }
+    return ssaEmit(SsaOp.Call, a0, a1, astGet(node, AstExtra), astGet(node, AstType))
+}
+
+share fn lowerExpr(node: AstNode) -> i64 {
+    if node == 0 or ssaOverflow { return ssaEmit(SsaOp.Const, -1, -1, 0, TyI64) }
+    let kind: i64 = astGet(node, AstKind)
+    if kind == Ast.Int { return ssaEmit(SsaOp.Const, -1, -1, astGet(node, AstVal), astGet(node, AstType)) }
+    if kind == Ast.Str { return ssaEmit(SsaOp.Const, -1, -1, astGet(node, AstNameLen), TyI64) }
+    if kind == Ast.Var {
+        let vid: i64 = ssaInternVar(astGet(node, AstName), astGet(node, AstNameLen))
+        return braunRead(vid, ssaCurBlk)
+    }
+    if kind == Ast.Unary {
+        let val: i64 = lowerExpr(astGet(node, AstA))
+        let zero: i64 = ssaEmit(SsaOp.Const, -1, -1, 0, TyI64)
+        if astGet(node, AstOp) == Tok.Minus { return ssaEmit(SsaOp.Sub, zero, val, 0, TyI64) }
+        return ssaEmit(SsaOp.Cmp, val, zero, Tok.Eq, TyBool)
+    }
+    if kind == Ast.Bin {
+        let lhs: i64 = lowerExpr(astGet(node, AstA))
+        let rhs: i64 = lowerExpr(astGet(node, AstB))
+        let tok: i64 = astGet(node, AstOp)
+        return ssaEmit(ssaBinOp(tok), lhs, rhs, tok, TyI64)
+    }
+    if kind == Ast.IfExpr { return lowerIfExpr(node) }
+    if kind == Ast.Call   { return lowerCallExpr(node) }
+    return ssaEmit(SsaOp.Const, -1, -1, 0, TyI64)
+}
+
+fn lowerIfStmt(node: AstNode) -> i64 {
+    let cond: i64 = lowerExpr(astGet(node, AstA))
+    let cur: i64 = ssaCurBlk
+    let tb: i64 = ssaNewBlk(cur, -1)
+    let eb: i64 = ssaNewBlk(cur, -1)
+    set64(blkSucc0 + cur * 8, tb)
+    set64(blkSucc1 + cur * 8, eb)
+    ssaEmit(SsaOp.Br, cond, tb, eb, TyU0)
+
+    ssaCurBlk = tb
+    lowerStmt(astGet(node, AstB))
+    let tbEnd: i64 = ssaCurBlk
+    let tbOpen: bool = get64(blkTerm + tbEnd * 8) == 0
+
+    ssaCurBlk = eb
+    if astGet(node, AstC) != 0 { lowerStmt(astGet(node, AstC)) }
+    let ebEnd: i64 = ssaCurBlk
+    let ebOpen: bool = get64(blkTerm + ebEnd * 8) == 0
+
+    if tbOpen and ebOpen {
+        let merge: i64 = ssaNewBlk(tbEnd, ebEnd)
+        set64(blkSucc0 + tbEnd * 8, merge)
+        ssaEmitIn(tbEnd, SsaOp.Jmp, merge, -1, 0, TyU0)
+        set64(blkSucc0 + ebEnd * 8, merge)
+        ssaEmitIn(ebEnd, SsaOp.Jmp, merge, -1, 0, TyU0)
+        ssaCurBlk = merge
+    } else if tbOpen {
+        let merge: i64 = ssaNewBlk(tbEnd, -1)
+        set64(blkSucc0 + tbEnd * 8, merge)
+        ssaEmitIn(tbEnd, SsaOp.Jmp, merge, -1, 0, TyU0)
+        ssaCurBlk = merge
+    } else if ebOpen {
+        let merge: i64 = ssaNewBlk(ebEnd, -1)
+        set64(blkSucc0 + ebEnd * 8, merge)
+        ssaEmitIn(ebEnd, SsaOp.Jmp, merge, -1, 0, TyU0)
+        ssaCurBlk = merge
+    }
+    return 0
+}
+
+fn lowerWhileStmt(node: AstNode) -> i64 {
+    let pre: i64 = ssaCurBlk
+    let hdr: i64 = ssaNewBlk(pre, -1)
+    set64(blkSealed + hdr * 8, 0)
+    set64(blkSucc0 + pre * 8, hdr)
+    ssaEmitIn(pre, SsaOp.Jmp, hdr, -1, 0, TyU0)
+
+    let body: i64 = ssaNewBlk(hdr, -1)
+    let exit: i64 = ssaNewBlk(hdr, -1)
+    set64(blkSealed + exit * 8, 0)
+
+    ssaCurBlk = hdr
+    let cond: i64 = lowerExpr(astGet(node, AstA))
+    set64(blkSucc0 + hdr * 8, body)
+    set64(blkSucc1 + hdr * 8, exit)
+    ssaEmit(SsaOp.Br, cond, body, exit, TyU0)
+
+    if ssaLoopDepth < 64 {
+        set64(ssaLoopHdr + ssaLoopDepth * 8, hdr)
+        set64(ssaLoopExit + ssaLoopDepth * 8, exit)
+        ssaLoopDepth += 1
+        ssaCurBlk = body
+        lowerStmt(astGet(node, AstB))
+        let bend: i64 = ssaCurBlk
+        if get64(blkTerm + bend * 8) == 0 {
+            set64(blkSucc0 + bend * 8, hdr)
+            if get64(blkPred1 + hdr * 8) < 0 { set64(blkPred1 + hdr * 8, bend) }
+            ssaEmitIn(bend, SsaOp.Jmp, hdr, -1, 0, TyU0)
+        }
+        ssaLoopDepth -= 1
+    }
+    ssaSealBlk(hdr)
+    ssaSealBlk(exit)
+    ssaCurBlk = exit
+    return 0
+}
+
+fn lowerLoopJump(targetTable: Ptr) -> i64 {
+    if ssaLoopDepth <= 0 { return 0 }
+    let target: i64 = get64(targetTable + (ssaLoopDepth - 1) * 8)
+    set64(blkSucc0 + ssaCurBlk * 8, target)
+    if get64(blkPred1 + target * 8) < 0 { set64(blkPred1 + target * 8, ssaCurBlk) }
+    ssaEmit(SsaOp.Jmp, target, -1, 0, TyU0)
+    return 0
+}
+
+share fn lowerStmt(node: AstNode) -> i64 {
+    if node == 0 or ssaOverflow or get64(blkTerm + ssaCurBlk * 8) != 0 { return 0 }
+    let kind: i64 = astGet(node, AstKind)
+    if kind == Ast.Block {
+        mut stmt: AstNode = astGet(node, AstA)
+        while stmt != 0 and not ssaOverflow {
+            if get64(blkTerm + ssaCurBlk * 8) != 0 { break }
+            lowerStmt(stmt)
+            stmt = astGet(stmt, AstNext)
+        }
+        return 0
+    }
+    if kind == Ast.Let or kind == Ast.Assign {
+        let val: i64 = lowerExpr(astGet(node, AstA))
+        let vid: i64 = ssaInternVar(astGet(node, AstName), astGet(node, AstNameLen))
+        braunWrite(vid, ssaCurBlk, val)
+        return 0
+    }
+    if kind == Ast.Ret {
+        ssaEmit(SsaOp.Ret, lowerExpr(astGet(node, AstA)), -1, 0, TyI64)
+        return 0
+    }
+    if kind == Ast.If       { return lowerIfStmt(node) }
+    if kind == Ast.While    { return lowerWhileStmt(node) }
+    if kind == Ast.Break    { return lowerLoopJump(ssaLoopExit) }
+    if kind == Ast.Cont     { return lowerLoopJump(ssaLoopHdr) }
+    if kind == Ast.ExprStmt { lowerExpr(astGet(node, AstA)) }
+    return 0
+}
+
+share fn lowerFn(fnNode: AstNode) -> i64 {
+    ssaResetFn()
+    let entry: i64 = ssaNewBlk(-1, -1)
+    ssaCurBlk = entry
+
+    mut param: AstNode = astGet(fnNode, AstB)
+    mut idx: i64 = 0
+    while param != 0 {
+        let pval: i64 = ssaEmit(SsaOp.Param, -1, -1, idx, astGet(param, AstType))
+        let vid: i64 = ssaInternVar(astGet(param, AstName), astGet(param, AstNameLen))
+        braunWrite(vid, entry, pval)
+        idx += 1
+        param = astGet(param, AstNext)
+    }
+
+    lowerStmt(astGet(fnNode, AstA))
+    for bi of 0..blkCount {
+        if get64(blkTerm + bi * 8) == 0 {
+            let zero: i64 = ssaEmitIn(bi, SsaOp.Const, -1, -1, 0, TyI64)
+            ssaEmitIn(bi, SsaOp.Ret, zero, -1, 0, TyI64)
+        }
+    }
+    ssaPrevVars = ssaVarCount
+    ssaPrevBlks = blkCount
+    return 0
+}

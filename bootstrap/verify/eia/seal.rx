@@ -1,0 +1,160 @@
+// whole-artifact BLAKE3-256 container sealer, verifier, and W128 footer refresher
+
+summon {
+    ./format
+    ./codesig
+    ./locate
+    verify/w128/elf
+}
+
+fn eiaSignedLimit(img: i64, sz: i64, contKind: i64) -> i64 {
+    if contKind == CONT_ELF64 and sz >= 128 and mem_eq(img + sz - 128, "CRUXW128", 8) {
+        return sz - 128
+    }
+    if contKind == CONT_MACHO64 {
+        let pair: i64 = mem_alloc(16)
+        if machoFindCodesig(img, sz, pair) {
+            return get64(pair + 0)
+        }
+    }
+    return sz
+}
+
+fn eiaComputeSeal(img: i64, lim: i64, eiaOff: i64, out32: i64) -> bool {
+    let scratch: i64 = extent_new(lim + 65536)
+    if scratch == 0 { return false }
+    let prev: i64 = extent_push_active(scratch)
+    after {
+        extent_pop_active(prev)
+        extent_free(scratch)
+    }
+    let tmp: i64 = mem_alloc(lim)
+    mem_copy(tmp, img, lim)
+    mem_zero(tmp + eiaOff + HeaderSeal, 32)
+    blake3_hash(tmp, lim, out32)
+    return true
+}
+
+share fn eiaSealContainer(img: i64, sz: i64) -> i64 {
+    let info: i64 = mem_alloc(40)
+    let rc: i64 = eiaFindInContainer(img, sz, info)
+    if rc != EIA_OK { return rc }
+    let kind: i64 = get64(info + 0)
+    let eoff: i64 = get64(info + 8)
+    let elen: i64 = get64(info + 16)
+    let coff: i64 = get64(info + 24)
+    let clen: i64 = get64(info + 32)
+    if elen < HeaderBytes { return EIA_ERR_BAD_MAGIC }
+    if not mem_eq(img + eoff + HeaderMagic, "UEIA", 4) { return EIA_ERR_BAD_MAGIC }
+    if not mem_eq(img + eoff + HeaderSealTag, "EIAWH0LE", 8) { return EIA_ERR_BAD_MAGIC }
+    let total: i64 = get32(img + eoff + HeaderTotal)
+    if total < HeaderBytes or total > elen { return EIA_ERR_BAD_FORMAT }
+
+    set64(img + eoff + HeaderCodeOffset, coff)
+    set64(img + eoff + HeaderCodeSize, clen)
+    sealTables(img + eoff, total - HeaderBytes)
+
+    let lim: i64 = eiaSignedLimit(img, sz, kind)
+    if eoff + HeaderBytes > lim { return EIA_ERR_BAD_FORMAT }
+    if not eiaComputeSeal(img, lim, eoff, img + eoff + HeaderSeal) { return EIA_ERR_IO }
+
+    if kind == CONT_MACHO64 {
+        if not machoResignSha256(img, sz) { return EIA_ERR_SEAL }
+    }
+    return EIA_OK
+}
+
+share fn eiaVerifyContainer(img: i64, sz: i64) -> i64 {
+    let info: i64 = mem_alloc(40)
+    let rc: i64 = eiaFindInContainer(img, sz, info)
+    if rc != EIA_OK { return rc }
+    let kind: i64 = get64(info + 0)
+    let eoff: i64 = get64(info + 8)
+    let elen: i64 = get64(info + 16)
+    if elen < HeaderBytes { return EIA_ERR_BAD_MAGIC }
+    let eh: i64 = img + eoff
+    if not mem_eq(eh + HeaderMagic, "UEIA", 4) { return EIA_ERR_BAD_MAGIC }
+    if get16(eh + HeaderMajor) != 1 or get16(eh + HeaderMinor) != 0 { return EIA_ERR_MAJOR }
+    if (get32(eh + HeaderFlags) & FlagSealed) == 0 { return EIA_ERR_SEAL }
+    if not mem_eq(eh + HeaderSealTag, "EIAWH0LE", 8) { return EIA_ERR_BAD_MAGIC }
+    for ri of HeaderReserved..HeaderBytes {
+        if get8(eh + ri) != 0 { return EIA_ERR_BAD_FORMAT }
+    }
+    let total: i64 = get32(eh + HeaderTotal)
+    let scnt: i64 = get32(eh + HeaderSymbols)
+    let tcnt: i64 = get32(eh + HeaderFields)
+    let hcnt: i64 = get32(eh + HeaderHoles)
+    let tabSz: i64 = contractTableSize(scnt, tcnt, hcnt)
+    if total != HeaderBytes + tabSz or total > elen { return EIA_ERR_BAD_FORMAT }
+
+    let tb3: i64 = mem_alloc(32)
+    blake3_hash(eh + HeaderBytes, tabSz, tb3)
+    if not mem_eq(tb3, eh + HeaderTableHash, 32) { return EIA_ERR_SEAL }
+
+    let lim: i64 = eiaSignedLimit(img, sz, kind)
+    if eoff + total > lim { return EIA_ERR_BAD_FORMAT }
+    let seal: i64 = mem_alloc(32)
+    if not eiaComputeSeal(img, lim, eoff, seal) { return EIA_ERR_IO }
+    if not mem_eq(seal, eh + HeaderSeal, 32) { return EIA_ERR_SEAL }
+
+    if kind == CONT_ELF64 and sz >= 128 and mem_eq(img + sz - 128, "CRUXW128", 8) {
+        if w128VerifyElfBuf(img, sz) != W128_OK { return EIA_ERR_SEAL }
+    }
+    if kind == CONT_MACHO64 {
+        if not machoVerifyCodesig(img, sz) { return EIA_ERR_SEAL }
+    }
+    return EIA_OK
+}
+
+share fn eiaRefreshElfW64(img: i64, sz: i64) -> i64 {
+    if sz < 192 or get8(img + 4) != 2 or not mem_eq(img + sz - 128, "CRUXW128", 8) { return 0 }
+    let f: i64 = img + sz - 128
+    let codeLen: i64 = get32(f + 20)
+    let textOff: i64 = get32(f + 28)
+    let shoff: i64 = get64(img + 40)
+    let shent: i64 = get16(img + 58)
+    let shnum: i64 = get16(img + 60)
+    if shoff <= 0 or shent < 64 or shnum <= 0 or shoff + shnum * shent > sz - 128 { return 0 }
+    let h32: i64 = mem_alloc(32)
+    for si of 0..shnum {
+        let sh: i64 = img + shoff + si * shent
+        if get32(sh + 4) == SHT_CRUX_W64 {
+            let woff: i64 = get64(sh + 24)
+            let wsz: i64 = get64(sh + 32)
+            if woff > 0 and wsz > 0 and (wsz & 63) == 0 and woff + wsz <= sz - 128 {
+                let wcnt: i64 = wsz / W64_SIZE
+                for bi of 0..wcnt {
+                    let b: i64 = img + woff + bi * W64_SIZE
+                    let coff: i64 = get32(b + 4)
+                    let clen: i64 = get16(b + 8)
+                    if coff >= 0 and clen >= 0 and coff + clen <= codeLen {
+                        blake3_hash(img + textOff + coff, clen, h32)
+                        set64(b + 40, get64(h32))
+                        set64(b + 48, get64(h32 + 8))
+                    }
+                }
+            }
+            break
+        }
+    }
+    return 0
+}
+
+share fn eiaRefreshElfW128(img: i64, sz: i64) -> i64 {
+    if sz < 128 or not mem_eq(img + sz - 128, "CRUXW128", 8) { return 0 }
+    let f: i64 = img + sz - 128
+    let eclass: i64 = get8(img + 4)
+    mut hdrSz: i64 = 64
+    if eclass == 2 {
+        hdrSz = 64 + get16(img + 56) * get16(img + 54)
+    } else {
+        hdrSz = 52 + get16(img + 44) * get16(img + 42)
+    }
+    let codeLen: i64 = get32(f + 20)
+    let roLen: i64 = get32(f + 24)
+    let textOff: i64 = get32(f + 28)
+    blake3_hash(img + textOff, codeLen, f + 32)
+    blake3_hash(img + hdrSz, roLen, f + 64)
+    blake3_hash(img, sz - 128, f + 96)
+    return 0
+}

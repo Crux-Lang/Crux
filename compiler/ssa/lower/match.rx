@@ -1,0 +1,179 @@
+summon ./state
+summon ./wide
+
+const OptPayloadOff: i64 = 8
+
+share fn lowerPatCond(tree: Ptr, pat: CstNode, scrutVal: SsaRef, scrutTy: TypeId) -> SsaRef {
+    let tokens: Ptr = cstTokens(tree)
+    let kind: i64 = cstKind(tree, pat)
+    let tok: TokenId = cstTok(tree, pat)
+
+    if kind == NodePatWild { return emitConstBool(true) }
+
+    if kind == NodePatIdent {
+        let name: InternId = streamVal(tokens, tok)
+        let base: TypeId = stripSecType(scrutTy)
+        if typeKind(base) == KindEnum {
+            let varId: i64 = findVariant(typeP1(base), name)
+            if varId >= 0 { return emitCmp(OpEq, scrutVal, emitConstI64(varDiscr(varId))) }
+        }
+        let globId: GlobalId = findGlobal(name)
+        if globId >= 0 and not globalIsMut(globId) {
+            return emitCmp(OpEq, scrutVal, emitConstI64(globalVal(globId)))
+        }
+        let slot: SsaRef = emitAlloca(8)
+        emitStore64(slot, scrutVal)
+        addLowerLocal(name, slot, scrutTy)
+        return emitConstBool(true)
+    }
+
+    if kind == NodePatLit {
+        let tk: i64 = streamKind(tokens, tok)
+        if tk == TokNone {
+            let tag: SsaRef = emitLoad64(scrutVal)
+            return emitCmp(OpEq, tag, emitConstI64(0))
+        }
+        mut val: i64 = streamVal(tokens, tok)
+        if tk == TokTrue { val = 1 }
+        else if tk == TokFalse { val = 0 }
+        else if (cstFlags(tree, pat) & CstFlagMut) != 0 and cstFirst(tree, pat) != 0 {
+            val = -streamVal(tokens, cstTok(tree, cstFirst(tree, pat)))
+        }
+        return emitCmp(OpEq, scrutVal, emitConstI64(val))
+    }
+
+    if kind == NodePatRange {
+        let lo: SsaRef = emitConstI64(streamVal(tokens, cstTok(tree, cstNthChild(tree, pat, 0))))
+        let hi: SsaRef = emitConstI64(streamVal(tokens, cstTok(tree, cstNthChild(tree, pat, 1))))
+        let aboveLo: SsaRef = emitCmp(OpSGe, scrutVal, lo)
+        let hiOp: i64 = if (cstFlags(tree, pat) & CstFlagInclusive) != 0 { OpSLe } else { OpSLt }
+        let belowHi: SsaRef = emitCmp(hiOp, scrutVal, hi)
+        return emitBinop(OpAnd, SecFlagNone, TyBool, aboveLo, belowHi)
+    }
+
+    if kind == NodePatOr {
+        mut child: CstNode = cstFirst(tree, pat)
+        mut acc: SsaRef = lowerPatCond(tree, child, scrutVal, scrutTy)
+        child = cstNext(tree, child)
+        while child != 0 {
+            let nextCond: SsaRef = lowerPatCond(tree, child, scrutVal, scrutTy)
+            acc = emitBinop(OpOr, SecFlagNone, TyBool, acc, nextCond)
+            child = cstNext(tree, child)
+        }
+        return acc
+    }
+
+    if kind == NodePatTuple {
+        let base: TypeId = stripSecType(scrutTy)
+        let count: i64 = cstChildCount(tree, pat)
+        mut acc: SsaRef = emitConstBool(true)
+        for pi of 0..count {
+            let subPat: CstNode = cstNthChild(tree, pat, pi)
+            let elemVal: SsaRef = emitLoad64(emitAddOffset(scrutVal, pi * 8))
+            let elemTy: TypeId = if typeKind(base) == KindTuple and
+                pi < typeExtraLen(base) { typeExtraAt(base, pi) } else { TyI64 }
+            let subCond: SsaRef = lowerPatCond(tree, subPat, elemVal, elemTy)
+            acc = emitBinop(OpAnd, SecFlagNone, TyBool, acc, subCond)
+        }
+        return acc
+    }
+
+    if kind == NodePatEnum {
+        let first: CstNode = cstFirst(tree, pat)
+        let firstName: InternId = streamVal(tokens, cstTok(tree, first))
+        if firstName == IdSome {
+            let tag: SsaRef = emitLoad64(scrutVal)
+            let bindNode: CstNode = cstNext(tree, first)
+            if bindNode != 0 and cstKind(tree, bindNode) == NodePatIdent {
+                let base: TypeId = stripSecType(scrutTy)
+                let innerTy: TypeId = if typeKind(base) == KindOpt { typeP1(base) } else { TyI64 }
+                let payloadAddr: SsaRef = emitAddOffset(scrutVal, OptPayloadOff)
+                let inner: SsaRef = if isInlineAggregate(innerTy) or isWideType(innerTy) {
+                    payloadAddr
+                } else {
+                    emitLoad64(payloadAddr)
+                }
+                let slot: SsaRef = emitAlloca(8)
+                emitStore64(slot, inner)
+                addLowerLocal(streamVal(tokens, cstTok(tree, bindNode)), slot, innerTy)
+            }
+            return emitCmp(OpNe, tag, emitConstI64(0))
+        }
+        let enumId: EnumId = findEnum(firstName)
+        let varNode: CstNode = cstNext(tree, first)
+        if enumId >= 0 and varNode != 0 {
+            let varId: i64 = findVariant(enumId, streamVal(tokens, cstTok(tree, varNode)))
+            if varId >= 0 {
+                let discr: SsaRef = emitConstI64(varDiscr(varId))
+                let firstBind: CstNode = cstNext(tree, varNode)
+                if firstBind != 0 {
+                    let tag: SsaRef = emitLoad64(scrutVal)
+                    mut bnode: CstNode = firstBind
+                    mut bi: i64 = 0
+                    while bnode != 0 {
+                        if cstKind(tree, bnode) == NodePatIdent {
+                            let pval: SsaRef = emitLoad64(emitAddOffset(scrutVal, (1 + bi) * 8))
+                            let slot: SsaRef = emitAlloca(8)
+                            emitStore64(slot, pval)
+                            addLowerLocal(streamVal(tokens, cstTok(tree, bnode)), slot, TyI64)
+                        }
+                        bi += 1
+                        bnode = cstNext(tree, bnode)
+                    }
+                    return emitCmp(OpEq, tag, discr)
+                }
+                return emitCmp(OpEq, scrutVal, discr)
+            }
+        }
+    }
+    return emitConstBool(false)
+}
+
+share fn lowerWhenExpr(tree: Ptr, node: CstNode) -> SsaRef {
+    let scrutVal: SsaRef = lowerExpr(tree, cstNthChild(tree, node, 0))
+    let scrutTy: TypeId = lowerLastType
+    let resSlot: SsaRef = emitAlloca(8)
+    let doneBlk: BlockId = newIrBlock()
+    mut resTy: TypeId = TyI64
+
+    mut arm: CstNode = cstNext(tree, cstFirst(tree, node))
+    while arm != 0 {
+        if cstKind(tree, arm) == NodeWhenArm {
+            let savedLocs: i64 = lowerLocalCount
+            let pat: CstNode = cstNthChild(tree, arm, 0)
+            let count: i64 = cstChildCount(tree, arm)
+
+            mut cond: SsaRef = lowerPatCond(tree, pat, scrutVal, scrutTy)
+            if count >= 3 {
+                let guardCond: SsaRef = lowerExpr(tree, cstNthChild(tree, arm, 1))
+                cond = emitBinop(OpAnd, SecFlagNone, TyBool, cond, guardCond)
+            }
+
+            let bodyBlk: BlockId = newIrBlock()
+            let nextBlk: BlockId = newIrBlock()
+            emitBranch(cond, bodyBlk, nextBlk)
+
+            setIrBlock(bodyBlk)
+            let bodyNode: CstNode = cstNthChild(tree, arm, count - 1)
+            let bodyVal: SsaRef = if cstKind(tree, bodyNode) == NodeBlock {
+                lowerBlock(tree, bodyNode)
+            } else {
+                lowerExpr(tree, bodyNode)
+            }
+            resTy = lowerLastType
+            if not blockIsTerminated(irCurBlk) {
+                if not isNoneRef(bodyVal) { emitStore64(resSlot, bodyVal) }
+                emitJump(doneBlk)
+            }
+
+            lowerLocalCount = savedLocs
+            setIrBlock(nextBlk)
+        }
+        arm = cstNext(tree, arm)
+    }
+
+    if not blockIsTerminated(irCurBlk) { emitJump(doneBlk) }
+    setIrBlock(doneBlk)
+    lowerLastType = resTy
+    return emitLoad64Typed(resSlot, resTy, SecFlagNone)
+}

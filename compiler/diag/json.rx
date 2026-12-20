@@ -1,0 +1,88 @@
+// Machine-readable JSONL diagnostic serializer (`crux.diag.v1` schema).
+
+summon ./text
+
+const JsonOutCap: ByteLen = 65536
+
+fn putJsonEscaped(ptr: Ptr, len: ByteLen) {
+    let digits: Ptr = "0123456789abcdef"
+    if ptr == 0 or len <= 0 { return }
+    for i of 0..len {
+        let ch: i64 = get8(ptr + i)
+        if ch == '"' {
+            diagPutChar('\\')
+            diagPutChar('"')
+        } else if ch == '\\' {
+            diagPutChar('\\')
+            diagPutChar('\\')
+        } else if ch == '\n' {
+            diagPutChar('\\')
+            diagPutChar('n')
+        } else if ch == '\r' {
+            diagPutChar('\\')
+            diagPutChar('r')
+        } else if ch == '\t' {
+            diagPutChar('\\')
+            diagPutChar('t')
+        } else if ch < 32 {
+            diagPutStr("\\u00")
+            diagPutChar(get8(digits + ((ch >> 4) & 15)))
+            diagPutChar(get8(digits + (ch & 15)))
+        } else {
+            diagPutChar(ch)
+        }
+    }
+}
+
+fn appendOneJson(idx: i64) {
+    let rec: DiagRecord = diagAt(idx)
+    let file: i64       = spanFile(rec.span)
+    let loc: DiagLoc    = resolveDiagLoc(file, spanOffset(rec.span))
+    let name: Ptr       = diagFileName(file)
+
+    diagPutChar('{')
+    diagPutStr("\"schema\":\"crux.diag.v1\",\"severity\":\"")
+    when rec.severity {
+        DiagSeverity.Warning => { diagPutStr("warning") }
+        _                    => { diagPutStr("error") }
+    }
+    let label: Ptr = diagFriendlyLabel(rec.code)
+    diagPutStr("\",\"code\":\"")
+    putJsonEscaped(rec.code, str_len(rec.code))
+    diagPutStr("\",\"category\":\"")
+    putJsonEscaped(label, str_len(label))
+    diagPutStr("\",\"exit_code\":")
+    diagPutInt(rec.exitCode)
+    diagPutStr(",\"file\":\"")
+    putJsonEscaped(name, str_len(name))
+    diagPutStr("\",\"line\":")
+    diagPutInt(loc.line)
+    diagPutStr(",\"col\":")
+    diagPutInt(loc.col)
+    diagPutStr(",\"span_len\":")
+    diagPutInt(spanLen(rec.span))
+    diagPutStr(",\"message\":\"")
+    putJsonEscaped(rec.message, str_len(rec.message))
+    if rec.symbol != 0 and rec.symbolLen > 0 {
+        diagPutStr(" '")
+        putJsonEscaped(rec.symbol, rec.symbolLen)
+        diagPutChar('\'')
+    }
+    diagPutChar('"')
+    if rec.hint != 0 {
+        diagPutStr(",\"help\":\"")
+        putJsonEscaped(rec.hint, str_len(rec.hint))
+        diagPutChar('"')
+    }
+    diagPutChar('}')
+    diagPutChar('\n')
+}
+
+share fn formatDiags(json: bool) -> Ptr {
+    if not json { return formatDiagsText() }
+    diagBeginBuf(JsonOutCap)
+    for i of 0..diagCount() {
+        appendOneJson(i)
+    }
+    return diagFinishBuf()
+}

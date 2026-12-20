@@ -1,0 +1,580 @@
+// Lightweight token-level static linter for Crux source files.
+//
+// Runs independently of the full compiler frontend so `crux-tools lint` stays fast
+// on single files with unresolved imports. Without full typechecking, mutability
+// analysis conservatively treats user-defined struct and array parameters as
+// pointer-backed when passed to calls.
+
+summon strbuf
+
+// Token kind tags.
+share const LtIdent: i64 = 1
+share const LtNum:   i64 = 2
+share const LtStr:   i64 = 3
+share const LtChar:  i64 = 4
+share const LtPunct: i64 = 5
+share const LtOp2:   i64 = 6
+
+const LtInitToks: i64 = 16384
+const LfInitCap:  i64 = 256
+const FnMax:      i64 = 512
+
+struct LintToken {
+    kind: i64,
+    off:  i64,
+    len:  i64,
+    line: i64
+}
+
+struct LintFinding {
+    code: Ptr,
+    line: i64,
+    msg:  Ptr
+}
+
+struct LintFn {
+    nameTok:   i64,
+    bodyStart: i64,
+    bodyEnd:   i64,
+    isShared:  bool,
+    line:      i64
+}
+
+share struct Linter {
+    src:     Ptr,
+    slen:    ByteLen,
+    toks:    Ptr,
+    tokCap:  i64,
+    tokCnt:  i64,
+    finds:   Ptr,
+    findCap: i64,
+    findCnt: i64
+}
+
+const TokStride:  i64 = 32
+const FindStride: i64 = 24
+const FnStride:   i64 = 40
+
+share fn linterNew() -> Linter {
+    return Linter {
+        src:     0,
+        slen:    0,
+        toks:    mem_alloc(LtInitToks * TokStride),
+        tokCap:  LtInitToks,
+        tokCnt:  0,
+        finds:   mem_alloc(LfInitCap * FindStride),
+        findCap: LfInitCap,
+        findCnt: 0
+    }
+}
+
+mut fn Linter.ensureTokCap(needed: i64) {
+    if .toks != 0 and needed < .tokCap { return }
+    mut nextCap: i64 = if .tokCap > 0 { .tokCap } else { LtInitToks }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    let nextBuf: Ptr = mem_alloc(nextCap * TokStride)
+    if .toks != 0 and .tokCnt > 0 {
+        mem_copy(nextBuf, .toks, .tokCnt * TokStride)
+    }
+    .toks = nextBuf
+    .tokCap = nextCap
+}
+
+mut fn Linter.pushTok(kind: i64, off: i64, tokLen: i64, line: i64) {
+    .ensureTokCap(.tokCnt)
+    let rec: Ptr = .toks + .tokCnt * TokStride
+    set64(rec + 0,  kind)
+    set64(rec + 8,  off)
+    set64(rec + 16, tokLen)
+    set64(rec + 24, line)
+    .tokCnt += 1
+}
+
+fn Linter.tokAt(idx: i64) -> LintToken {
+    let rec: Ptr = .toks + idx * TokStride
+    return LintToken {
+        kind: get64(rec + 0),
+        off:  get64(rec + 8),
+        len:  get64(rec + 16),
+        line: get64(rec + 24)
+    }
+}
+
+fn Linter.tokKind(idx: i64) -> i64 { return get64(.toks + idx * TokStride + 0) }
+fn Linter.tokOff(idx: i64)  -> i64 { return get64(.toks + idx * TokStride + 8) }
+fn Linter.tokLen(idx: i64)  -> i64 { return get64(.toks + idx * TokStride + 16) }
+fn Linter.tokLine(idx: i64) -> i64 { return get64(.toks + idx * TokStride + 24) }
+
+fn Linter.tokEq(idx: i64, word: Ptr) -> bool {
+    if idx < 0 or idx >= .tokCnt { return false }
+    return word_eq(.src, .tokOff(idx), .tokLen(idx), word)
+}
+
+fn Linter.tokSame(a: i64, b: i64) -> bool {
+    let lenA: i64 = .tokLen(a)
+    if lenA != .tokLen(b) { return false }
+    return mem_eq(.src + .tokOff(a), .src + .tokOff(b), lenA)
+}
+
+// Return true if token idx is '=' or a compound assignment operator (+=, <<=, etc.).
+fn Linter.isAssignOp(idx: i64) -> bool {
+    if idx < 0 or idx >= .tokCnt { return false }
+    let t: LintToken = .tokAt(idx)
+    if t.kind == LtPunct and t.len == 1 and get8(.src + t.off) == '=' {
+        return true
+    }
+    if t.kind == LtOp2 and t.len >= 2 and get8(.src + t.off + t.len - 1) == '=' {
+        let c0: i64 = get8(.src + t.off)
+        if c0 == '.' { return false }
+        if c0 != '=' and c0 != '!' and c0 != '<' and c0 != '>' { return true }
+        if t.len == 3 { return true }
+    }
+    return false
+}
+
+fn ltIsTwoCharOp(c0: i64, c1: i64) -> bool {
+    if c0 == '.' and c1 == '.' { return true }
+    if c1 == '=' {
+        let ok: bool = c0 == '=' or c0 == '!' or c0 == '<' or c0 == '>' or
+            c0 == '+' or c0 == '-' or c0 == '*' or c0 == '/' or
+            c0 == '%' or c0 == '&' or c0 == '|' or c0 == '^'
+        if ok { return true }
+    }
+    return (c0 == '-' or c0 == '=' or c0 == '|') and c1 == '>'
+}
+
+mut fn Linter.tokenize(src: Ptr, len: ByteLen) {
+    .tokCnt = 0
+    .src = src
+    .slen = len
+
+    mut pos: i64 = 0
+    mut line: i64 = 1
+    while pos < len {
+        let ch: i64 = get8(src + pos)
+        if ch == '\n' {
+            line += 1
+            pos += 1
+            continue
+        }
+        if ch == ' ' or ch == '\t' or ch == '\r' {
+            pos += 1
+            continue
+        }
+        if ch == '/' and pos + 1 < len and get8(src + pos + 1) == '/' {
+            while pos < len and get8(src + pos) != '\n' { pos += 1 }
+            continue
+        }
+        if ch == '/' and pos + 1 < len and get8(src + pos + 1) == '*' {
+            pos += 2
+            mut depth: i64 = 1
+            while pos < len and depth > 0 {
+                let bc: i64 = get8(src + pos)
+                if bc == '\n' {
+                    line += 1
+                    pos += 1
+                    continue
+                }
+                if bc == '/' and pos + 1 < len and get8(src + pos + 1) == '*' {
+                    depth += 1
+                    pos += 2
+                } else if bc == '*' and pos + 1 < len and get8(src + pos + 1) == '/' {
+                    depth -= 1
+                    pos += 2
+                } else {
+                    pos += 1
+                }
+            }
+            continue
+        }
+        if ch == '"' {
+            let start: i64 = pos
+            let startLine: i64 = line
+            pos += 1
+            while pos < len and get8(src + pos) != '"' {
+                if get8(src + pos) == '\n' { line += 1 }
+                if get8(src + pos) == '\\' and pos + 1 < len { pos += 2 } else { pos += 1 }
+            }
+            if pos < len { pos += 1 }
+            .pushTok(LtStr, start, pos - start, startLine)
+            continue
+        }
+        if ch == '\'' {
+            let start: i64 = pos
+            let startLine: i64 = line
+            pos += 1
+            while pos < len and get8(src + pos) != '\'' {
+                if get8(src + pos) == '\\' and pos + 1 < len { pos += 2 } else { pos += 1 }
+            }
+            if pos < len { pos += 1 }
+            .pushTok(LtChar, start, pos - start, startLine)
+            continue
+        }
+        if chIsAlpha(ch) {
+            let start: i64 = pos
+            pos += 1
+            while pos < len and chIsIdent(get8(src + pos)) { pos += 1 }
+            .pushTok(LtIdent, start, pos - start, line)
+            continue
+        }
+        if chIsDigit(ch) {
+            let start: i64 = pos
+            pos += 1
+            while pos < len {
+                let nc: i64 = get8(src + pos)
+                if chIsIdent(nc) {
+                    pos += 1
+                    continue
+                }
+                if nc == '.' and pos + 1 < len and chIsDigit(get8(src + pos + 1)) {
+                    pos += 1
+                    continue
+                }
+                break
+            }
+            .pushTok(LtNum, start, pos - start, line)
+            continue
+        }
+        if ch == '.' and pos + 2 < len and get8(src + pos + 1) == '.' and get8(src + pos + 2) == '=' {
+            .pushTok(LtOp2, pos, 3, line)
+            pos += 3
+            continue
+        }
+        if (ch == '<' or ch == '>') and pos + 2 < len and get8(src + pos + 1) == ch and get8(src + pos + 2) == '=' {
+            .pushTok(LtOp2, pos, 3, line)
+            pos += 3
+            continue
+        }
+        if pos + 1 < len and ltIsTwoCharOp(ch, get8(src + pos + 1)) {
+            .pushTok(LtOp2, pos, 2, line)
+            pos += 2
+            continue
+        }
+        .pushTok(LtPunct, pos, 1, line)
+        pos += 1
+    }
+}
+
+mut fn Linter.ensureFindCap(needed: i64) {
+    if .finds != 0 and needed < .findCap { return }
+    mut nextCap: i64 = if .findCap > 0 { .findCap } else { LfInitCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    let nextBuf: Ptr = mem_alloc(nextCap * FindStride)
+    if .finds != 0 and .findCnt > 0 {
+        mem_copy(nextBuf, .finds, .findCnt * FindStride)
+    }
+    .finds = nextBuf
+    .findCap = nextCap
+}
+
+mut fn Linter.emit(code: Ptr, line: i64, msg: Ptr) {
+    .ensureFindCap(.findCnt)
+    let rec: Ptr = .finds + .findCnt * FindStride
+    set64(rec + 0,  code)
+    set64(rec + 8,  line)
+    set64(rec + 16, msg)
+    .findCnt += 1
+}
+
+fn Linter.findingAt(idx: i64) -> LintFinding {
+    let rec: Ptr = .finds + idx * FindStride
+    return LintFinding {
+        code: get64(rec + 0),
+        line: get64(rec + 8),
+        msg:  get64(rec + 16)
+    }
+}
+
+fn lintFriendlyLabel(code: Ptr) -> Ptr {
+    if str_eq(code, "L-SEC-001")  { return "security warning" }
+    if str_eq(code, "W-LINT-001") { return "unused variable" }
+    if str_eq(code, "W-LINT-002") { return "unnecessary mut" }
+    if str_eq(code, "W-LINT-003") { return "style" }
+    if str_eq(code, "W-LINT-004") { return "redundant condition" }
+    if str_eq(code, "W-LINT-005") { return "line length" }
+    if str_eq(code, "W-LINT-006") { return "multiple statements" }
+    if str_eq(code, "W-DEAD-001") { return "unused function" }
+    return "warning"
+}
+
+share fn Linter.formatReport(sb: Ptr) -> i64 {
+    for i of 0..(.findCnt) {
+        let f: LintFinding = .findingAt(i)
+        sbPushCstr(sb, "warning (")
+        sbPushCstr(sb, lintFriendlyLabel(f.code))
+        sbPushCstr(sb, ") line ")
+        sbPushInt(sb, f.line)
+        sbPushCstr(sb, ": ")
+        sbPushCstr(sb, f.msg)
+        sbPushByte(sb, '\n')
+    }
+    return .findCnt
+}
+
+// Locate the closing brace token index matching openTok.
+fn Linter.findMatchingRbrace(openTok: i64) -> i64 {
+    mut depth: i64 = 0
+    mut idx: i64 = openTok
+    while idx < .tokCnt {
+        if .tokKind(idx) == LtPunct {
+            let ch: i64 = get8(.src + .tokOff(idx))
+            if ch == '{' {
+                depth += 1
+            } else if ch == '}' {
+                depth -= 1
+                if depth == 0 { return idx }
+            }
+        }
+        idx += 1
+    }
+    return .tokCnt - 1
+}
+
+mut fn Linter.checkRawStyle(src: Ptr, len: ByteLen) {
+    mut line: i64 = 1
+    mut pos: i64 = 0
+    while pos < len {
+        let lineStart: i64 = pos
+        mut hasTab: bool = false
+        while pos < len and get8(src + pos) != '\n' {
+            if get8(src + pos) == '\t' { hasTab = true }
+            pos += 1
+        }
+        if hasTab { .emit("W-LINT-003", line, "tab indentation; use 4 spaces") }
+        if pos - lineStart > 120 { .emit("W-LINT-005", line, "line exceeds 120 characters") }
+        if pos < len { pos += 1 }
+        line += 1
+    }
+    mut bracketDepth: i64 = 0
+    for i of 0..(.tokCnt) {
+        if .tokKind(i) == LtPunct {
+            let pch: i64 = get8(.src + .tokOff(i))
+            if pch == '[' {
+                bracketDepth += 1
+            } else if pch == ']' and bracketDepth > 0 {
+                bracketDepth -= 1
+            } else if pch == ';' and bracketDepth == 0 {
+                .emit("W-LINT-003", .tokLine(i), "forbidden semicolon terminator in Crux")
+            }
+        }
+        if .tokKind(i) == LtOp2 and (.tokEq(i, "==") or .tokEq(i, "!=")) and i + 1 < .tokCnt {
+            if .tokEq(i + 1, "true") or .tokEq(i + 1, "false") {
+                .emit("W-LINT-004", .tokLine(i), "redundant boolean literal comparison")
+            }
+        }
+        // Flag multiple statement-starting keywords on the same line (outside single-line `{ ... }` blocks).
+        if i > 0 and .tokKind(i) == LtIdent and .tokLine(i) == .tokLine(i - 1) {
+            if .tokEq(i, "let") or .tokEq(i, "mut") or .tokEq(i, "return") or
+               .tokEq(i, "break") or .tokEq(i, "continue") {
+                let prevIsBrace: bool = .tokKind(i - 1) == LtPunct and get8(.src + .tokOff(i - 1)) == '{'
+                let prevIsArrow: bool = .tokKind(i - 1) == LtOp2 and .tokEq(i - 1, "=>")
+                let prevIsQual: bool = .tokKind(i - 1) == LtIdent and (.tokEq(i - 1, "share") or .tokEq(i - 1, "fn"))
+                let prevIsParamPunct: bool = .tokKind(i - 1) == LtPunct and
+                    (get8(.src + .tokOff(i - 1)) == '(' or get8(.src + .tokOff(i - 1)) == ',')
+                if not prevIsBrace and not prevIsArrow and not prevIsQual and not prevIsParamPunct {
+                    .emit("W-LINT-006", .tokLine(i), "multiple statements on one line; place one statement per line")
+                }
+            }
+        }
+    }
+}
+
+// Return true when identifier at `j` is mutated via direct assignment, field/index write, method call, or `mut` arg.
+fn Linter.isMutatingUse(j: i64, bodyEnd: i64) -> bool {
+    if j > 0 and .tokKind(j - 1) == LtIdent and .tokEq(j - 1, "mut") { return true }
+    if j + 1 < bodyEnd and .isAssignOp(j + 1) { return true }
+    mut cur: i64 = j + 1
+    while cur < bodyEnd {
+        if .tokKind(cur) == LtPunct and get8(.src + .tokOff(cur)) == '.' and cur + 1 < bodyEnd and
+            .tokKind(cur + 1) == LtIdent {
+            if cur + 2 < bodyEnd and .tokKind(cur + 2) == LtPunct and get8(.src + .tokOff(cur + 2)) == '(' {
+                return true
+            }
+            cur += 2
+            continue
+        }
+        if .tokKind(cur) == LtPunct and get8(.src + .tokOff(cur)) == '[' {
+            mut brDepth: i64 = 1
+            cur += 1
+            while cur < bodyEnd and brDepth > 0 {
+                if .tokKind(cur) == LtPunct {
+                    let ch: i64 = get8(.src + .tokOff(cur))
+                    if ch == '[' { brDepth += 1 }
+                    else if ch == ']' { brDepth -= 1 }
+                }
+                cur += 1
+            }
+            continue
+        }
+        break
+    }
+    return cur > j + 1 and cur < bodyEnd and .isAssignOp(cur)
+}
+
+// Return true when a declared type token names a user struct or fixed array (pointer-backed aggregate).
+fn Linter.isAggTypeTok(tyTok: i64) -> bool {
+    if tyTok < 0 or tyTok >= .tokCnt { return false }
+    if .tokKind(tyTok) == LtPunct and get8(.src + .tokOff(tyTok)) == '[' {
+        return true
+    }
+    if .tokKind(tyTok) != LtIdent { return false }
+    let first: i64 = get8(.src + .tokOff(tyTok))
+    if first < 'A' or first > 'Z' { return false }
+    if .tokEq(tyTok, "Ptr") or .tokEq(tyTok, "ByteLen") or .tokEq(tyTok, "Extent") or .tokEq(tyTok, "ExitCode") {
+        return false
+    }
+    if .tokEq(tyTok, "FileId") or .tokEq(tyTok, "SymId") or .tokEq(tyTok, "TypeId") or .tokEq(tyTok, "FnId") {
+        return false
+    }
+    if .tokEq(tyTok, "BlockId") or .tokEq(tyTok, "InstId") or .tokEq(tyTok, "RegId") or .tokEq(tyTok, "CstNode") {
+        return false
+    }
+    if .tokEq(tyTok, "GlobalId") or .tokEq(tyTok, "InternId") or .tokEq(tyTok, "TokenId") or .tokEq(tyTok, "Span64") {
+        return false
+    }
+    if .tokEq(tyTok, "SsaRef") or .tokEq(tyTok, "RxdPlate") { return false }
+    return true
+}
+
+// Return true when identifier at `j` is passed as a bare argument in a function call.
+fn Linter.isBareCallArg(j: i64, bodyEnd: i64) -> bool {
+    if j <= 0 or j + 1 >= bodyEnd { return false }
+    if .tokKind(j - 1) != LtPunct or .tokKind(j + 1) != LtPunct { return false }
+    let prevCh: i64 = get8(.src + .tokOff(j - 1))
+    let nextCh: i64 = get8(.src + .tokOff(j + 1))
+    return (prevCh == '(' or prevCh == ',') and (nextCh == ',' or nextCh == ')')
+}
+
+mut fn Linter.checkFnBody(bodyStart: i64, bodyEnd: i64) {
+    mut hasGuard: bool = false
+    for i of bodyStart..bodyEnd {
+        if .tokKind(i) == LtIdent {
+            if .tokEq(i, "ensure") or .tokEq(i, "if") or .tokEq(i, "when") {
+                hasGuard = true
+            } else if .tokEq(i, "bless_clean") and not hasGuard {
+                .emit("L-SEC-001", .tokLine(i), "rubber-stamp bless_clean without prior validation guard")
+            }
+        }
+    }
+
+    mut idx: i64 = bodyStart
+    while idx + 1 < bodyEnd {
+        if .tokKind(idx) == LtIdent and (.tokEq(idx, "let") or .tokEq(idx, "mut")) {
+            let isMut: bool = .tokEq(idx, "mut")
+            let nameTok: i64 = idx + 1
+            if .tokKind(nameTok) == LtIdent and get8(.src + .tokOff(nameTok)) != '_' {
+                mut isAggLocal: bool = false
+                if nameTok + 2 < bodyEnd and .tokKind(nameTok + 1) == LtPunct and
+                   get8(.src + .tokOff(nameTok + 1)) == ':' {
+                    isAggLocal = .isAggTypeTok(nameTok + 2)
+                }
+                mut scanStart: i64 = nameTok + 1
+                while scanStart < bodyEnd and .tokLine(scanStart) == .tokLine(nameTok) {
+                    scanStart += 1
+                }
+                mut reads: i64 = 0
+                mut writes: i64 = 0
+                for j of scanStart..bodyEnd {
+                    if .tokKind(j) == LtIdent and .tokSame(j, nameTok) {
+                        let isField: bool = j > 0 and .tokKind(j - 1) == LtPunct and
+                            get8(.src + .tokOff(j - 1)) == '.'
+                        if isField { continue }
+                        if .isMutatingUse(j, bodyEnd) {
+                            writes += 1
+                            let isPlainAssign: bool = j + 1 < bodyEnd and .tokKind(j + 1) == LtPunct and
+                                get8(.src + .tokOff(j + 1)) == '='
+                            if not isPlainAssign { reads += 1 }
+                        } else if isAggLocal and .isBareCallArg(j, bodyEnd) {
+                            writes += 1
+                            reads += 1
+                        } else {
+                            reads += 1
+                        }
+                    }
+                }
+                if reads == 0 and writes == 0 {
+                    .emit("W-LINT-001", .tokLine(nameTok), "unused local variable")
+                } else if isMut and writes == 0 {
+                    .emit("W-LINT-002", .tokLine(nameTok), "mutable local is never reassigned; use let")
+                }
+            }
+        }
+        idx += 1
+    }
+}
+
+// Report any private non-main function that is never referenced elsewhere in the file.
+mut fn Linter.checkDeadFunctions(fns: Ptr, fnCount: i64) {
+    for fi of 0..fnCount {
+        let rec: Ptr = fns + fi * FnStride
+        if get64(rec + 24) != 0 { continue }
+        let nameTok: i64 = get64(rec + 0)
+        if .tokEq(nameTok, "main") { continue }
+        mut refs: i64 = 0
+        for ti of 0..(.tokCnt) {
+            if ti != nameTok and .tokKind(ti) == LtIdent and .tokSame(ti, nameTok) {
+                refs += 1
+            }
+        }
+        if refs == 0 {
+            .emit("W-DEAD-001", get64(rec + 32), "dead private function (never referenced)")
+        }
+    }
+}
+
+share mut fn Linter.analyze(src: Ptr, len: ByteLen, checkDeadCode: bool) -> i64 {
+    .findCnt = 0
+    .tokenize(src, len)
+    .checkRawStyle(src, len)
+
+    let fns: Ptr = mem_alloc(FnMax * FnStride)
+    mut fnCount: i64 = 0
+    mut depth: i64 = 0
+    mut idx: i64 = 0
+    while idx < .tokCnt {
+        if .tokKind(idx) == LtPunct {
+            let ch: i64 = get8(.src + .tokOff(idx))
+            if ch == '{' { depth += 1 }
+            else if ch == '}' and depth > 0 { depth -= 1 }
+            idx += 1
+            continue
+        }
+        if depth == 0 and .tokKind(idx) == LtIdent and .tokEq(idx, "fn") and idx + 1 < .tokCnt {
+            mut isShared: i64 = 0
+            if idx >= 1 and .tokEq(idx - 1, "share") { isShared = 1 }
+            if idx >= 2 and .tokEq(idx - 2, "share") { isShared = 1 }
+            mut nameTok: i64 = idx + 1
+            if nameTok + 2 < .tokCnt and .tokKind(nameTok + 1) == LtPunct and
+               get8(.src + .tokOff(nameTok + 1)) == '.' {
+                nameTok = nameTok + 2
+                isShared = 1
+            }
+            mut openBrace: i64 = nameTok + 1
+            while openBrace < .tokCnt and
+                  not (.tokKind(openBrace) == LtPunct and get8(.src + .tokOff(openBrace)) == '{') {
+                openBrace += 1
+            }
+            if openBrace < .tokCnt {
+                let closeBrace: i64 = .findMatchingRbrace(openBrace)
+                if fnCount < FnMax {
+                    let rec: Ptr = fns + fnCount * FnStride
+                    set64(rec + 0,  nameTok)
+                    set64(rec + 8,  openBrace + 1)
+                    set64(rec + 16, closeBrace)
+                    set64(rec + 24, isShared)
+                    set64(rec + 32, .tokLine(nameTok))
+                    fnCount += 1
+                }
+                .checkFnBody(openBrace + 1, closeBrace)
+                idx = closeBrace + 1
+                continue
+            }
+        }
+        idx += 1
+    }
+
+    if checkDeadCode {
+        .checkDeadFunctions(fns, fnCount)
+    }
+    return .findCnt
+}

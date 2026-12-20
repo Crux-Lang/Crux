@@ -1,0 +1,19 @@
+# Crux Repository Ownership
+# Update @Crux-Lang/<team> handles when creating GitHub teams for collaborators.
+
+# Default maintainers
+*                           @Crux-Lang/maintainers
+
+# Core pure-Crux tracks
+/bootstrap/                 @Crux-Lang/bootstrap
+/compiler/                  @Crux-Lang/compiler
+/lib/                       @Crux-Lang/stdlib
+/tools/                     @Crux-Lang/tools
+
+# Host integrations, packaging, CI, and documentation
+/extras/debuggers/          @Crux-Lang/tools
+/scripts/                   @Crux-Lang/maintainers
+/.github/                   @Crux-Lang/maintainers
+/bin/                       @Crux-Lang/maintainers
+/docs/                      @Crux-Lang/docs
+/legal/                     @Crux-Lang/maintainers

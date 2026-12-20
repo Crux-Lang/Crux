@@ -1,0 +1,234 @@
+summon {
+    ./state
+    ./lval
+    ./closure
+    ./wide
+}
+
+share fn lowerIdentExpr(tree: Ptr, tok: TokenId) -> SsaRef {
+    let tokens: Ptr = cstTokens(tree)
+    let name: InternId = streamVal(tokens, tok)
+
+    let locId: LocalId = findLowerLocal(name)
+    if locId >= 0 {
+        let locTy: TypeId = lowerLocalType(locId)
+        lowerLastType = locTy
+        lowerLastWideLit = false
+        if isWideType(locTy) { return lowerLocalAddr(locId) }
+        return emitLoad64Typed(lowerLocalAddr(locId), locTy, secFlagsFromType(locTy))
+    }
+
+    if lowerCurRecvSid >= 0 {
+        let fieldId: FieldId = findStructField(lowerCurRecvSid, name)
+        if fieldId >= 0 {
+            let fieldTy: TypeId = structFieldType(fieldId)
+            let addr: SsaRef = emitAddOffset(lowerCurRecvRef, structFieldOffset(fieldId))
+            lowerLastType = fieldTy
+            if isInlineAggregate(fieldTy) or isWideType(fieldTy) {
+                return addr
+            }
+            return lowerTypedLoad(addr, fieldTy, secFlagsFromType(fieldTy), fieldStorageBytes(fieldTy))
+        }
+    }
+
+    let globId: GlobalId = findVisibleGlobal(name, lowerCurFile)
+    if globId >= 0 {
+        let globTy: TypeId = globalType(globId)
+        lowerLastType = globTy
+        lowerLastWideLit = false
+        if isWideType(globTy) { return emitGlobalAddr(irGlobOfSkel(globId)) }
+        if not globalIsMut(globId) {
+            let val: i64 = globalVal(globId)
+            if isFloatType(stripSecType(globTy)) {
+                return emitIr(OpFConst, SecFlagNone, globTy, RefNone, RefNone, RefNone, val)
+            }
+            return emitNarrowNorm(emitConstTyped(globTy, val), globTy, SecFlagNone)
+        }
+        let addr: SsaRef = emitGlobalAddr(irGlobOfSkel(globId))
+        return emitLoad64Typed(addr, globTy, secFlagsFromType(globTy))
+    }
+
+    let impVar: ImportedVariant = findImportedEnumVariant(lowerCurFile, name)
+    if impVar.found {
+        lowerLastType = makeEnumType(impVar.enumId, 0, 0)
+        return emitConstTyped(lowerLastType, varDiscr(impVar.variantId))
+    }
+
+    let enumId: EnumId = findVisibleEnum(name, lowerCurFile)
+    if enumId >= 0 {
+        lowerLastType = makeEnumType(enumId, 0, 0)
+        return emitConstI64(0)
+    }
+
+    let fnId: FnId = findVisibleFn(name, -1, lowerCurFile)
+    if fnId >= 0 { return lowerFnThunk(fnId) }
+
+    lowerLastType = TyI64
+    return emitConstI64(0)
+}
+
+share fn lowerUnaryExpr(tree: Ptr, node: CstNode, tok: TokenId) -> SsaRef {
+    let op: i64 = streamKind(cstTokens(tree), tok)
+    let operand: CstNode = cstFirst(tree, node)
+
+    if op == TokAmp { return lowerLvalAddr(tree, operand) }
+    if op == TokStar {
+        let ptrVal: SsaRef = lowerExpr(tree, operand)
+        return emitLoad64Typed(ptrVal, TyI64, SecFlagVolatile)
+    }
+
+    let val: SsaRef = lowerExpr(tree, operand)
+    let valTy: TypeId = lowerLastType
+    let wasWideLit: bool = lowerLastWideLit
+    let sec: i64 = secFlagsFromType(valTy)
+
+    if op == TokMinus {
+        if isWideType(valTy) { return lowerWideUnary(op, sec, val, valTy, wasWideLit) }
+        if isFloatType(stripSecType(valTy)) { return emitUnop(OpFNeg, sec, valTy, val) }
+        return emitNarrowNorm(emitUnop(OpNeg, sec, valTy, val), valTy, sec)
+    }
+    if op == TokTilde {
+        if isWideType(valTy) { return lowerWideUnary(op, sec, val, valTy, wasWideLit) }
+        return emitNarrowNorm(emitUnop(OpBNot, sec, valTy, val), valTy, sec)
+    }
+    if op == TokNot {
+        lowerLastType = TyBool
+        lowerLastWideLit = false
+        return emitUnop(OpLNot, sec, TyBool, val)
+    }
+    return val
+}
+
+fn lowerShortCircuit(tree: Ptr, op: i64, lhsNode: CstNode, rhsNode: CstNode) -> SsaRef {
+    let slot: SsaRef = emitAlloca(8)
+    let lhsVal: SsaRef = lowerExpr(tree, lhsNode)
+    emitStore64(slot, lhsVal)
+
+    let rhsBlk: BlockId = newIrBlock()
+    let doneBlk: BlockId = newIrBlock()
+    if op == TokAnd { emitBranch(lhsVal, rhsBlk, doneBlk) }
+    else { emitBranch(lhsVal, doneBlk, rhsBlk) }
+
+    setIrBlock(rhsBlk)
+    let rhsVal: SsaRef = lowerExpr(tree, rhsNode)
+    emitStore64(slot, rhsVal)
+    emitJump(doneBlk)
+
+    setIrBlock(doneBlk)
+    lowerLastType = TyBool
+    return emitLoad64Typed(slot, TyBool, SecFlagNone)
+}
+
+fn lowerFloatBinary(op: i64, sec: i64, lhs: SsaRef, rhs: SsaRef) -> SsaRef {
+    if op == TokPlus or op == TokMinus or op == TokStar or op == TokSlash {
+        let fop: i64 = if op == TokPlus { OpFAdd } else if op == TokMinus { OpFSub }
+                       else if op == TokStar { OpFMul } else { OpFDiv }
+        lowerLastType = TyF64
+        return emitBinop(fop, sec, TyF64, lhs, rhs)
+    }
+    lowerLastType = TyBool
+    if op == TokEqEq { return emitBinop(OpFEq, sec, TyBool, lhs, rhs) }
+    if op == TokBangEq {
+        let eq: SsaRef = emitBinop(OpFEq, sec, TyBool, lhs, rhs)
+        return emitUnop(OpLNot, sec, TyBool, eq)
+    }
+    if op == TokLt { return emitBinop(OpFLt, sec, TyBool, lhs, rhs) }
+    if op == TokLe { return emitBinop(OpFLe, sec, TyBool, lhs, rhs) }
+    if op == TokGt { return emitBinop(OpFLt, sec, TyBool, rhs, lhs) }
+    if op == TokGe { return emitBinop(OpFLe, sec, TyBool, rhs, lhs) }
+    return lhs
+}
+
+fn lowerIntBinary(op: i64, sec: i64, lhs: SsaRef, lhsTy: TypeId, rhs: SsaRef, rhsTy: TypeId) -> SsaRef {
+    let lhsBase: TypeId = stripSecType(lhsTy)
+    let rhsBase: TypeId = stripSecType(rhsTy)
+    let base: TypeId = if lhsBase == TyI64 and rhsBase != TyI64 and
+        typeKind(rhsBase) == KindInt { rhsBase } else { lhsBase }
+    let isUnsigned: bool = typeKind(base) == KindInt and typeP2(base) == 0
+    let combSec: i64 = typeSec(lhsTy) | typeSec(rhsTy)
+    let boolTy: TypeId = withSecType(TyBool, combSec)
+
+    mut outOp: i64 = OpAdd
+    mut resTy: TypeId = withSecType(base, combSec)
+    when op {
+        TokPlus    => { outOp = OpAdd }
+        TokMinus   => { outOp = OpSub }
+        TokStar    => { outOp = OpMul }
+        TokSlash   => { outOp = if isUnsigned { OpUDiv } else { OpSDiv } }
+        TokPercent => { outOp = if isUnsigned { OpURem } else { OpSRem } }
+        TokAmp     => { outOp = OpAnd }
+        TokPipe    => { outOp = OpOr }
+        TokCaret   => { outOp = OpXor }
+        TokShl     => { outOp = OpShl }
+        TokShr     => { outOp = if isUnsigned { OpLShr } else { OpAShr } }
+        TokEqEq => {
+            outOp = OpEq
+            resTy = boolTy
+        }
+        TokBangEq => {
+            outOp = OpNe
+            resTy = boolTy
+        }
+        TokLt => {
+            outOp = if isUnsigned { OpULt } else { OpSLt }
+            resTy = boolTy
+        }
+        TokLe => {
+            outOp = if isUnsigned { OpULe } else { OpSLe }
+            resTy = boolTy
+        }
+        TokGt => {
+            outOp = if isUnsigned { OpULt } else { OpSGt }
+            resTy = boolTy
+        }
+        TokGe => {
+            outOp = if isUnsigned { OpULe } else { OpSGe }
+            resTy = boolTy
+        }
+        _          => { outOp = OpAdd }
+    }
+
+    lowerLastType = resTy
+    lowerLastWideLit = false
+    if isUnsigned and (op == TokGt or op == TokGe) {
+        return emitBinop(outOp, sec, resTy, rhs, lhs)
+    }
+    let res: SsaRef = emitBinop(outOp, sec, resTy, lhs, rhs)
+    if stripSecType(resTy) != TyBool { return emitNarrowNorm(res, resTy, sec) }
+    return res
+}
+
+share fn lowerBinaryExpr(tree: Ptr, node: CstNode, tok: TokenId) -> SsaRef {
+    let op: i64 = streamKind(cstTokens(tree), tok)
+    let lhsNode: CstNode = cstNthChild(tree, node, 0)
+    let rhsNode: CstNode = cstNthChild(tree, node, 1)
+
+    if op == TokAnd or op == TokOr { return lowerShortCircuit(tree, op, lhsNode, rhsNode) }
+
+    let lhs: SsaRef = lowerExpr(tree, lhsNode)
+    let lhsTy: TypeId = lowerLastType
+    let lhsLit: bool = lowerLastWideLit
+    let rhs: SsaRef = lowerExpr(tree, rhsNode)
+    let rhsTy: TypeId = lowerLastType
+    let rhsLit: bool = lowerLastWideLit
+    let sec: i64 = secFlagsFromType(lhsTy) | secFlagsFromType(rhsTy)
+
+    if isWideType(lhsTy) or isWideType(rhsTy) {
+        return lowerWideBinary(op, sec, lhs, lhsTy, lhsLit, rhs, rhsTy, rhsLit)
+    }
+    if isFloatType(stripSecType(lhsTy)) or isFloatType(stripSecType(rhsTy)) {
+        return lowerFloatBinary(op, sec, lhs, rhs)
+    }
+
+    let lhsOpt: bool = typeKind(stripSecType(lhsTy)) == KindOpt
+    let rhsOpt: bool = typeKind(stripSecType(rhsTy)) == KindOpt
+    if (lhsOpt and cstKind(tree, rhsNode) == NodeLitNone) or
+       (rhsOpt and cstKind(tree, lhsNode) == NodeLitNone) {
+        let optPtr: SsaRef = if lhsOpt { lhs } else { rhs }
+        let tag: SsaRef = emitLoad64Typed(optPtr, TyI64, sec)
+        lowerLastType = TyBool
+        let cmpOp: i64 = if op == TokEqEq { OpEq } else { OpNe }
+        return emitBinop(cmpOp, sec, TyBool, tag, emitConstI64(0))
+    }
+    return lowerIntBinary(op, sec, lhs, lhsTy, rhs, rhsTy)
+}

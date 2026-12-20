@@ -1,0 +1,139 @@
+// Stage-0 bootstrap seed manifest (host x86_64-linux-none/s0 + portable c99-posix-none)
+
+pkg {
+    name     "@crux/bootstrap"
+    version  "0.1.0"
+    edition  "2026"
+    license  "MIT"
+}
+
+target {
+    default   "x86_64-linux-none"
+    runtime   "RT-1"
+    abi       "UEIA-1"
+    supported [
+        "x86_64-linux-none",
+        "x86_64-openbsd-none",
+        "x86_64-freebsd-none",
+        "c99-posix-none"
+    ]
+}
+
+limits {
+    arena_budget  256MB
+    s0_strict     1
+    foreign_files 0
+}
+
+bootstrap {
+    entry "main.rx"
+    modules [
+        "core/os.rx",
+        "core/arena.rx",
+        "core/bytes.rx",
+        "core/blake3.rx",
+        "core/sha256.rx",
+        "core/map.rx",
+        "math/bits.rx",
+        "math/divide.rx",
+        "math/relax.rx",
+        "abi/defs.rx",
+        "abi/layout.rx",
+        "abi/contract/fmt.rx",
+        "abi/contract/keys.rx",
+        "abi/contract/rec.rx",
+        "abi/contract/wire.rx",
+        "abi/contract/entry.rx",
+        "abi/patch.rx",
+        "driver/auth.rx",
+        "driver/target.rx",
+        "driver/hygiene.rx",
+        "driver/bundler.rx",
+        "rxd/format.rx",
+        "rxd/plate.rx",
+        "rxd/ast.rx",
+        "rxd/lex.rx",
+        "rxd/number.rx",
+        "rxd/parse.rx",
+        "rxd/compile.rx",
+        "rxd/selfcheck.rx",
+        "cli/common.rx",
+        "cli/compile.rx",
+        "cli/boot.rx",
+        "cli/verify.rx",
+        "cli/rxd.rx",
+        "cli/lockgen.rx",
+        "verify/stage0.rx",
+        "verify/w128/cfg.rx",
+        "verify/w128/isadec.rx",
+        "verify/w128/elf.rx",
+        "verify/w128/attacks.rx",
+        "verify/relax.rx",
+        "verify/proof.rx",
+        "verify/eia/format.rx",
+        "verify/eia/codesig.rx",
+        "verify/eia/locate.rx",
+        "verify/eia/seal.rx",
+        "verify/eia/relinksolve.rx",
+        "verify/eia/relink.rx",
+        "verify/bisect.rx",
+        "verify/ddc.rx",
+        "seed/lex/limbs.rx",
+        "seed/lex/tokens.rx",
+        "seed/lex/literal.rx",
+        "seed/lex/scan.rx",
+        "seed/lex/loader.rx",
+        "seed/diag/codes.rx",
+        "seed/diag/buf.rx",
+        "seed/diag/report.rx",
+        "seed/parse/state.rx",
+        "seed/parse/ast.rx",
+        "seed/parse/types.rx",
+        "seed/parse/primary.rx",
+        "seed/parse/expr.rx",
+        "seed/parse/match.rx",
+        "seed/parse/sugar.rx",
+        "seed/parse/blocks.rx",
+        "seed/parse/stmt.rx",
+        "seed/parse/program.rx",
+        "seed/sema/env.rx",
+        "seed/sema/expr.rx",
+        "seed/sema/check.rx",
+        "seed/emit/state.rx",
+        "seed/emit/witness.rx",
+        "seed/emit/common.rx",
+        "seed/emit/x64/enc.rx",
+        "seed/emit/x64/wide.rx",
+        "seed/emit/x64/math.rx",
+        "seed/emit/x64/div.rx",
+        "seed/emit/x64/say.rx",
+        "seed/emit/x64/sys.rx",
+        "seed/emit/x64/call.rx",
+        "seed/emit/x64/expr.rx",
+        "seed/emit/x64/stmt.rx",
+        "seed/emit/x64/driver.rx",
+        "seed/emit/c99/fmt.rx",
+        "seed/emit/c99/runtime.rx",
+        "seed/emit/c99/ops.rx",
+        "seed/emit/c99/expr.rx",
+        "seed/emit/c99/driver.rx",
+        "seed/out/elfmeta.rx",
+        "seed/out/elf64.rx",
+        "seed/out/rxdb.rx",
+        "seed/out/verify.rx",
+        "seed/out/driver.rx",
+        "seed/ssa/state.rx",
+        "seed/ssa/ir.rx",
+        "seed/ssa/verify.rx",
+        "seed/ssa/fold.rx",
+        "seed/ssa/opt.rx",
+        "seed/vm/ops.rx",
+        "seed/vm/expr.rx",
+        "seed/vm/stmt.rx",
+        "seed/vm/wide.rx",
+        "seed/vm/prog.rx",
+        "seed/vm/mem.rx",
+        "seed/vm/exec.rx",
+        "main.rx"
+    ]
+}

@@ -1,0 +1,52 @@
+summon bootstrap/core/bytes
+
+share mut ltPassed: i64 = 0
+share mut ltFailed: i64 = 0
+
+share fn ltCheck(name: Ptr, cond: bool) -> i64 {
+    if cond {
+        ltPassed += 1
+        put_str("  [PASS] ")
+        put_str(name)
+        put_str("\n")
+    } else {
+        ltFailed += 1
+        put_str("  [FAIL] ")
+        put_str(name)
+        put_str("\n")
+    }
+    return 0
+}
+
+share fn ltEq(name: Ptr, got: i64, want: i64) -> i64 {
+    if got == want {
+        ltPassed += 1
+        put_str("  [PASS] ")
+        put_str(name)
+        put_str("\n")
+    } else {
+        ltFailed += 1
+        put_str("  [FAIL] ")
+        put_str(name)
+        put_str(" (got ")
+        put_int(got)
+        put_str(", want ")
+        put_int(want)
+        put_str(")\n")
+    }
+    return 0
+}
+
+share fn ltSummary(suite: Ptr) -> ExitCode {
+    put_str("==> ")
+    put_str(suite)
+    put_str(": ")
+    put_int(ltPassed)
+    put_str(" passed, ")
+    put_int(ltFailed)
+    put_str(" failed\n")
+    if ltFailed > 0 {
+        return 1
+    }
+    return 0
+}

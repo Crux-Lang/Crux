@@ -1,0 +1,355 @@
+// Deterministic crux.lock.rxd lockfile serializer, parser, and BLAKE3 verifier.
+
+summon {
+    strbuf
+    bootstrap/core/blake3
+    bootstrap/rxd/compile
+    ./firewall
+}
+
+const LkRecSz:   i64 = 48
+const LkMaxPkgs: i64 = 128
+const LkEdgeSz:  i64 = 24
+const LkMaxEdge: i64 = 256
+
+// Target platform support bit flags.
+share const TgtLinuxX64: i64 = 1
+share const TgtLinuxA64: i64 = 2
+share const TgtMacosA64: i64 = 4
+share const TgtWinX64:   i64 = 8
+share const TgtWasm32:   i64 = 16
+share const TgtAllStd:   i64 = 31
+
+share struct LockPkg {
+    name:     Ptr,
+    ver:      Ptr,
+    authMask: i64,
+    srcHash:  Ptr,
+    eiaHash:  Ptr,
+    tgtMask:  i64
+}
+
+share struct LockEdge {
+    parent:    Ptr,
+    child:     Ptr,
+    grantMask: i64
+}
+
+share struct Lockfile {
+    pkgs:      Ptr,
+    count:     i64,
+    edges:     Ptr,
+    edgeCount: i64
+}
+
+share fn lockNew() -> Lockfile {
+    return Lockfile {
+        pkgs:      mem_alloc(LkMaxPkgs * LkRecSz),
+        count:     0,
+        edges:     mem_alloc(LkMaxEdge * LkEdgeSz),
+        edgeCount: 0
+    }
+}
+
+const LkPkgOffName:    i64 = 0
+const LkPkgOffVer:     i64 = 8
+const LkPkgOffAuth:    i64 = 16
+const LkPkgOffSrcHash: i64 = 24
+const LkPkgOffEiaHash: i64 = 32
+const LkPkgOffTgtMask: i64 = 40
+
+const LkEdgeOffParent: i64 = 0
+const LkEdgeOffChild:  i64 = 8
+const LkEdgeOffGrant:  i64 = 16
+
+share mut fn Lockfile.addPkg(pkg: LockPkg) -> i64 {
+    if .count >= LkMaxPkgs {
+        return -1
+    }
+    let idx: i64 = .count
+    .count += 1
+    let rec: Ptr = .pkgs + idx * LkRecSz
+    set64(rec + LkPkgOffName, pkg.name)
+    set64(rec + LkPkgOffVer, pkg.ver)
+    set64(rec + LkPkgOffAuth, pkg.authMask)
+    set64(rec + LkPkgOffSrcHash, pkg.srcHash)
+    set64(rec + LkPkgOffEiaHash, pkg.eiaHash)
+    set64(rec + LkPkgOffTgtMask, pkg.tgtMask)
+    return idx
+}
+
+share mut fn Lockfile.addEdge(parent: Ptr, child: Ptr, grantMask: i64) -> bool {
+    if .edgeCount >= LkMaxEdge {
+        return false
+    }
+    let rec: Ptr = .edges + .edgeCount * LkEdgeSz
+    set64(rec + LkEdgeOffParent, parent)
+    set64(rec + LkEdgeOffChild, child)
+    set64(rec + LkEdgeOffGrant, grantMask)
+    .edgeCount += 1
+    return true
+}
+
+share fn Lockfile.at(idx: i64) -> LockPkg {
+    if idx < 0 or idx >= .count {
+        return LockPkg { name: "", ver: "", authMask: 0, srcHash: "", eiaHash: "", tgtMask: 0 }
+    }
+    let rec: Ptr = .pkgs + idx * LkRecSz
+    return LockPkg {
+        name:     get64(rec + LkPkgOffName),
+        ver:      get64(rec + LkPkgOffVer),
+        authMask: get64(rec + LkPkgOffAuth),
+        srcHash:  get64(rec + LkPkgOffSrcHash),
+        eiaHash:  get64(rec + LkPkgOffEiaHash),
+        tgtMask:  get64(rec + LkPkgOffTgtMask)
+    }
+}
+
+share fn Lockfile.edgeAt(idx: i64) -> LockEdge {
+    if idx < 0 or idx >= .edgeCount {
+        return LockEdge { parent: "", child: "", grantMask: 0 }
+    }
+    let rec: Ptr = .edges + idx * LkEdgeSz
+    return LockEdge {
+        parent:    get64(rec + LkEdgeOffParent),
+        child:     get64(rec + LkEdgeOffChild),
+        grantMask: get64(rec + LkEdgeOffGrant)
+    }
+}
+
+share fn Lockfile.findPkg(name: Ptr) -> i64? {
+    for i of 0..(.count) {
+        if str_eq(get64(.pkgs + i * LkRecSz), name) {
+            return i
+        }
+    }
+    return none
+}
+
+fn lkEntryLess(a: Ptr, b: Ptr) -> bool {
+    let cmp: i64 = str_cmp(get64(a + 0), get64(b + 0))
+    if cmp != 0 {
+        return cmp < 0
+    }
+    return str_cmp(get64(a + 8), get64(b + 8)) < 0
+}
+
+share mut fn Lockfile.sort() {
+    let tmp: Ptr = mem_alloc(LkRecSz)
+    mut i: i64 = 1
+    while i < .count {
+        let cur: Ptr = .pkgs + i * LkRecSz
+        mem_copy(tmp, cur, LkRecSz)
+        mut j: i64 = i - 1
+        while j >= 0 and lkEntryLess(tmp, .pkgs + j * LkRecSz) {
+            mem_copy(.pkgs + (j + 1) * LkRecSz, .pkgs + j * LkRecSz, LkRecSz)
+            j -= 1
+        }
+        mem_copy(.pkgs + (j + 1) * LkRecSz, tmp, LkRecSz)
+        i += 1
+    }
+}
+
+// Compute the 64-character lowercase BLAKE3 hex digest of buf[0..len].
+share fn lockBlake3Hex(buf: Ptr, len: ByteLen, outHex: Ptr) -> i64 {
+    return blake3_hex(buf, len, outHex)
+}
+
+fn lkEmitAuthList(mask: i64, sb: Ptr) {
+    sbPushByte(sb, '[')
+    mut first: bool = true
+    mut bit: i64 = 1
+    for bitIdx of 0..10 {
+        if (mask & bit) != 0 {
+            if not first {
+                sbPushCstr(sb, ", ")
+            }
+            let nameSb: Ptr = sbNew(32)
+            authFormatMask(bit, nameSb)
+            let nameBuf: Ptr = sbPtr(nameSb)
+            let nameLen: ByteLen = sbLen(nameSb)
+            sbPushByte(sb, '"')
+            if nameLen > 2 {
+                sbPushBytes(sb, nameBuf + 1, nameLen - 2)
+            }
+            sbPushByte(sb, '"')
+            first = false
+        }
+        bit = bit << 1
+    }
+    sbPushByte(sb, ']')
+}
+
+share mut fn Lockfile.emitRxd(outSb: Ptr) -> i64 {
+    .sort()
+    sbPushCstr(outSb, "// Auto-generated deterministic Crux lockfile (RXD v1)\n")
+    sbPushCstr(outSb, "lock_version: 1\n")
+    sbPushCstr(outSb, "package_count: ")
+    sbPushInt(outSb, .count)
+    sbPushCstr(outSb, "\npackages: [\n")
+
+    for i of 0..(.count) {
+        let p: LockPkg = .at(i)
+        sbPushCstr(outSb, "    ")
+        sbPushLbrace(outSb)
+        sbPushCstr(outSb, "\n        name: ")
+        sbPushJsonCstr(outSb, p.name)
+        sbPushCstr(outSb, "\n        version: ")
+        sbPushJsonCstr(outSb, p.ver)
+        sbPushCstr(outSb, "\n        auth_mask: ")
+        sbPushInt(outSb, p.authMask)
+        sbPushCstr(outSb, "\n        auth: ")
+        lkEmitAuthList(p.authMask, outSb)
+        sbPushCstr(outSb, "\n        source_blake3: ")
+        sbPushJsonCstr(outSb, p.srcHash)
+        sbPushCstr(outSb, "\n        eia_blake3: ")
+        sbPushJsonCstr(outSb, p.eiaHash)
+        sbPushCstr(outSb, "\n        target_mask: ")
+        sbPushInt(outSb, p.tgtMask)
+        sbPushCstr(outSb, "\n    ")
+        sbPushRbrace(outSb)
+        if i + 1 < .count {
+            sbPushByte(outSb, ',')
+        }
+        sbPushByte(outSb, '\n')
+    }
+
+    sbPushCstr(outSb, "]\n")
+    if .edgeCount > 0 {
+        sbPushCstr(outSb, "edges: [\n")
+        for ei of 0..(.edgeCount) {
+            let e: LockEdge = .edgeAt(ei)
+            sbPushCstr(outSb, "    ")
+            sbPushLbrace(outSb)
+            sbPushCstr(outSb, "\n        parent: ")
+            sbPushJsonCstr(outSb, e.parent)
+            sbPushCstr(outSb, "\n        child: ")
+            sbPushJsonCstr(outSb, e.child)
+            sbPushCstr(outSb, "\n        grant_mask: ")
+            sbPushInt(outSb, e.grantMask)
+            sbPushCstr(outSb, "\n    ")
+            sbPushRbrace(outSb)
+            if ei + 1 < .edgeCount {
+                sbPushByte(outSb, ',')
+            }
+            sbPushByte(outSb, '\n')
+        }
+        sbPushCstr(outSb, "]\n")
+    }
+    return .count
+}
+
+// Verify lockfile RXD syntax, plate sealing, and optional expected BLAKE3 hex hash.
+share fn lockVerifyRxd(rxdBuf: Ptr, rxdLen: ByteLen, expectedHex: Ptr) -> bool {
+    let plate: RxdPlate = compileRxdText(rxdBuf, rxdLen)
+    if plate == 0 {
+        return false
+    }
+    if verifyPlate(plate, rxdOutLen) != RxdOk {
+        return false
+    }
+    if expectedHex != 0 {
+        let got: Ptr = mem_alloc(65)
+        lockBlake3Hex(rxdBuf, rxdLen, got)
+        if not mem_eq(got, expectedHex, 64) {
+            return false
+        }
+    }
+    return true
+}
+
+fn lkScanQuoted(buf: Ptr, len: ByteLen, start: i64) -> Ptr {
+    mut p: i64 = start
+    while p < len and get8(buf + p) != '"' and get8(buf + p) != '\n' { p += 1 }
+    if p >= len or get8(buf + p) != '"' { return "" }
+    p += 1
+    let s: i64 = p
+    while p < len and get8(buf + p) != '"' and get8(buf + p) != '\n' { p += 1 }
+    return sliceDupCstr(buf + s, p - s)
+}
+
+fn lkScanInt(buf: Ptr, len: ByteLen, start: i64) -> i64 {
+    mut p: i64 = start
+    while p < len and (get8(buf + p) == ' ' or get8(buf + p) == '\t') { p += 1 }
+    mut val: i64 = 0
+    while p < len and chIsDigit(get8(buf + p)) {
+        val = val * 10 + (get8(buf + p) - '0')
+        p += 1
+    }
+    return val
+}
+
+// Parse package records and optional grant edges from an RXD lockfile buffer.
+share fn lockParseText(rxdBuf: Ptr, rxdLen: ByteLen) -> Lockfile {
+    mut lf: Lockfile = lockNew()
+    if rxdBuf == 0 or rxdLen <= 0 {
+        return lf
+    }
+    mut name: Ptr = 0
+    mut ver: Ptr = ""
+    mut authMask: i64 = 0
+    mut shash: Ptr = ""
+    mut ehash: Ptr = ""
+    mut tmask: i64 = TgtAllStd
+
+    mut eParent: Ptr = 0
+    mut eChild: Ptr = 0
+    mut eGrant: i64 = 0
+
+    mut pos: i64 = 0
+    while pos < rxdLen {
+        let ls: i64 = pos
+        while pos < rxdLen and get8(rxdBuf + pos) != '\n' { pos += 1 }
+        let le: i64 = pos
+        if pos < rxdLen { pos += 1 }
+
+        mut p: i64 = ls
+        while p < le and (get8(rxdBuf + p) == ' ' or get8(rxdBuf + p) == '\t') { p += 1 }
+        if p >= le { continue }
+
+        if get8(rxdBuf + p) == '}' {
+            if name != 0 {
+                lf.addPkg(LockPkg {
+                    name:     name,
+                    ver:      ver,
+                    authMask: authMask,
+                    srcHash:  shash,
+                    eiaHash:  ehash,
+                    tgtMask:  tmask
+                })
+                name = 0
+                ver = ""
+                authMask = 0
+                shash = ""
+                ehash = ""
+                tmask = TgtAllStd
+            } else if eParent != 0 and eChild != 0 {
+                lf.addEdge(eParent, eChild, eGrant)
+                eParent = 0
+                eChild = 0
+                eGrant = 0
+            }
+            continue
+        }
+        if p + 5 <= le and mem_eq(rxdBuf + p, "name:", 5) {
+            name = lkScanQuoted(rxdBuf, le, p + 5)
+        } else if p + 8 <= le and mem_eq(rxdBuf + p, "version:", 8) {
+            ver = lkScanQuoted(rxdBuf, le, p + 8)
+        } else if p + 10 <= le and mem_eq(rxdBuf + p, "auth_mask:", 10) {
+            authMask = lkScanInt(rxdBuf, le, p + 10)
+        } else if p + 14 <= le and mem_eq(rxdBuf + p, "source_blake3:", 14) {
+            shash = lkScanQuoted(rxdBuf, le, p + 14)
+        } else if p + 11 <= le and mem_eq(rxdBuf + p, "eia_blake3:", 11) {
+            ehash = lkScanQuoted(rxdBuf, le, p + 11)
+        } else if p + 12 <= le and mem_eq(rxdBuf + p, "target_mask:", 12) {
+            tmask = lkScanInt(rxdBuf, le, p + 12)
+        } else if p + 7 <= le and mem_eq(rxdBuf + p, "parent:", 7) {
+            eParent = lkScanQuoted(rxdBuf, le, p + 7)
+        } else if p + 6 <= le and mem_eq(rxdBuf + p, "child:", 6) {
+            eChild = lkScanQuoted(rxdBuf, le, p + 6)
+        } else if p + 11 <= le and mem_eq(rxdBuf + p, "grant_mask:", 11) {
+            eGrant = lkScanInt(rxdBuf, le, p + 11)
+        }
+    }
+    return lf
+}

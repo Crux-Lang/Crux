@@ -1,0 +1,92 @@
+// Pointer base+offset decomposition and intra-procedural alias queries.
+
+summon ssa/builders
+
+share const AliasNo: i64   = 0
+share const AliasMust: i64 = 1
+share const AliasMay: i64  = 2
+
+struct AddrBaseOff {
+    base: SsaRef,
+    off:  i64
+}
+
+fn decomposeAddr(addr: SsaRef) -> AddrBaseOff {
+    mut cur: SsaRef = addr
+    mut off: i64 = 0
+    for step of 0..8 {
+        if refTag(cur) != RefTagInst { break }
+        let id: InstId = refIdx(cur)
+        let op: i64 = instOp(id)
+        if op == OpCopy {
+            cur = instA(id)
+        } else if op == OpAdd {
+            let a: SsaRef = instA(id)
+            let b: SsaRef = instB(id)
+            if refTag(b) == RefTagInst and instOp(refIdx(b)) == OpIConst {
+                off += instImm(refIdx(b))
+                cur = a
+            } else if refTag(a) == RefTagInst and instOp(refIdx(a)) == OpIConst {
+                off += instImm(refIdx(a))
+                cur = b
+            } else {
+                break
+            }
+        } else if op == OpSub {
+            let b: SsaRef = instB(id)
+            if refTag(b) == RefTagInst and instOp(refIdx(b)) == OpIConst {
+                off -= instImm(refIdx(b))
+                cur = instA(id)
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    return AddrBaseOff { base: cur, off: off }
+}
+
+fn isIdentifiedObj(ref: SsaRef) -> bool {
+    if refTag(ref) != RefTagInst { return false }
+    let op: i64 = instOp(refIdx(ref))
+    return op == OpAlloca or op == OpGAddr
+}
+
+share fn aliasOpWidth(op: i64) -> i64 {
+    if op == OpLoad8 or op == OpStore8 { return 1 }
+    if op == OpLoad32 or op == OpStore32 { return 4 }
+    return 8
+}
+
+share fn aliasQueryRange(addrA: SsaRef, widthA: i64, addrB: SsaRef, widthB: i64) -> i64 {
+    let a: AddrBaseOff = decomposeAddr(addrA)
+    let b: AddrBaseOff = decomposeAddr(addrB)
+
+    if a.base == b.base {
+        if a.off == b.off and widthA == widthB { return AliasMust }
+        if a.off + widthA <= b.off or b.off + widthB <= a.off { return AliasNo }
+        return AliasMay
+    }
+
+    if isIdentifiedObj(a.base) and isIdentifiedObj(b.base) {
+        if refTag(a.base) == RefTagInst and refTag(b.base) == RefTagInst {
+            let opA: i64 = instOp(refIdx(a.base))
+            let opB: i64 = instOp(refIdx(b.base))
+            if opA == OpGAddr and opB == OpGAddr and instImm(refIdx(a.base)) == instImm(refIdx(b.base)) {
+                if a.off == b.off and widthA == widthB { return AliasMust }
+                if a.off + widthA <= b.off or b.off + widthB <= a.off { return AliasNo }
+                return AliasMay
+            }
+        }
+        return AliasNo
+    }
+
+    if refTag(a.base) == RefTagInst and instOp(refIdx(a.base)) == OpAlloca and refTag(b.base) == RefTagParam {
+        return AliasNo
+    }
+    if refTag(b.base) == RefTagInst and instOp(refIdx(b.base)) == OpAlloca and refTag(a.base) == RefTagParam {
+        return AliasNo
+    }
+    return AliasMay
+}

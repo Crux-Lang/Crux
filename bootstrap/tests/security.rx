@@ -1,0 +1,290 @@
+fn makeRxBuf(tmpl: i64) -> i64 {
+    let n: i64 = str_len(tmpl)
+    let buf: i64 = mem_alloc(n + 1)
+    for i of 0..n {
+        mut c: i64 = get8(tmpl + i)
+        if c == 36 { c = 123 }
+        else if c == 96 { c = 125 }
+        set8(buf + i, c)
+    }
+    set8(buf + n, 0)
+    return buf
+}
+
+fn writeRxSrc(path: i64, tmpl: i64) -> bool {
+    let buf: i64 = makeRxBuf(tmpl)
+    return write_whole_file(path, buf, str_len(tmpl), 420)
+}
+
+fn compileOne(triple: i64, outBin: i64, srcPath: i64) -> i64 {
+    let p: i64 = mem_alloc(8)
+    set64(p, srcPath)
+    return compileFiles(triple, outBin, p, 1)
+}
+
+fn testCoreIoRxdAuth0() -> i64 {
+    let fImin: i64 = "/tmp/p7_imin.rx"
+    let bImin: i64 = "/tmp/p7_imin"
+    writeRxSrc(fImin, "fn main() -> i64 $ let x: i64 = -9223372036854775807 - 1 say(x) return 0 `\n")
+    btCheckEq("compile INT64_MIN say()", compileOne("x86_64-linux-none", bImin, fImin), 0)
+    btCheckEq("run INT64_MIN exit == 0", runBinCapture(bImin), 0)
+    btCheckOutEq("INT64_MIN exact stdout", capOutPtr, capOutLen, "-9223372036854775808\n")
+    os_unlink(fImin) os_unlink(bImin)
+
+    let bigSz: i64 = 4718592
+    let bigBuf: i64 = mem_alloc(bigSz)
+    for i of 0..bigSz { set8(bigBuf + i, (i * 31 + 7) & 255) }
+    let hWant: i64 = mem_alloc(65)
+    let hGot: i64 = mem_alloc(65)
+    blake3_hex(bigBuf, bigSz, hWant)
+    let fBig: i64 = "/tmp/p7_big45m.bin"
+    btCheckTrue("write >4 MiB file (4.5 MiB)", write_whole_file(fBig, bigBuf, bigSz, 420))
+    let rBig: i64 = read_whole_file(fBig)
+    btCheckEq("read_whole_file >4 MiB exact length", io_last_len, bigSz)
+    blake3_hex(rBig, io_last_len, hGot)
+    btCheckStrEq("read_whole_file >4 MiB exact BLAKE3", hGot, hWant)
+    os_unlink(fBig)
+
+    let rnd16: i64 = mem_alloc(16)
+    mem_zero(rnd16, 16)
+    btCheckEq("os_random_bytes returns 16", os_random_bytes(rnd16, 16), 16)
+    btCheckTrue("os_random_bytes non-zero", get64(rnd16) != 0 or get64(rnd16 + 8) != 0)
+
+    btCheckTrue("rxdSelfcheck (tamper, reserved, alias, non-str key, dup key)", rxdSelfcheck())
+    let badMag: i64 = mem_alloc(128)
+    mem_zero(badMag, 128)
+    set32(badMag, 0x12345678)
+    btCheckEq("rxd rejects bad magic", verifyPlate(badMag, 128), RxdErrMagic)
+    btCheckEq("rxd rejects truncated < 128B", verifyPlate(badMag, 32), RxdErrHeader)
+
+    let deep: i64 = mem_alloc(200)
+    mem_copy(deep, "x: ", 3)
+    for i of 0..70 { set8(deep + 3 + i, '[') }
+    set8(deep + 73, '1')
+    for i of 0..70 { set8(deep + 74 + i, ']') }
+    set8(deep + 144, 10)
+    btCheckEq("rxd rejects depth > 64", compileRxdText(deep, 145), 0)
+
+    let pureSrc: i64 = makeRxBuf("fn add(a: i64, b: i64) -> i64 $ return a + b `\n")
+    let leakOs: i64 = makeRxBuf("fn bad() -> i64 $ return os_write(1, 0, 0) `\n")
+    let leakRw: i64 = makeRxBuf("fn bad(p: i64) -> i64 $ return read_whole_file(p) `\n")
+    let leakSc: i64 = makeRxBuf("fn bad() -> i64 $ unchecked $ syscall(1, 1, 0, 0) ` return 0 `\n")
+    let leakSay: i64 = makeRxBuf("fn bad() -> i64 $ say(1) return 0 `\n")
+    btCheckEq("auth0 accepts pure fn", checkAuth0Purity(pureSrc, str_len(pureSrc)), S0_OK)
+    btCheckEq("auth0 rejects os_write", checkAuth0Purity(leakOs, str_len(leakOs)), S0_ERR_AUTH0_LEAK)
+    btCheckEq("auth0 rejects read_whole_file", checkAuth0Purity(leakRw, str_len(leakRw)), S0_ERR_AUTH0_LEAK)
+    btCheckEq("auth0 rejects unchecked/syscall", checkAuth0Purity(leakSc, str_len(leakSc)), S0_ERR_AUTH0_LEAK)
+    btCheckEq("auth0 rejects say()", checkAuth0Purity(leakSay, str_len(leakSay)), S0_ERR_AUTH0_LEAK)
+    return 0
+}
+
+fn testSecurityAndErrorDiags() -> i64 {
+    let f: i64 = "/tmp/p7_sec.rx"
+    let b: i64 = "/tmp/p7_sec_bin"
+
+    writeRxSrc(f, "fn leak(s: secret i64) -> i64 $ if s != 0 $ return 1 ` return 0 ` fn main() -> i64 $ return leak(1) `\n")
+    optDiagJson = true
+    optDiagQuiet = true
+    btCheckEq("CRUX-SEC rejects secret branch (40)", compileOne("x86_64-linux-none", b, f), 40)
+    btCheckTrue("UES-1 JSON contains E-SEC-001", bufContainsBytes(diagSavedBuf, diagSavedLen, "E-SEC-001", 9))
+
+    writeRxSrc(f, "fn leak(s: secret i64) -> i64 $ let q: secret i64 = 100 / s return release_secret(q) ` fn main() -> i64 $ return leak(7) `\n")
+    btCheckEq("CRUX-SEC rejects secret div timing leak (41)", compileOne("x86_64-linux-none", b, f), 41)
+    btCheckTrue("UES-1 JSON contains E-SEC-002", bufContainsBytes(diagSavedBuf, diagSavedLen, "E-SEC-002", 9))
+
+    writeRxSrc(f, "fn leak(s: secret i64) -> i64 $ say(s) return 0 ` fn main() -> i64 $ return leak(7) `\n")
+    btCheckEq("CRUX-SEC rejects secret say() sink (42)", compileOne("x86_64-linux-none", b, f), 42)
+    btCheckTrue("UES-1 JSON contains E-SEC-003", bufContainsBytes(diagSavedBuf, diagSavedLen, "E-SEC-003", 9))
+
+    writeRxSrc(f, "fn leak(t: taint i64) -> i64 $ say(t) return 0 ` fn main() -> i64 $ return leak(7) `\n")
+    btCheckEq("CRUX-SEC rejects taint say() sink (43)", compileOne("x86_64-linux-none", b, f), 43)
+    btCheckTrue("UES-1 JSON contains E-SEC-004", bufContainsBytes(diagSavedBuf, diagSavedLen, "E-SEC-004", 9))
+
+    let exp1: i64 = explainDiag("E-SEC-001")
+    btCheckTrue("explainDiag(E-SEC-001) non-empty", exp1 != 0 and diagOutLen > 20)
+    btCheckEq("explainDiag(UNKNOWN) == 0", explainDiag("E-NO-SUCH"), 0)
+
+    optDiagJson = false
+    optDiagQuiet = false
+
+    writeRxSrc(f, "fn pick(c: secret i64, t: taint i64) -> i64 $ let a: u256 = 111111111111111111111 let b: u256 = 222222222222222222222 let w: secret u256 = ct_select(c, a, b) let n: secret i64 = ct_select(c, 10, 20) let cl: i64 = bless_clean(t) say(release_secret(w)) say(release_secret(n) + cl) return 0 ` fn main() -> i64 $ return pick(1, 5) `\n")
+    btCheckEq("CRUX-SEC accepts wide+narrow secret ct_select", compileOne("x86_64-linux-none", b, f), 0)
+    btCheckEq("wide+narrow ct_select runs exit == 0", runBinCapture(b), 0)
+    btCheckOutEq("wide+narrow ct_select exact stdout", capOutPtr, capOutLen, "111111111111111111111\n15\n")
+
+    os_unlink(f) os_unlink(b)
+    return 0
+}
+
+fn testLanguageSemanticsAndOpt() -> i64 {
+    let f: i64 = "/tmp/p7_lang.rx"
+    let b: i64 = "/tmp/p7_lang_bin"
+
+    optDiagQuiet = true
+    writeRxSrc(f, "fn main() -> i64 $ let x: i64 = 1 x = 2 return x `\n")
+    btCheckTrue("let immutability rejected", compileOne("x86_64-linux-none", b, f) != 0)
+
+    writeRxSrc(f, "const G_IMM: i64 = 9 fn main() -> i64 $ G_IMM = 4 return G_IMM `\n")
+    btCheckEq("const global assign rejected (34)", compileOne("x86_64-linux-none", b, f), 34)
+    optDiagQuiet = false
+
+    writeRxSrc(f, "mut g_after: i64 = 0 fn f_ret() -> i64 $ after $ g_after += 10 ` return 7 ` fn main() -> i64 $ let x: i64 = 41 let x: i64 = x + 1 let w: u256 = 99 let w: u256 = w + 1 mut cnt: i64 = 0 for i of (-9223372036854775807 - 1)..(-9223372036854775805) $ cnt += 1 ` mut bc: i64 = 0 for j of 0..5 $ after $ bc += 1 ` if j == 1 $ continue ` if j == 3 $ break ` ` let rv: i64 = f_ret() say(x) say(w) say(cnt) say(bc) say(rv + g_after) return 0 `\n")
+    btCheckEq("compile shadow + for INT64_MIN + after", compileOne("x86_64-linux-none", b, f), 0)
+    btCheckEq("run shadow + for INT64_MIN + after", runBinCapture(b), 0)
+    btCheckOutEq("shadow/for/after exact stdout", capOutPtr, capOutLen, "42\n100\n3\n4\n17\n")
+
+    btCheckEq("w64_run_10_attacks catches 10/10", w64Run10Attacks(), 10)
+    let bRel: i64 = "/tmp/p7_lang_rel"
+    optRelease = true
+    btCheckEq("compile --release (SSA + AST opt + RXDB)", compileOne("x86_64-linux-none", bRel, f), 0)
+    optRelease = false
+    btCheckTrue("release V-Cert hash non-zero", ssaCert32 != 0 and (get64(ssaCert32) != 0 or get64(ssaCert32 + 8) != 0))
+    btCheckEq("run --release binary exit == 0", runBinCapture(bRel), 0)
+    btCheckOutEq("--release stdout identical to dev", capOutPtr, capOutLen, "42\n100\n3\n4\n17\n")
+
+    os_unlink(f) os_unlink(b) os_unlink(bRel)
+    return 0
+}
+
+fn testContainersPolicyWasmVm() -> i64 {
+    let f: i64 = "/tmp/p7_pol.rx"
+    let b: i64 = "/tmp/p7_pol_bin"
+
+    btCheckEq("TGT_UNKNOWN word_bits == 0", targetBits(TargetId.Unknown), 0)
+    btCheckEq("TGT_UNKNOWN page_size == 0", targetPage(TargetId.Unknown), 0)
+    btCheckEq("TGT_UNKNOWN cacheline == 0", targetLine(TargetId.Unknown), 0)
+    btCheckEq("TGT_UNKNOWN container == 0", targetFormat(TargetId.Unknown), 0)
+    btCheckEq("TGT_UNKNOWN unwind == UNW_NONE", targetUnwind(TargetId.Unknown), UnwindId.Empty)
+
+    writeRxSrc(f, "fn main() -> i64 $ return 0 `\n")
+    optRequireSigned = true
+    btCheckEq("--require-signed rejects c99 (15)", compileOne("c99-posix-none", "/tmp/p7_c99.c", f), 15)
+    btCheckEq("--require-signed accepts x86_64 ELF64 (0)", compileOne("x86_64-linux-none", b, f), 0)
+    optRequireSigned = false
+
+    optAuthCeiling = 0
+    btCheckEq("--auth-ceiling=0 accepts pure fn", compileOne("x86_64-linux-none", b, f), 0)
+    writeRxSrc(f, "fn main() -> i64 $ say(1) return 0 `\n")
+    optDiagQuiet = true
+    btCheckEq("--auth-ceiling=0 rejects say() IO (78)", compileOne("x86_64-linux-none", b, f), 78)
+    optDiagQuiet = false
+    optAuthCeiling = -1
+
+    writeRxSrc(f, "fn main() -> i64 $ let one: u1024 = 1 let big: u1024 = (one << 1023) + 12345 let q: u1024 = big / 3 let r: u1024 = big % 3 if q * 3 + r != big $ return 1 ` say(r) return 0 `\n")
+    btCheckEq("compile >=2^1023 div (x64)", compileOne("x86_64-linux-none", b, f), 0)
+    btCheckEq("run >=2^1023 div (x64)", runBinCapture(b), 0)
+    btCheckOutEq(">=2^1023 div x64 stdout exact", capOutPtr, capOutLen, "2\n")
+    btCheckEq("run >=2^1023 div (VM)", runOracleFile(f), 0)
+
+    writeRxSrc(f, "fn main() -> i64 $ mut a: i64 = -9223372036854775807 - 1 mut b: i64 = -1 return a / b `\n")
+    btCheckEq("VM traps INT64_MIN / -1 (102)", runOracleFile(f), 102)
+
+    writeRxSrc(f, "fn add(a: i64, b: i64) -> i64 $ return a + b ` fn main() -> i64 $ return add(1) `\n")
+    btCheckTrue("VM rejects wrong call arg count", runOracleFile(f) != 0)
+
+    writeRxSrc(f, "fn main() -> i64 $ break return 0 `\n")
+    btCheckTrue("VM rejects stray break", runOracleFile(f) != 0)
+
+    os_unlink(f) os_unlink(b)
+    return 0
+}
+
+fn testHardeningChecks() -> i64 {
+    let f: i64 = "/tmp/p7_sov.rx"
+    let b1: i64 = "/tmp/p7_sov_b1"
+    let b2: i64 = "/tmp/p7_sov_b2"
+
+    writeRxSrc(f, "fn main() -> i64 $ mut say: i64 = 41 say = say + 1 say(say) say 99 return 0 `\n")
+    btCheckEq("39-kw: compile say as local var + prelude call", compileOne("x86_64-linux-none", b1, f), 0)
+    btCheckEq("39-kw: run say prelude test", runBinCapture(b1), 0)
+    btCheckOutEq("39-kw: say var + say sugar stdout exact", capOutPtr, capOutLen, "42\n99\n")
+
+    let s16Ok: i64 = makeRxBuf("fn main() -> i64 $ mut x: i64 = 0 while x < 3 $ x = x + 1 ` return 0 `\n")
+    let s16Bad: i64 = makeRxBuf("enum E $ A ` fn main() -> i64 $ return 0 `\n")
+    btCheckEq("strict16 accepts frozen 16-kw S0", checkS0Strict16(s16Ok, str_len(s16Ok), false), S0_OK)
+    btCheckEq("strict16 rejects enum", checkS0Strict16(s16Bad, str_len(s16Bad), false), S0_ERR_NON_S0_KW)
+
+    let badX64: i64 = mem_alloc(4)
+    set8(badX64, 0xFA)
+    btCheckEq("ISA decoder rejects x64 CLI (0xFA)", isaVerifyTextBuf(62, badX64, 1, 0, 0), W128_ERR_ISA_DECODE)
+    let badA64: i64 = mem_alloc(4)
+    set32(badA64, 0)
+    btCheckEq("ISA decoder rejects ARM64 unallocated 0", isaVerifyTextBuf(183, badA64, 4, 0, 0), W128_ERR_ISA_DECODE)
+    let badRv: i64 = mem_alloc(4)
+    set32(badRv, 0x0000007F)
+    btCheckEq("ISA decoder rejects RV64 illegal opcode", isaVerifyTextBuf(243, badRv, 4, 0, 0), W128_ERR_ISA_DECODE)
+
+    writeRxSrc(f, "fn dead_unused(x: i64) -> i64 $ return x * 999 ` fn live(x: i64) -> i64 $ return x + 7 ` fn main() -> i64 $ say(live(35)) return 0 `\n")
+    let cdir: i64 = "/tmp/p7_rxdb_cache_dir"
+    runShCapture("/bin/rm -rf /tmp/p7_rxdb_cache_dir")
+    optRelease = true
+    optCacheDir = cdir
+    btCheckEq("compile --release --cache-dir (miss)", compileOne("x86_64-linux-none", b1, f), 0)
+    btCheckTrue("BFS pruned dead_unused fn", rxdbPrunedFns >= 1)
+    btCheckTrue("first compile was cache miss", not lastCacheHit)
+    btCheckEq("compile --release --cache-dir (hit)", compileOne("x86_64-linux-none", b2, f), 0)
+    btCheckTrue("second compile was verified .rxdb cache hit", lastCacheHit)
+    optRelease = false
+    optCacheDir = 0
+    let img1: i64 = read_whole_file(b1)
+    let sz1: i64 = io_last_len
+    let img2: i64 = read_whole_file(b2)
+    let sz2: i64 = io_last_len
+    btCheckTrue(".rxdb cached binary bit-identical", sz1 == sz2 and sz1 > 0 and mem_eq(img1, img2, sz1))
+    runShCapture("/bin/rm -rf /tmp/p7_rxdb_cache_dir")
+
+    let dv: i64 = mem_alloc(24)
+    btCheckTrue("DVAM create RW+RX pair succeeds", os_dvam_create(4096, dv))
+    let rw: i64 = get64(dv + 0)
+    let rx: i64 = get64(dv + 8)
+    let dfd: i64 = get64(dv + 16)
+    set32(rw, 0x9090C390)
+    os_dvam_finish(rw, dfd, 4096)
+    btCheckEq("DVAM RX view matches sealed RW bytes", get32(rx), 0x9090C390)
+    os_munmap(rx, 4096)
+
+    btCheckEq("pure-Crux real binary 6-fault suite (6/6)", faultRunRealBinarySuite(), 6)
+    btCheckEq("pure-Crux 3-way differential fuzz (6 cases)", fuzzRunDifferential(6, 777), 0)
+
+    os_unlink(f) os_unlink(b1) os_unlink(b2)
+    return 0
+}
+
+fn runTestSecurityDiag(rootDir: i64, bootC1Exe: i64) -> i64 {
+    put_str("\n[7/7] test_security_diag\n")
+    testCoreIoRxdAuth0()
+    testSecurityAndErrorDiags()
+    testLanguageSemanticsAndOpt()
+    testContainersPolicyWasmVm()
+    testHardeningChecks()
+
+    let auth0Mods: i64 = mem_alloc(17 * 8)
+    set64(auth0Mods + 0,   "core/sha256.rx")
+    set64(auth0Mods + 8,   "core/map.rx")
+    set64(auth0Mods + 16,  "driver/target.rx")
+    set64(auth0Mods + 24,  "rxd/plate.rx")
+    set64(auth0Mods + 32,  "rxd/compile.rx")
+    set64(auth0Mods + 40,  "rxd/selfcheck.rx")
+    set64(auth0Mods + 48,  "seed/diag/codes.rx")
+    set64(auth0Mods + 56,  "seed/diag/report.rx")
+    set64(auth0Mods + 64,  "seed/sema/check.rx")
+    set64(auth0Mods + 72,  "verify/stage0.rx")
+    set64(auth0Mods + 80,  "verify/relax.rx")
+    set64(auth0Mods + 88,  "verify/proof.rx")
+    set64(auth0Mods + 96,  "verify/w128/cfg.rx")
+    set64(auth0Mods + 104, "verify/w128/isadec.rx")
+    set64(auth0Mods + 112, "verify/eia/format.rx")
+    set64(auth0Mods + 120, "verify/eia/locate.rx")
+    set64(auth0Mods + 128, "seed/out/rxdb.rx")
+    for i of 0..17 {
+        let rel: i64 = get64(auth0Mods + i * 8)
+        let full: i64 = join_path(rootDir, rel)
+        let src: i64 = read_whole_file(full)
+        btCheckEq(strCat2("auth0 pure: ", rel), checkAuth0Purity(src, io_last_len), S0_OK)
+    }
+    if bootC1Exe != 0 {
+        btCheckEq("CLI --explain E-SEC-001 exit == 0", runRunner2Capture(bootC1Exe, "--explain", "E-SEC-001"), 0)
+        btCheckTrue("CLI --explain mentions secret", bufContainsBytes(capOutPtr, capOutLen, "secret", 6))
+    }
+    return 0
+}

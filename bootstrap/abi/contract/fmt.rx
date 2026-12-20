@@ -1,0 +1,82 @@
+// UEIA v1 wire sizes, flags, header and record offsets, and table helpers
+
+summon abi/defs
+
+// Fixed binary record sizes in bytes
+share const HeaderBytes: i64 = 144
+share const SymbolBytes: i64 = 64
+share const FieldBytes: i64  = 32
+share const HoleBytes: i64   = 32
+share const AfterBytes: i64  = 16
+
+// Header capability and security bitflags
+share const FlagCheckStack: i64  = 1
+share const FlagSealed: i64      = 2
+share const FlagControlFlow: i64 = 4
+share const FlagPure: i64        = 8
+
+// Byte offsets inside the 144-byte contract header
+share const HeaderMagic: i64      = 0
+share const HeaderMajor: i64      = 4
+share const HeaderMinor: i64      = 6
+share const HeaderIsa: i64        = 8
+share const HeaderFlags: i64      = 12
+share const HeaderEpoch: i64      = 16
+share const HeaderAuth: i64       = 24
+share const HeaderSymbols: i64    = 32
+share const HeaderFields: i64     = 36
+share const HeaderHoles: i64      = 40
+share const HeaderTotal: i64      = 44
+share const HeaderCodeOffset: i64 = 48
+share const HeaderCodeSize: i64   = 56
+share const HeaderSealTag: i64    = 64
+share const HeaderSeal: i64       = 72
+share const HeaderTableHash: i64  = 104
+share const HeaderReserved: i64   = 136
+
+// Byte offsets inside a 64-byte symbol contract record
+share const SymbolKey: i64        = 0
+share const SymbolSig: i64        = 8
+share const SymbolCodeOffset: i64 = 40
+share const SymbolEpoch: i64      = 48
+share const SymbolAuth: i64       = 56
+
+// Byte offsets inside a 32-byte struct field layout record
+share const FieldOwner: i64  = 0
+share const FieldName: i64   = 8
+share const FieldOffset: i64 = 16
+share const FieldSize: i64   = 24
+
+// Byte offsets inside a 32-byte relocation hole record
+share const HoleOffset: i64   = 0
+share const HoleKind: i64     = 8
+share const HoleRequired: i64 = 12
+share const HoleOwner: i64    = 16
+share const HoleName: i64     = 24
+
+share fn contractFlags(isa: i64, auth: i64) -> i64 {
+    mut flags: i64 = FlagSealed
+    if auth == 0 { flags = flags | FlagPure }
+    if isa == ABI_ISA_X64 or isa == ABI_ISA_ARM64 { flags = flags | FlagControlFlow }
+    return flags
+}
+
+share fn contractTableSize(symbols: i64, fields: i64, holes: i64) -> i64 {
+    return symbols * SymbolBytes + fields * FieldBytes + holes * HoleBytes
+}
+
+share fn contractSymbols(blob: i64) -> i64 {
+    return blob + HeaderBytes
+}
+
+share fn contractFields(blob: i64) -> i64 {
+    let symbols: i64 = get32(blob + HeaderSymbols)
+    return blob + HeaderBytes + symbols * SymbolBytes
+}
+
+// Returns pointer to the start of the relocation hole table inside a contract blob
+share fn contractHoles(blob: i64) -> i64 {
+    let symbols: i64 = get32(blob + HeaderSymbols)
+    let fields: i64 = get32(blob + HeaderFields)
+    return blob + HeaderBytes + symbols * SymbolBytes + fields * FieldBytes
+}

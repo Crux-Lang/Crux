@@ -1,0 +1,81 @@
+summon {
+    core {
+        bytes
+        blake3
+        sha256
+        map
+    }
+    driver/target
+    driver/bundler
+    rxd/selfcheck
+    verify {
+        stage0
+        w128/attacks
+        relax
+        proof
+        eia/relink
+        ddc
+    }
+    seed {
+        lex/loader
+        parse/program
+        out/driver
+        vm/exec
+    }
+    ./fuzz
+}
+
+summon {
+    ./harness
+    ./core
+    ./hygiene
+    ./witness
+    ./proof
+    ./oracle
+    ./multios
+    ./security
+    ./abimath
+}
+
+fn hasBootManifest(dir: i64) -> bool {
+    let st: i64 = mem_alloc(144)
+    return os_stat_size(join_path(dir, "crux.boot.rxd"), st) > 0
+}
+
+fn main(argc: i64, argv: i64) -> i64 {
+    extent_init(268435456)
+    let cwd: i64 = mem_alloc(4096)
+    mut base: i64 = "."
+    if os_getcwd(cwd, 4096) > 0 { base = cwd }
+    mut rootDir: i64 = base
+    mut c1Exe: i64 = 0
+    if argc >= 2 {
+        rootDir = get64(argv + 8)
+    } else if not hasBootManifest(rootDir) {
+        let sub: i64 = join_path(base, "bootstrap")
+        if hasBootManifest(sub) { rootDir = sub }
+        else {
+            let sub2: i64 = join_path(base, "crux/bootstrap")
+            if hasBootManifest(sub2) { rootDir = sub2 }
+        }
+    }
+    if argc >= 3 { c1Exe = get64(argv + 16) }
+
+    if not hasBootManifest(rootDir) {
+        put_err("error: cannot locate bootstrap/ (missing crux.boot.rxd) at: ")
+        put_err(rootDir)
+        put_err("\nusage: boot_tests [path/to/bootstrap] [path/to/crux-boot]\n")
+        return 64
+    }
+
+    runTestCore()
+    runTestHygieneS0()
+    runTestWitnessRelax()
+    runTestProofTarget()
+    runTestCompilerOracle(rootDir, c1Exe)
+    runTestMultiOsEia(rootDir, c1Exe)
+    runTestSecurityDiag(rootDir, c1Exe)
+    runTestAbiMath()
+    put_str("\n")
+    return btSummary("bootstrap tests")
+}

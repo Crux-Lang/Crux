@@ -1,0 +1,150 @@
+// Mach-O 64 chained fixups builder
+
+summon bootstrap/core/bytes
+summon bootstrap/abi/defs
+
+// Dyld chained fixup constants
+share const DyldPtr64Offset: i64 = 6
+share const DyldImportStd: i64   = 1
+
+const DyldFixupsHeaderBytes: i64 = 32
+const DyldSegInfoBytes: i64      = 24
+const DyldFixupsClearBytes: i64  = 512
+const DyldBindFlag: i64          = -9223372036854775807 - 1
+const DyldSymbolSlotCap: i64     = 12
+
+// Align byte offset to 8 bytes
+fn alignMachoEight(value: i64) -> i64 {
+    return (value + 7) & (-8)
+}
+
+// Compute aligned starts-in-image header size
+fn calcImageStartsSize(segCount: i64) -> i64 {
+    return alignMachoEight(4 + segCount * 4)
+}
+
+// Append one Mach-O symbol name
+fn pushMachoSymbol(symbols: Ptr, count: i64, name: Ptr) -> i64 {
+    set64(symbols + count * 8, name)
+    return count + 1
+}
+
+fn collectMachoImports(wireMask: i64, symbols: Ptr) -> i64 {
+    mut count: i64 = 0
+    count = pushMachoSymbol(symbols, count, "_exit")
+    if (wireMask & CSL_GRP_STDIO) != 0 {
+        count = pushMachoSymbol(symbols, count, "_write")
+        count = pushMachoSymbol(symbols, count, "_read")
+    }
+    if (wireMask & (CSL_GRP_MEM | CSL_GRP_JIT)) != 0 {
+        count = pushMachoSymbol(symbols, count, "_mmap")
+        count = pushMachoSymbol(symbols, count, "_munmap")
+    }
+    if (wireMask & CSL_GRP_JIT) != 0 {
+        count = pushMachoSymbol(symbols, count, "_pthread_jit_write_protect_np")
+        count = pushMachoSymbol(symbols, count, "_sys_icache_invalidate")
+    }
+    if (wireMask & CSL_GRP_FS) != 0 {
+        count = pushMachoSymbol(symbols, count, "_open")
+        count = pushMachoSymbol(symbols, count, "_close")
+    }
+    if (wireMask & CSL_GRP_RAND) != 0 {
+        count = pushMachoSymbol(symbols, count, "_arc4random_buf")
+    }
+    return count
+}
+
+fn encodeBindSlot(ordinal: i64, isLast: bool) -> i64 {
+    let nextStride: i64 = if isLast { 0 } else { 2 }
+    return DyldBindFlag | (nextStride << 51) | (ordinal & 0xFFFFFF)
+}
+
+fn writeGotChain(gotOut: Ptr, count: i64) {
+    for i of 0..count {
+        set64(gotOut + i * 8, encodeBindSlot(i, i + 1 >= count))
+    }
+}
+
+fn writeFixupsHeader(out: Ptr, startsOff: i64, importsOff: i64, symbolsOff: i64, count: i64) {
+    set32(out + 0, 0)
+    set32(out + 4, startsOff)
+    set32(out + 8, importsOff)
+    set32(out + 12, symbolsOff)
+    set32(out + 16, count)
+    set32(out + 20, DyldImportStd)
+    set32(out + 24, 0)
+}
+
+fn writeImageStarts(out: Ptr, startsOff: i64, segCount: i64, dataConstIndex: i64, imageHeaderSize: i64) {
+    set32(out + startsOff + 0, segCount)
+    set32(out + startsOff + 4 + dataConstIndex * 4, imageHeaderSize)
+}
+
+// Write data-const segment fixup info
+fn writeSegmentStarts(out: Ptr, segInfoOff: i64, pageSize: i64, dataConstVmOff: i64) {
+    set32(out + segInfoOff + 0, DyldSegInfoBytes)
+    set16(out + segInfoOff + 4, pageSize)
+    set16(out + segInfoOff + 6, DyldPtr64Offset)
+    set64(out + segInfoOff + 8, dataConstVmOff)
+    set32(out + segInfoOff + 16, 0)
+    set16(out + segInfoOff + 20, 1)
+    set16(out + segInfoOff + 22, 0)
+}
+
+fn writeImportEntry(out: Ptr, importsOff: i64, index: i64, poolPos: i64) {
+    set32(out + importsOff + index * 4, 1 | ((poolPos & 0x7FFFFF) << 9))
+}
+
+fn appendSymbolName(out: Ptr, symbolsOff: i64, poolPos: i64, name: Ptr) -> i64 {
+    let nameLen: ByteLen = str_len(name)
+    mem_copy(out + symbolsOff + poolPos, name, nameLen + 1)
+    return poolPos + nameLen + 1
+}
+
+fn writeImportPool(out: Ptr, importsOff: i64, symbolsOff: i64, symbols: Ptr, count: i64) -> i64 {
+    mut poolPos: i64 = 1
+    for i of 0..count {
+        writeImportEntry(out, importsOff, i, poolPos)
+        poolPos = appendSymbolName(out, symbolsOff, poolPos, get64(symbols + i * 8))
+    }
+    return poolPos
+}
+
+share struct MachoFixups {
+    len:      i64,
+    symCount: i64
+}
+
+// Emit Mach-O chained fixups payload
+share fn emitMachoFixups(
+    wireMask: i64,
+    dataConstIndex: i64,
+    dataConstVmOff: i64,
+    pageSize: i64,
+    fixupsOut: Ptr,
+    gotOut: Ptr
+) -> MachoFixups {
+    let symbols: Ptr = mem_alloc(DyldSymbolSlotCap * 8)
+    let count: i64 = collectMachoImports(wireMask, symbols)
+    if gotOut != 0 {
+        writeGotChain(gotOut, count)
+    }
+
+    mem_zero(fixupsOut, DyldFixupsClearBytes)
+    let segCount: i64 = dataConstIndex + 1
+    let startsOff: i64 = DyldFixupsHeaderBytes
+    let imageHeaderSize: i64 = calcImageStartsSize(segCount)
+    let segInfoOff: i64 = startsOff + imageHeaderSize
+    let importsOff: i64 = segInfoOff + DyldSegInfoBytes
+    let symbolsOff: i64 = importsOff + count * 4
+
+    writeFixupsHeader(fixupsOut, startsOff, importsOff, symbolsOff, count)
+    writeImageStarts(fixupsOut, startsOff, segCount, dataConstIndex, imageHeaderSize)
+    writeSegmentStarts(fixupsOut, segInfoOff, pageSize, dataConstVmOff)
+    let poolEnd: i64 = writeImportPool(fixupsOut, importsOff, symbolsOff, symbols, count)
+
+    return MachoFixups {
+        len:      alignMachoEight(symbolsOff + poolEnd),
+        symCount: count
+    }
+}

@@ -1,0 +1,190 @@
+// Multi-process parallel lex/parse driver using Longest-Processing-Time scheduling
+// and a single shared anonymous mmap page partitioned into 4 SoA IPC columns.
+
+summon {
+    ./common
+    ./loader
+    parse/module
+}
+
+share const ParMaxWorkers: i64 = 16
+const ParColStride: i64        = ParMaxWorkers * 8
+
+struct WorkerResult {
+    pid:    i64,
+    files:  i64,
+    tokens: i64,
+    errors: i64
+}
+
+share mut parLastFiles: i64   = 0
+share mut parLastTokens: i64  = 0
+share mut parLastErrors: i64  = 0
+share mut parLastWorkers: i64 = 0
+
+fn writeWorkerResult(sharedPage: Ptr, workerId: i64, res: WorkerResult) {
+    let pids: Ptr   = sharedPage
+    let files: Ptr  = sharedPage + ParColStride
+    let tokens: Ptr = sharedPage + ParColStride * 2
+    let errors: Ptr = sharedPage + ParColStride * 3
+    set64(pids + workerId * 8, res.pid)
+    set64(files + workerId * 8, res.files)
+    set64(tokens + workerId * 8, res.tokens)
+    set64(errors + workerId * 8, res.errors)
+}
+
+fn readWorkerResult(sharedPage: Ptr, workerId: i64) -> WorkerResult {
+    let pids: Ptr   = sharedPage
+    let files: Ptr  = sharedPage + ParColStride
+    let tokens: Ptr = sharedPage + ParColStride * 2
+    let errors: Ptr = sharedPage + ParColStride * 3
+    return WorkerResult {
+        pid:    get64(pids + workerId * 8),
+        files:  get64(files + workerId * 8),
+        tokens: get64(tokens + workerId * 8),
+        errors: get64(errors + workerId * 8)
+    }
+}
+
+fn sortFilesBySizeDesc(order: Ptr, sizes: Ptr, count: i64) {
+    for i of 0..count { set64(order + i * 8, i) }
+    for i of 1..count {
+        let keyIdx: i64 = get64(order + i * 8)
+        let keySz: i64 = get64(sizes + keyIdx * 8)
+        mut j: i64 = i - 1
+        while j >= 0 and get64(sizes + get64(order + j * 8) * 8) < keySz {
+            set64(order + (j + 1) * 8, get64(order + j * 8))
+            j -= 1
+        }
+        set64(order + (j + 1) * 8, keyIdx)
+    }
+}
+
+fn assignLptBuckets(order: Ptr, sizes: Ptr, count: i64, workers: i64, assign: Ptr) {
+    let loads: Ptr = mem_alloc(workers * 8)
+    mem_zero(loads, workers * 8)
+    for k of 0..count {
+        let idx: i64 = get64(order + k * 8)
+        mut bestW: i64 = 0
+        mut bestLoad: i64 = get64(loads)
+        for w of 1..workers {
+            let ld: i64 = get64(loads + w * 8)
+            if ld < bestLoad {
+                bestLoad = ld
+                bestW = w
+            }
+        }
+        set64(assign + idx * 8, bestW)
+        set64(loads + bestW * 8, bestLoad + get64(sizes + idx * 8))
+    }
+}
+
+fn runParWorker(workerId: i64, paths: Ptr, assign: Ptr, fileCount: i64, sharedPage: Ptr) {
+    mut parsed: i64 = 0
+    mut tokens: i64 = 0
+    mut errs: i64   = 0
+    for i of 0..fileCount {
+        if get64(assign + i * 8) != workerId { continue }
+        let path: Ptr = get64(paths + i * 8)
+        let buf: Ptr = read_whole_file(path)
+        let len: ByteLen = io_last_len
+        if buf == 0 or len <= 0 {
+            errs += 1
+            continue
+        }
+        resetDiags()
+        registerDiagFile(0, path, buf, len)
+        let ts: Ptr = lexSource(0, buf, len, true)
+        let tree: Ptr = parseModule(ts)
+        if hasDiagErrors() or tree == 0 {
+            errs += 1
+        } else {
+            parsed += 1
+            tokens += streamCount(ts)
+        }
+    }
+    writeWorkerResult(
+        sharedPage, workerId,
+        WorkerResult { pid: os_getpid(), files: parsed, tokens: tokens, errors: errs }
+    )
+}
+
+share fn parallelParseFiles(paths: Ptr, fileCount: i64, workerReq: i64, outPids: Ptr) -> i64 {
+    parLastFiles = 0
+    parLastTokens = 0
+    parLastErrors = 0
+    parLastWorkers = 0
+    if paths == 0 or fileCount <= 0 { return -1 }
+
+    mut workers: i64 = workerReq
+    if workers < 1 { workers = 1 }
+    if workers > ParMaxWorkers { workers = ParMaxWorkers }
+    if workers > fileCount { workers = fileCount }
+
+    let sizes: Ptr = mem_alloc(fileCount * 8)
+    let statBuf: Ptr = mem_alloc(144)
+    for i of 0..fileCount {
+        mut sz: i64 = os_stat_size(get64(paths + i * 8), statBuf)
+        if sz < 1 { sz = 1 }
+        set64(sizes + i * 8, sz)
+    }
+
+    let order: Ptr = mem_alloc(fileCount * 8)
+    let assign: Ptr = mem_alloc(fileCount * 8)
+    sortFilesBySizeDesc(order, sizes, fileCount)
+    assignLptBuckets(order, sizes, fileCount, workers, assign)
+
+    let shared: Ptr = os_mmap_shared_rw(4096)
+    if shared == 0 { return -2 }
+    mem_zero(shared, 4096)
+
+    let childPids: Ptr = mem_alloc(workers * 8)
+    for w of 0..workers {
+        let pid: i64 = os_fork()
+        if pid == 0 {
+            runParWorker(w, paths, assign, fileCount, shared)
+            os_exit(0)
+        }
+        set64(childPids + w * 8, pid)
+    }
+
+    let statusBuf: Ptr = mem_alloc(8)
+    for w of 0..workers {
+        let pid: i64 = get64(childPids + w * 8)
+        if pid > 0 { os_wait_pid(pid, statusBuf) }
+        let res: WorkerResult = readWorkerResult(shared, w)
+        if outPids != 0 { set64(outPids + w * 8, res.pid) }
+        parLastFiles += res.files
+        parLastTokens += res.tokens
+        parLastErrors += res.errors
+    }
+    os_munmap(shared, 4096)
+    parLastWorkers = workers
+    return parLastErrors
+}
+
+// CLI: `crux check --parallel <file1.rx> [file2.rx ...]`.
+share fn cmdCheckParallel(argc: i64, argv: Ptr) -> ExitCode {
+    let count: i64 = argc - 3
+    if count <= 0 {
+        put_err("usage: crux check --parallel <file1.rx> [file2.rx ...]\n")
+        return ExitUsage
+    }
+    let paths: Ptr = mem_alloc(count * 8)
+    for i of 0..count { set64(paths + i * 8, argAt(argv, 3 + i)) }
+    let errs: i64 = parallelParseFiles(paths, count, 4, 0)
+    if errs != 0 {
+        put_err("FAIL: parallel check errors=")
+        put_int(errs)
+        put_err("\n")
+        return ExitParse
+    }
+    put_str("parallel check ok: files=")
+    put_int(parLastFiles)
+    put_str(" workers=")
+    put_int(parLastWorkers)
+    put_str(" tokens=")
+    put_int(parLastTokens)
+    put_str("\n")
+    return ExitOk
+}

@@ -1,0 +1,272 @@
+// Closure and function-thunk lowering.
+
+summon ./state
+
+const InitClosureCap: i64 = 128
+const InitCapPoolCap: i64 = 512
+
+share mut lowerNextIrFn: i64 = 0
+
+mut clFnIds: Ptr      = 0
+mut clTrees: Ptr      = 0
+mut clNodes: Ptr      = 0
+mut clCapStarts: Ptr  = 0
+mut clCapCounts: Ptr  = 0
+mut clRetF64s: Ptr    = 0
+mut clThunkSks: Ptr   = 0
+mut closureCap: i64   = 0
+mut closureCount: i64 = 0
+
+mut capNames: Ptr   = 0
+mut capTypes: Ptr   = 0
+mut capPoolCap: i64 = 0
+mut capCount: i64   = 0
+
+fn growClCol(oldBuf: Ptr, count: i64, nextCap: i64) -> Ptr {
+    let nextBuf: Ptr = mem_alloc(nextCap * 8)
+    if oldBuf != 0 and count > 0 { mem_copy(nextBuf, oldBuf, count * 8) }
+    return nextBuf
+}
+
+fn ensureClosureCap(needed: i64) {
+    if clFnIds != 0 and needed < closureCap { return }
+    mut nextCap: i64 = if closureCap > 0 { closureCap } else { InitClosureCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    clFnIds     = growClCol(clFnIds, closureCount, nextCap)
+    clTrees     = growClCol(clTrees, closureCount, nextCap)
+    clNodes     = growClCol(clNodes, closureCount, nextCap)
+    clCapStarts = growClCol(clCapStarts, closureCount, nextCap)
+    clCapCounts = growClCol(clCapCounts, closureCount, nextCap)
+    clRetF64s   = growClCol(clRetF64s, closureCount, nextCap)
+    clThunkSks  = growClCol(clThunkSks, closureCount, nextCap)
+    closureCap  = nextCap
+}
+
+fn ensureCapPoolCap(needed: i64) {
+    if capNames != 0 and needed < capPoolCap { return }
+    mut nextCap: i64 = if capPoolCap > 0 { capPoolCap } else { InitCapPoolCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    capNames   = growClCol(capNames, capCount, nextCap)
+    capTypes   = growClCol(capTypes, capCount, nextCap)
+    capPoolCap = nextCap
+}
+
+share fn resetClosures(firstFreeFn: i64) {
+    ensureClosureCap(0)
+    ensureCapPoolCap(0)
+    lowerNextIrFn = firstFreeFn
+    closureCount = 0
+    capCount = 0
+}
+
+fn makeClosureName(idx: i64) -> InternId {
+    let buf: Ptr = mem_alloc(24)
+    mem_copy(buf, "__cl_", 5)
+    mut len: i64 = 5
+    if idx == 0 {
+        set8(buf + len, '0')
+        return internSlice(buf, len + 1)
+    }
+    let rev: Ptr = mem_alloc(20)
+    mut num: i64 = idx
+    mut digits: i64 = 0
+    while num > 0 {
+        set8(rev + digits, '0' + (num % 10))
+        num = num / 10
+        digits += 1
+    }
+    for k of 0..digits {
+        set8(buf + len, get8(rev + (digits - 1 - k)))
+        len += 1
+    }
+    return internSlice(buf, len)
+}
+
+fn isClosureParam(tree: Ptr, paramList: CstNode, name: InternId) -> bool {
+    let tokens: Ptr = cstTokens(tree)
+    mut param: CstNode = cstFirst(tree, paramList)
+    while param != 0 {
+        if streamVal(tokens, cstTok(tree, param)) == name { return true }
+        param = cstNext(tree, param)
+    }
+    return false
+}
+
+struct CaptureSet {
+    locs:  Ptr,
+    count: i64,
+    cap:   i64
+}
+
+fn recordCapture(name: InternId, capStart: i64, mut caps: CaptureSet) {
+    let locId: LocalId = findLowerLocal(name)
+    if locId < 0 { return }
+    for i of 0..caps.count {
+        if get64(capNames + (capStart + i) * 8) == name { return }
+    }
+    ensureCapPoolCap(capCount)
+    if caps.count >= caps.cap {
+        let nextCap: i64 = caps.cap * 2
+        caps.locs = growClCol(caps.locs, caps.count, nextCap)
+        caps.cap  = nextCap
+    }
+    set64(capNames + capCount * 8, name)
+    set64(capTypes + capCount * 8, lowerLocalType(locId))
+    capCount += 1
+    set64(caps.locs + caps.count * 8, locId)
+    caps.count += 1
+}
+
+// Recursively scan a closure body to collect free outer local variables
+fn scanCaptures(tree: Ptr, node: CstNode, paramList: CstNode, capStart: i64, mut caps: CaptureSet) {
+    if node <= 0 { return }
+    let tokens: Ptr = cstTokens(tree)
+    let kind: i64 = cstKind(tree, node)
+    if kind == NodeIdent or (kind == NodeFieldInit and cstFirst(tree, node) == 0) {
+        let name: InternId = streamVal(tokens, cstTok(tree, node))
+        if not isClosureParam(tree, paramList, name) {
+            recordCapture(name, capStart, caps)
+        }
+        return
+    }
+    mut child: CstNode = cstFirst(tree, node)
+    if (kind == NodeStmtLet or kind == NodeStmtMut or kind == NodeStructLit or kind == NodeClosure) and child != 0 {
+        child = cstNext(tree, child)
+    }
+    while child != 0 {
+        scanCaptures(tree, child, paramList, capStart, caps)
+        child = cstNext(tree, child)
+    }
+}
+
+share fn lowerClosureExpr(tree: Ptr, node: CstNode) -> SsaRef {
+    let paramList: CstNode = cstNthChild(tree, node, 0)
+    let childCount: i64 = cstChildCount(tree, node)
+    let bodyNode: CstNode = cstNthChild(tree, node, childCount - 1)
+    let retTy: TypeId = if childCount == 3 { resolveTypeNode(tree, cstNthChild(tree, node, 1)) } else { TyI64 }
+    let paramCount: i64 = cstChildCount(tree, paramList)
+    let paramTypes: Ptr = if paramCount > 0 { mem_alloc(paramCount * 8) } else { 0 }
+    for pi of 0..paramCount {
+        let pnode: CstNode = cstNthChild(tree, paramList, pi)
+        let ptyNode: CstNode = cstFirst(tree, pnode)
+        set64(paramTypes + pi * 8, if ptyNode != 0 { resolveTypeNode(tree, ptyNode) } else { TyI64 })
+    }
+
+    let capStart: i64 = capCount
+    mut caps: CaptureSet = CaptureSet { locs: mem_alloc(32 * 8), count: 0, cap: 32 }
+    scanCaptures(tree, bodyNode, paramList, capStart, caps)
+    let capLocs: Ptr = caps.locs
+    let captured: i64 = caps.count
+
+    let clFnId: FnId = lowerNextIrFn
+    lowerNextIrFn += 1
+    ensureClosureCap(closureCount)
+    let idx: i64 = closureCount
+    set64(clFnIds + idx * 8, clFnId)
+    set64(clTrees + idx * 8, tree)
+    set64(clNodes + idx * 8, node)
+    set64(clCapStarts + idx * 8, capStart)
+    set64(clCapCounts + idx * 8, captured)
+    set64(clRetF64s + idx * 8, if isFloatType(stripSecType(retTy)) { 1 } else { 0 })
+    set64(clThunkSks + idx * 8, -1)
+    closureCount += 1
+
+    let obj: SsaRef = if captured == 0 {
+        emitGlobalAddr(addIrGlobal(0, false))
+    } else {
+        emitAlloca((1 + captured) * 8)
+    }
+    emitStore64(obj, emitFnAddr(clFnId))
+    for ci of 0..captured {
+        emitStore64(emitAddOffset(obj, (1 + ci) * 8), lowerLocalAddr(get64(capLocs + ci * 8)))
+    }
+    lowerLastType = makeFnType(paramTypes, paramCount, retTy, AuthNone)
+    return obj
+}
+
+share fn lowerFnThunk(skelFnId: FnId) -> SsaRef {
+    let clFnId: FnId = lowerNextIrFn
+    lowerNextIrFn += 1
+    let retTy: TypeId = skelFnRetType(skelFnId)
+    ensureClosureCap(closureCount)
+    let idx: i64 = closureCount
+    set64(clFnIds + idx * 8, clFnId)
+    set64(clTrees + idx * 8, 0)
+    set64(clNodes + idx * 8, 0)
+    set64(clCapStarts + idx * 8, 0)
+    set64(clCapCounts + idx * 8, 0)
+    set64(clRetF64s + idx * 8, if isFloatType(stripSecType(retTy)) { 1 } else { 0 })
+    set64(clThunkSks + idx * 8, skelFnId)
+    closureCount += 1
+
+    // Allocate zero-capture function thunks in static global storage so returning a
+    // function value (directly or inside a struct/optional) never dangles after frame exit.
+    let obj: SsaRef = emitGlobalAddr(addIrGlobal(0, false))
+    emitStore64(obj, emitFnAddr(clFnId))
+    lowerLastType = makeFnType(0, 0, retTy, skelFnAuth(skelFnId))
+    return obj
+}
+
+share fn lowerAllClosures() {
+    mut qi: i64 = 0
+    while qi < closureCount {
+        let name: InternId = makeClosureName(qi)
+        let tree: Ptr      = get64(clTrees + qi * 8)
+        let node: CstNode  = get64(clNodes + qi * 8)
+        let capStart: i64  = get64(clCapStarts + qi * 8)
+        let captured: i64  = get64(clCapCounts + qi * 8)
+        let retF64: bool   = get64(clRetF64s + qi * 8) != 0
+        let thunkSkel: FnId = get64(clThunkSks + qi * 8)
+
+        if thunkSkel >= 0 {
+            let pcnt: i64 = skelFnParamCount(thunkSkel)
+            beginIrFn(name, -1, 1 + pcnt, false, retF64)
+            setIrBlock(newIrBlock())
+            let refs: Ptr = if pcnt > 0 { mem_alloc(pcnt * 8) } else { 0 }
+            for pi of 0..pcnt { set64(refs + pi * 8, makeParamRef(1 + pi)) }
+            let res: SsaRef = emitCall(
+                irFnOfSkel(thunkSkel), skelFnRetType(thunkSkel), SecFlagNone, pushIrArgs(refs, pcnt), pcnt
+            )
+            emitRet(res)
+            endIrFn()
+        } else {
+            let tokens: Ptr = cstTokens(tree)
+            let paramList: CstNode = cstNthChild(tree, node, 0)
+            let paramCount: i64 = cstChildCount(tree, paramList)
+            let bodyNode: CstNode = cstNthChild(tree, node, cstChildCount(tree, node) - 1)
+
+            beginIrFn(name, -1, 1 + paramCount, false, retF64)
+            setIrBlock(newIrBlock())
+            lowerCurTree = tree
+            lowerCurRecvSid = -1
+            lowerCurRecvRef = RefNone
+            lowerCurRetF64 = retF64
+            lowerLocalCount = 0
+            lowerLoopCount = 0
+            lowerAfterCount = 0
+            lowerScopeDepth = 0
+
+            for ci of 0..captured {
+                let slotPtr: SsaRef = emitLoad64(emitAddOffset(makeParamRef(0), (1 + ci) * 8))
+                addLowerLocal(get64(capNames + (capStart + ci) * 8), slotPtr, get64(capTypes + (capStart + ci) * 8))
+            }
+            for pi of 0..paramCount {
+                let pnode: CstNode = cstNthChild(tree, paramList, pi)
+                let ptyNode: CstNode = cstFirst(tree, pnode)
+                let pty: TypeId = if ptyNode != 0 { resolveTypeNode(tree, ptyNode) } else { TyI64 }
+                let slot: SsaRef = emitAlloca(8)
+                emitStore64Sec(slot, makeParamRef(1 + pi), secFlagsFromType(pty))
+                addLowerLocal(streamVal(tokens, cstTok(tree, pnode)), slot, pty)
+            }
+
+            let tailVal: SsaRef = if cstKind(
+                tree, bodyNode
+            ) == NodeBlock { lowerBlock(tree, bodyNode) } else { lowerExpr(tree, bodyNode) }
+            if not blockIsTerminated(irCurBlk) {
+                emitRet(if not isNoneRef(tailVal) { tailVal } else { emitConstI64(0) })
+            }
+            endIrFn()
+        }
+        qi += 1
+    }
+}

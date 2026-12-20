@@ -1,0 +1,95 @@
+// RFC 8289 Controlled Delay (CoDel) queue admission limiter.
+
+summon bootstrap/core/bytes
+
+share struct CoDel {
+    targetNs:     i64,
+    intervalNs:   i64,
+    firstAboveNs: i64,
+    dropNextNs:   i64,
+    drops:        i64,
+    dropping:     bool,
+    inFlight:     i64,
+    maxLimit:     i64
+}
+
+fn codelIsqrt(num: i64) -> i64 {
+    if num <= 1 {
+        return 1
+    }
+    mut x: i64 = num
+    mut y: i64 = (x + 1) >> 1
+    while y < x {
+        x = y
+        y = (x + (num / x)) >> 1
+    }
+    if x < 1 {
+        return 1
+    }
+    return x
+}
+
+fn codelControlLaw(intervalNs: i64, dropCount: i64) -> i64 {
+    return intervalNs / codelIsqrt(dropCount)
+}
+
+share fn codelNew(targetNs: i64, intervalNs: i64, maxLimit: i64) -> CoDel {
+    return CoDel {
+        targetNs:     targetNs,
+        intervalNs:   intervalNs,
+        firstAboveNs: 0,
+        dropNextNs:   0,
+        drops:        0,
+        dropping:     false,
+        inFlight:     0,
+        maxLimit:     maxLimit
+    }
+}
+
+// Decide whether to admit or drop a request based on sojourn time.
+share mut fn CoDel.admit(enqueueNs: i64, nowNs: i64) -> bool {
+    if .inFlight >= .maxLimit {
+        .drops += 1
+        return false
+    }
+
+    let sojourn: i64 = nowNs - enqueueNs
+    if sojourn < .targetNs {
+        .firstAboveNs = 0
+        .dropping = false
+        .inFlight += 1
+        return true
+    }
+
+    if .firstAboveNs == 0 {
+        .firstAboveNs = nowNs + .intervalNs
+        .inFlight += 1
+        return true
+    }
+
+    if not .dropping {
+        if nowNs >= .firstAboveNs {
+            .drops += 1
+            .dropping = true
+            .dropNextNs = nowNs + codelControlLaw(.intervalNs, .drops)
+            return false
+        }
+        .inFlight += 1
+        return true
+    }
+
+    if nowNs >= .dropNextNs {
+        .drops += 1
+        .dropNextNs = nowNs + codelControlLaw(.intervalNs, .drops)
+        return false
+    }
+
+    .inFlight += 1
+    return true
+}
+
+share mut fn CoDel.release() {
+    if .inFlight > 0 {
+        .inFlight -= 1
+    }
+}

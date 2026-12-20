@@ -1,0 +1,116 @@
+summon {
+    ./harness
+    sema/check/program
+    diag/json
+}
+
+// Lex, parse, and type-check a single-file test template.
+share fn checkSnippet(tmpl: Ptr) -> bool {
+    resetDiags()
+    let src: Ptr = makeCode(tmpl)
+    registerDiagFile(0, "test_sema.rx", src, str_len(src))
+    let ts: Ptr = lexSource(0, src, str_len(src), true)
+    let tree: Ptr = parseModule(ts)
+    if hasDiagErrors() {
+        return false
+    }
+    let trees: Ptr = mem_alloc(8)
+    let fids: Ptr = mem_alloc(8)
+    set64(trees, tree)
+    set64(fids, 0)
+    return typeCheckProgram(trees, fids, 1)
+}
+
+share fn hasDiagCode(code: Ptr) -> bool {
+    let jsonOut: Ptr = formatDiags(true)
+    return bufContains(jsonOut, diagOutLen, code)
+}
+
+share fn testOwnershipAndSecurityRules() -> i64 {
+    put_str("[Safety] Ownership, capabilities, secret, and taint rules\n")
+
+    checkTrue("E-EOP-001 rejects say without with io",
+        not checkSnippet("fn f() $ say(\"hi\") `") and hasDiagCode("E-EOP-001"))
+
+    checkTrue("E-EOP-002 rejects value escaping with extent",
+        not checkSnippet(
+            str_join(
+                "fn f() -> i64 $ mut out: i64 = 0\n with extent scratch(cap: 64) $ let p = scratch\n",
+                " out = p `\n return out `"
+            )) and hasDiagCode("E-EOP-002"))
+
+    checkTrue("E-EOP-003 rejects overlapping mut borrow",
+        not checkSnippet("fn g(mut x: i64, mut y: i64) $ x = y `\nfn f() $ mut a: i64 = 1\n g(mut a, mut a) `") and
+            hasDiagCode("E-EOP-003"))
+
+    checkTrue("E-EOP-004 rejects use after pass move",
+        not checkSnippet(
+            str_join(
+                "fn take(x: i64) $ let t = x `\nfn f() -> i64 $ let v: i64 = 7\n take(pass v)\n",
+                " return v `"
+            )) and hasDiagCode("E-EOP-004"))
+
+    checkTrue("E-EOP-005 rejects escaping closure capturing stack mut",
+        not checkSnippet("fn make() -> fn() -> i64 $ mut x: i64 = 1\n return || -> i64 $ return x ` `") and
+            hasDiagCode("E-EOP-005"))
+
+    checkTrue("E-EOP-006 rejects spawn outside with block",
+        not checkSnippet("fn work() $ let a = 1 `\nfn f() $ spawn work() `") and hasDiagCode("E-EOP-006"))
+
+    checkTrue("E-EOP-007 rejects load64 outside unchecked",
+        not checkSnippet("fn f() -> i64 $ return load64(0) `") and hasDiagCode("E-EOP-007"))
+
+    checkTrue("E-SEC-001 rejects if on secret bool",
+        not checkSnippet("fn f(s: secret bool) -> i64 $ if s $ return 1 ` return 0 `") and hasDiagCode("E-SEC-001"))
+
+    checkTrue("E-SEC-002 rejects secret division",
+        not checkSnippet("fn f(s: secret i64) -> secret i64 $ return s / 3 `") and hasDiagCode("E-SEC-002"))
+
+    checkTrue("E-SEC-003 rejects secret flowing to public return",
+        not checkSnippet("fn f(s: secret i64) -> i64 $ return s `") and hasDiagCode("E-SEC-003"))
+
+    checkTrue("E-SEC-004 rejects unblessed taint flowing to trusted sink",
+        not checkSnippet("fn f(t: taint i64) -> i64 $ let clean: i64 = t\n return clean `") and
+            hasDiagCode("E-SEC-004"))
+
+    checkTrue("E-SEC-005 rejects indexing slice with secret index",
+        not checkSnippet("fn f(arr: [i64], idx: secret i64) -> i64 $ return arr[idx] `") and hasDiagCode("E-SEC-005"))
+
+    checkTrue("E-SEC-006 rejects secret extent capacity",
+        not checkSnippet("fn f(n: secret i64) $ with extent e(cap: n) $ let a = 1 ` `") and hasDiagCode("E-SEC-006"))
+    return 0
+}
+
+share fn testBakeEvalLaws() -> i64 {
+    put_str("[Safety] Compile-time bake VM laws CE1..CE7\n")
+
+    let caughtOk: bool = checkSnippet("bake fn g() -> i64 ! i64 $ fail 7 `\nconst RES: i64 = g() catch 99\n")
+    let resGlob: i64 = findGlobal(internStr("RES"))
+    checkTrue("CE1: caught fail evaluates cleanly to 99",
+        caughtOk and globalVal(resGlob) == 99)
+
+    checkTrue("CE1: unhandled fail at bake root -> E-CE1-001",
+        not checkSnippet("bake fn g() -> i64 ! i64 $ fail 7 `\nconst BAD: i64 = g()\n") and hasDiagCode("E-CE1-001"))
+
+    checkTrue("CE2: div-by-zero not caught by catch -> E-CE2-001",
+        not checkSnippet("const BAD: i64 = (10 / 0) catch 42\n") and hasDiagCode("E-CE2-001"))
+
+    checkTrue("CE2: panic not caught by catch -> E-CE2-001",
+        not checkSnippet("bake fn boom() -> i64 $ panic(\"boom\")\n return 0 `\nconst BAD: i64 = boom() catch 1\n") and
+            hasDiagCode("E-CE2-001"))
+
+    checkTrue("CE4: ambient authority in bake -> E-CE4-001",
+        not checkSnippet("fn noisy() with io -> i64 $ return 1 `\nconst BAD: i64 = noisy()\n") and
+            hasDiagCode("E-CE4-001"))
+
+    checkTrue("CE5: infinite loop hits fuel cap -> E-CE5-001",
+        not checkSnippet("bake fn spin() -> i64 $ while true $ let x = 1 `\n return 0 `\nconst BAD: i64 = spin()\n") and
+            hasDiagCode("E-CE5-001"))
+
+    checkTrue("CE6: NaN bit-cast in bake -> E-CE6-001",
+        not checkSnippet("const BAD: u64 = f64_to_bits(0.0 / 0.0)\n") and hasDiagCode("E-CE6-001"))
+
+    checkTrue("CE7: cyclic const A=B, B=A -> E-CE7-001",
+        not checkSnippet("const A: i64 = B\nconst B: i64 = A\n") and hasDiagCode("E-CE7-001"))
+    return 0
+}

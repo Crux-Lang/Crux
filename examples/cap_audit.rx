@@ -1,0 +1,78 @@
+// Security & capability demo showing Crux's compile-time `secret` / `taint`
+// safety checks alongside runtime attenuated capability tokens (`std/cap`).
+
+summon {
+    std/cap [CapFlagRead, CapFlagWrite, CapFlagAdmin, CapToken, capMint]
+    std/prelude [stdClamp]
+}
+
+enum InputErr {
+    NegativeLimit,
+    ExceedsMax
+}
+
+// Branchless constant-time pricing selection over secret inputs.
+fn selectTierRate(isVip: secret bool, vipRate: secret i64, stdRate: secret i64) -> i64 {
+    mut chosen: i64 = 0
+    with secret extent scratch(4KB) {
+        let rate: secret i64 = ct_select(isVip, vipRate, stdRate)
+        chosen = release_secret(rate)
+    }
+    return chosen
+}
+
+// Untrusted `taint` inputs must be guarded before calling `bless_clean`.
+fn sanitizeQuota(raw: taint i64, allowInput: bool) -> i64 ! InputErr {
+    ensure allowInput else {
+        fail InputErr.NegativeLimit
+    }
+    let clean: i64 = bless_clean(raw)
+    ensure clean >= 0 else {
+        fail InputErr.NegativeLimit
+    }
+    ensure clean <= 10000 else {
+        fail InputErr.ExceedsMax
+    }
+    return stdClamp(clean, 10, 5000)
+}
+
+fn main() -> i64 with io.stdout {
+    mut passed: i64 = 0
+    with extent arena(1MB) {
+        // 1. Constant-time secret selection.
+        let vipFlag: secret bool = true
+        let vipPrice: secret i64 = 19
+        let stdPrice: secret i64 = 49
+        let rate: i64 = selectTierRate(vipFlag, vipPrice, stdPrice)
+        if rate == 19 {
+            passed += 1
+        }
+        say("selected rate:", rate)
+
+        // 2. Taint validation + sanitization.
+        let untrusted: taint i64 = 7500
+        let quota: i64 = sanitizeQuota(untrusted, true) catch 0
+        if quota == 5000 {
+            passed += 1
+        }
+        say("sanitized quota:", quota)
+
+        // 3. Capability token attenuation (least privilege).
+        let key: Ptr = "0123456789abcdef0123456789abcdef"
+        let rootRights: i64 = CapFlagRead | CapFlagWrite | CapFlagAdmin
+        let rootTok: CapToken = capMint(key, 42, rootRights, 10000)
+        let roTok: CapToken = rootTok.attenuate(key, CapFlagRead, 5000)
+
+        let canRead: bool = roTok.verify(key, CapFlagRead, 1000)
+        let canWrite: bool = roTok.verify(key, CapFlagWrite, 1000)
+        let canAdmin: bool = roTok.verify(key, CapFlagAdmin, 1000)
+        if canRead and not canWrite and not canAdmin {
+            passed += 1
+            say("attenuated token: read=allowed write=denied admin=denied")
+        }
+    }
+    if passed != 3 {
+        return 1
+    }
+    return 0
+}

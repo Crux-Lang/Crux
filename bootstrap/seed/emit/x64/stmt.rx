@@ -1,0 +1,247 @@
+summon ./expr
+
+fn x64StoreLocal(off: i64, ty: i64) -> i64 {
+    if typeWide(ty) {
+        x64LeaRdiRbp(off)
+        x64MovRsiRsp()
+        x64CallHelper(X64Helper.Copy128)
+        x64AddRsp(128)
+    } else {
+        x64StoreRbp(off)
+    }
+    return 0
+}
+
+share fn x64StoreBss(off: i64, ty: i64) -> i64 {
+    if typeWide(ty) {
+        x64MovRdiPatch(X64Helper.BssAddr, off)
+        x64MovRsiRsp()
+        x64CallHelper(X64Helper.Copy128)
+        x64AddRsp(128)
+    } else {
+        emitByte(0x50)                                         // push rax (value)
+        x64MovRaxPatch(X64Helper.BssAddr, off)
+        emitByte(0x59)                                         // pop rcx (value)
+        emitByte(0x48) emitByte(0x89) emitByte(0x08)           // mov [rax], rcx
+    }
+    return 0
+}
+
+share fn x64ZeroSret() -> i64 {
+    x64LoadRbp(emitSretOff)
+    emitByte(0x48) emitByte(0x89) emitByte(0xC7)               // mov rdi, rax (sret ptr)
+    emitByte(0x48) emitByte(0x31) emitByte(0xF6)               // xor rsi, rsi (0)
+    emitByte(0x48) emitByte(0x31) emitByte(0xD2)               // xor rdx, rdx (unsigned)
+    x64CallHelper(X64Helper.Widen1024)
+    return 0
+}
+
+fn x64StmtBlock(node: i64) -> i64 {
+    let saved: i64 = emitLocCount
+    mut cur: i64 = astGet(node, AstA)
+    while cur != 0 {
+        x64EmitStmt(cur)
+        cur = astGet(cur, AstNext)
+    }
+    emitLocCount = saved
+    return 0
+}
+
+fn x64StmtLet(node: i64) -> i64 {
+    if emitLocCount >= 1024 {
+        emitErr = 70
+        return 0
+    }
+    let ty: i64 = astGet(node, AstType)
+    x64EmitExprAs(astGet(node, AstA), ty)
+    if typeWide(ty) { emitFrame += 128 } else { emitFrame += 8 }
+    let off: i64 = -emitFrame
+    let rec: i64 = emitLocs + emitLocCount * LocRecSize
+    set64(rec + LocName, astGet(node, AstName))
+    set64(rec + LocLen, astGet(node, AstNameLen))
+    set64(rec + LocOff, off)
+    set64(rec + LocFlags, 0)
+    set64(rec + LocType, ty)
+    emitLocCount += 1
+    x64StoreLocal(off, ty)
+    return 0
+}
+
+fn x64StmtAssign(node: i64) -> i64 {
+    let name: i64 = astGet(node, AstName)
+    let len: i64 = astGet(node, AstNameLen)
+    let lidx: i64 = emitFindLocal(name, len)
+    if lidx >= 0 {
+        let rec: i64 = emitLocs + lidx * LocRecSize
+        let ty: i64 = get64(rec + LocType)
+        x64EmitExprAs(astGet(node, AstA), ty)
+        x64StoreLocal(get64(rec + LocOff), ty)
+        return 0
+    }
+    let gidx: i64 = emitFindGlob(name, len)
+    if gidx >= 0 {
+        let rec: i64 = emitGlobs + gidx * GlobRecSize
+        if get64(rec + GlobFlags) != 0 {
+            emitErr = 31
+            return 0
+        }
+        let ty: i64 = get64(rec + GlobType)
+        x64EmitExprAs(astGet(node, AstA), ty)
+        x64StoreBss(get64(rec + GlobBssOff), ty)
+        return 0
+    }
+    emitErr = 30
+    return 0
+}
+
+fn x64StmtRet(node: i64) -> i64 {
+    let val: i64 = astGet(node, AstA)
+    if typeWide(emitRetType) {
+        if val != 0 {
+            x64EmitExprAs(val, emitRetType)
+            x64LoadRbp(emitSretOff)
+            emitByte(0x48) emitByte(0x89) emitByte(0xC7)       // mov rdi, rax (sret ptr)
+            x64MovRsiRsp()
+            x64CallHelper(X64Helper.Copy128)
+            x64AddRsp(128)
+        } else {
+            x64ZeroSret()
+        }
+    } else {
+        if val != 0 { x64EmitExprAs(val, emitRetType) } else { x64ZeroRax() }
+    }
+    x64RetFrame()
+    w64CloseBlock(emitLen, W128_FLAG_EXIT, W128_NO_SUCC, W128_NO_SUCC)
+    return 0
+}
+
+fn x64StmtIf(node: i64) -> i64 {
+    let cond: i64 = astGet(node, AstA)
+    x64EmitExpr(cond)
+    x64TestTruthy(emitExprType(cond))
+    let skip: i64 = x64Jcc(X64CcEq)
+    let alt: i64 = astGet(node, AstC)
+    let tb: i64 = w64AllocBlock(emitLen, 0)
+    let mb: i64 = w64AllocBlock(emitLen, 0)
+    if alt != 0 {
+        let eb: i64 = w64AllocBlock(emitLen, 0)
+        let cb: i64 = w64CloseBlock(emitLen, 0, tb, eb)
+        emitRecordBranch(BR_X64_REL8, cb, eb)
+        w64BeginBlock(tb, emitLen)
+        x64EmitStmt(astGet(node, AstB))
+        let done: i64 = x64Jmp()
+        let tc: i64 = w64CloseBlock(emitLen, 0, mb, W128_NO_SUCC)
+        emitRecordBranch(BR_X64_REL8, tc, mb)
+        patchRel32(skip, emitLen)
+        w64BeginBlock(eb, emitLen)
+        x64EmitStmt(alt)
+        w64CloseBlock(emitLen, 0, mb, W128_NO_SUCC)
+        patchRel32(done, emitLen)
+        w64BeginBlock(mb, emitLen)
+    } else {
+        let cb: i64 = w64CloseBlock(emitLen, 0, tb, mb)
+        emitRecordBranch(BR_X64_REL8, cb, mb)
+        w64BeginBlock(tb, emitLen)
+        x64EmitStmt(astGet(node, AstB))
+        w64CloseBlock(emitLen, 0, mb, W128_NO_SUCC)
+        patchRel32(skip, emitLen)
+        w64BeginBlock(mb, emitLen)
+    }
+    return 0
+}
+
+fn x64StmtWhile(node: i64) -> i64 {
+    if emitLoopDepth >= 64 {
+        emitErr = 70
+        return 0
+    }
+    let depth: i64 = emitLoopDepth
+    emitLoopDepth += 1
+    let hdr: i64 = w64AllocBlock(emitLen, 0)
+    let body: i64 = w64AllocBlock(emitLen, 0)
+    let exit: i64 = w64AllocBlock(emitLen, 0)
+    w64CloseBlock(emitLen, 0, hdr, W128_NO_SUCC)
+    set64(emitLoopHdrBlk + depth * 8, hdr)
+    set64(emitLoopExitBlk + depth * 8, exit)
+    set64(emitLoopStart + depth * 8, emitLen)
+    set64(emitLoopBreakCount + depth * 8, 0)
+    w64BeginBlock(hdr, emitLen)
+
+    let cond: i64 = astGet(node, AstA)
+    x64EmitExpr(cond)
+    x64TestTruthy(emitExprType(cond))
+    let out: i64 = x64Jcc(X64CcEq)
+    let hc: i64 = w64CloseBlock(emitLen, 0, body, exit)
+    emitRecordBranch(BR_X64_REL8, hc, exit)
+
+    w64BeginBlock(body, emitLen)
+    x64EmitStmt(astGet(node, AstB))
+    x64JmpTo(get64(emitLoopStart + depth * 8))
+    let bc: i64 = w64CloseBlock(emitLen, 0, hdr, W128_NO_SUCC)
+    emitRecordBranch(BR_X64_REL8, bc, hdr)
+
+    patchRel32(out, emitLen)
+    let cnt: i64 = get64(emitLoopBreakCount + depth * 8)
+    for i of 0..cnt {
+        patchRel32(get64(emitLoopBreak + (depth * 64 + i) * 8), emitLen)
+    }
+    w64BeginBlock(exit, emitLen)
+    emitLoopDepth -= 1
+    return 0
+}
+
+fn x64StmtBreak() -> i64 {
+    if emitLoopDepth <= 0 {
+        emitErr = 20
+        return 0
+    }
+    let depth: i64 = emitLoopDepth - 1
+    let cnt: i64 = get64(emitLoopBreakCount + depth * 8)
+    if cnt >= 64 {
+        emitErr = 70
+        return 0
+    }
+    set64(emitLoopBreak + (depth * 64 + cnt) * 8, x64Jmp())
+    set64(emitLoopBreakCount + depth * 8, cnt + 1)
+    let exit: i64 = get64(emitLoopExitBlk + depth * 8)
+    let blk: i64 = w64CloseBlock(emitLen, 0, exit, W128_NO_SUCC)
+    emitRecordBranch(BR_X64_REL8, blk, exit)
+    return 0
+}
+
+fn x64StmtCont() -> i64 {
+    if emitLoopDepth <= 0 {
+        emitErr = 20
+        return 0
+    }
+    let depth: i64 = emitLoopDepth - 1
+    x64JmpTo(get64(emitLoopStart + depth * 8))
+    let hdr: i64 = get64(emitLoopHdrBlk + depth * 8)
+    let blk: i64 = w64CloseBlock(emitLen, 0, hdr, W128_NO_SUCC)
+    emitRecordBranch(BR_X64_REL8, blk, hdr)
+    return 0
+}
+
+fn x64StmtExpr(node: i64) -> i64 {
+    let val: i64 = astGet(node, AstA)
+    x64EmitExpr(val)
+    if typeWide(emitExprType(val)) { x64AddRsp(128) }
+    return 0
+}
+
+share fn x64EmitStmt(node: i64) -> i64 {
+    if emitErr != 0 or node == 0 { return 0 }
+    let kind: i64 = astGet(node, AstKind)
+    when kind {
+        Ast.Block    => { return x64StmtBlock(node) }
+        Ast.Let      => { return x64StmtLet(node) }
+        Ast.Assign   => { return x64StmtAssign(node) }
+        Ast.Ret      => { return x64StmtRet(node) }
+        Ast.If       => { return x64StmtIf(node) }
+        Ast.While    => { return x64StmtWhile(node) }
+        Ast.Break    => { return x64StmtBreak() }
+        Ast.Cont     => { return x64StmtCont() }
+        Ast.ExprStmt => { return x64StmtExpr(node) }
+        _            => { return 0 }
+    }
+}

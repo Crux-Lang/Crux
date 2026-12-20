@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Crux Language & Architecture Guide
+    url: https://github.com/Crux-Lang/crux/blob/main/docs/GUIDE.md
+    about: Read the 39-keyword grammar, CLI reference, and architecture overview before opening an issue.
+  - name: Contributing Guide
+    url: https://github.com/Crux-Lang/crux/blob/main/CONTRIBUTING.md
+    about: Check coding standards, track ownership, and local test instructions.

@@ -1,0 +1,180 @@
+// Native SFrame v2 (ELF), Win64 (.pdata/.xdata), and Mach-O compact unwind emitters.
+
+summon bootstrap/core/bytes
+
+const FnMetaBytes: i64       = 24
+const SFrameMagic: i64       = 0xDEE2
+const SFrameVersion2: i64    = 2
+const SFrameFlagSorted: i64  = 1
+const SFrameAbiX64Le: i64    = 3
+const SFrameHeaderBytes: i64 = 28
+const SFrameFdeBytes: i64    = 20
+
+// Win64 UNWIND_INFO opcodes (Microsoft x64 exception handling ABI)
+const Win64UnwindVer1: i64      = 1
+const Win64RegRbp: i64          = 5
+const Win64OpSetFpreg: i64      = 0x03 // UWOP_SET_FPREG (mov rbp, rsp)
+const Win64OpPushRbp: i64       = 0x50 // UWOP_PUSH_NONVOL(5) (push rbp)
+
+// Mach-O __unwind_info compact encodings
+const MachoUnwindVer1: i64        = 1
+const MachoEncArm64Frame: i64     = 0x04000000 // UNWIND_ARM64_MODE_FRAME
+const MachoEncX64RbpFrame: i64    = 0x01000000 // UNWIND_X86_64_MODE_RBP_FRAME
+
+fn clampPrologueLen(rawLen: i64) -> i64 {
+    if rawLen <= 0 or rawLen > 250 { return 8 }
+    return rawLen
+}
+
+// SFrame v2 header (28 bytes): magic, version, flags, abi, fixed FP/RA offsets, counts, and sub-section sizes.
+fn writeSFrameHeader(out: Ptr, abiId: i64, fnCount: i64, fdeBytes: i64, freBytes: i64) {
+    set16(out + 0, SFrameMagic)       // sfh_magic
+    set8(out + 2, SFrameVersion2)     // sfh_version
+    set8(out + 3, SFrameFlagSorted)   // sfh_flags (FDE_SORTED)
+    set8(out + 4, abiId)              // sfh_abi_arch
+    set8(out + 5, -8 & 255)           // sfh_cfa_fixed_fp_offset (-8)
+    set8(out + 6, -8 & 255)           // sfh_cfa_fixed_ra_offset (-8)
+    set8(out + 7, 0)                  // sfh_auxhdr_len
+    set32(out + 8, fnCount)           // sfh_num_fdes
+    set32(out + 12, fnCount * 2)      // sfh_num_fres (2 per function)
+    set32(out + 16, freBytes)         // sfh_fre_len
+    set32(out + 20, 0)                // sfh_fdeoff
+    set32(out + 24, fdeBytes)         // sfh_freoff
+}
+
+// SFrame v2 Function Descriptor Entry (20 bytes).
+fn writeSFrameFde(fde: Ptr, fnVaRel: i64, fnSize: i64, freOffset: i64) {
+    set32(fde + 0, fnVaRel)           // sfde_func_start_address (relative to .sframe)
+    set32(fde + 4, fnSize)            // sfde_func_size
+    set32(fde + 8, freOffset)         // sfde_func_start_fre_off
+    set32(fde + 12, 2)                // sfde_func_num_fres
+    set8(fde + 16, 0)                 // sfde_func_info (FRE_ADDR1, PCINC)
+    set8(fde + 17, 0)                 // sfde_func_rep_size
+    set16(fde + 18, 0)                // sfde_func_padding2
+}
+
+// SFrame v2 Frame Row Entries: entry state (CFA = SP + 8/0) and post-prologue FP frame (CFA = FP + 16).
+fn writeSFrameFre(fre: Ptr, abiId: i64, prologueLen: i64) {
+    if abiId == SFrameAbiX64Le {
+        set8(fre + 0, 0)              // FRE0: offset 0, base=SP, 1x1B CFA offset = +8
+        set8(fre + 1, 0x03)
+        set8(fre + 2, 8)
+        set8(fre + 3, prologueLen)    // FRE1: post-prologue, base=FP, 1x1B CFA offset = +16
+        set8(fre + 4, 0x02)
+        set8(fre + 5, 16)
+        return
+    }
+    set8(fre + 0, 0)                  // ARM64 FRE0: offset 0, base=SP, CFA=+0
+    set8(fre + 1, 0x03)
+    set8(fre + 2, 0)
+    set8(fre + 3, 0)
+    set8(fre + 4, prologueLen)        // ARM64 FRE1: post-prologue, base=FP, CFA=+16, RA=-8
+    set8(fre + 5, 0x06)
+    set8(fre + 6, 16)
+    set8(fre + 7, -8 & 255)
+}
+
+share fn emitSFrameV2(abiId: i64, fnMeta: Ptr, fnCount: i64, textVa: i64, sframeVa: i64, out: Ptr) -> i64 {
+    let fdeBytes: i64 = fnCount * SFrameFdeBytes
+    let frePerFn: i64 = if abiId == SFrameAbiX64Le { 6 } else { 8 }
+    let freBytes: i64 = fnCount * frePerFn
+    let total: i64 = SFrameHeaderBytes + fdeBytes + freBytes
+    mem_zero(out, total)
+    writeSFrameHeader(out, abiId, fnCount, fdeBytes, freBytes)
+
+    for i of 0..fnCount {
+        let rec: Ptr = fnMeta + i * FnMetaBytes
+        let fnOff: i64 = get64(rec + 0)
+        let fnSize: i64 = get64(rec + 8)
+        let prologueLen: i64 = clampPrologueLen(get64(rec + 16))
+        writeSFrameFde(out + SFrameHeaderBytes + i * SFrameFdeBytes, (textVa + fnOff) - sframeVa, fnSize, i * frePerFn)
+        writeSFrameFre(out + SFrameHeaderBytes + fdeBytes + i * frePerFn, abiId, prologueLen)
+    }
+    return total
+}
+
+// Win64 ARM64 packed .pdata entries (8 bytes each: FunctionStartRVA + packed CR/FunctionLength word).
+fn emitWin64Arm64Pdata(fnMeta: Ptr, fnCount: i64, textRva: i64, pdataOut: Ptr, lensOut: Ptr) {
+    for i of 0..fnCount {
+        let rec: Ptr = fnMeta + i * FnMetaBytes
+        let fnOff: i64 = get64(rec + 0)
+        let words: i64 = (get64(rec + 8) >> 2) & 0x7FF
+        set32(pdataOut + i * 8 + 0, textRva + fnOff)
+        // Flag=1 (packed), FunctionLength in 4B words, CR=3 (chained FP/LR frame)
+        set32(pdataOut + i * 8 + 4, 1 | (words << 2) | (1 << 21) | (1 << 23))
+    }
+    set64(lensOut + 0, fnCount * 8)
+    set64(lensOut + 8, 0)
+}
+
+// Win64 x86-64 RUNTIME_FUNCTION (12B .pdata) + UNWIND_INFO (8B .xdata) for standard RBP-frame prologues.
+fn writeWin64X64Entry(
+    pdataEntry: Ptr,
+    xdataEntry: Ptr,
+    textRva: i64,
+    xdataEntryRva: i64,
+    fnOff: i64,
+    fnSize: i64,
+    prologueLen: i64
+) {
+    set32(pdataEntry + 0, textRva + fnOff)          // BeginAddress
+    set32(pdataEntry + 4, textRva + fnOff + fnSize) // EndAddress
+    set32(pdataEntry + 8, xdataEntryRva)            // UnwindInfoAddress
+    set8(xdataEntry + 0, Win64UnwindVer1)           // Version=1, Flags=0
+    set8(xdataEntry + 1, prologueLen)               // SizeOfProlog
+    set8(xdataEntry + 2, 2)                         // CountOfCodes (SET_FPREG + PUSH_NONVOL)
+    set8(xdataEntry + 3, Win64RegRbp)               // FrameRegister=RBP (5), FrameOffset=0
+    set8(xdataEntry + 4, prologueLen)               // CodeOffset for UWOP_SET_FPREG
+    set8(xdataEntry + 5, Win64OpSetFpreg)
+    set8(xdataEntry + 6, 5)                         // CodeOffset for UWOP_PUSH_NONVOL(RBP)
+    set8(xdataEntry + 7, Win64OpPushRbp)
+}
+
+share fn emitWin64Unwind(
+    fnMeta: Ptr,
+    fnCount: i64,
+    isArm64: bool,
+    textRva: i64,
+    xdataRva: i64,
+    pdataOut: Ptr,
+    xdataOut: Ptr,
+    lensOut: Ptr
+) {
+    if isArm64 {
+        emitWin64Arm64Pdata(fnMeta, fnCount, textRva, pdataOut, lensOut)
+        return
+    }
+    for i of 0..fnCount {
+        let rec: Ptr = fnMeta + i * FnMetaBytes
+        let fnOff: i64 = get64(rec + 0)
+        let fnSize: i64 = get64(rec + 8)
+        let prologueLen: i64 = clampPrologueLen(get64(rec + 16))
+        writeWin64X64Entry(pdataOut + i * 12, xdataOut + i * 8, textRva, xdataRva + i * 8, fnOff, fnSize, prologueLen)
+    }
+    set64(lensOut + 0, fnCount * 12)
+    set64(lensOut + 8, fnCount * 8)
+}
+
+// Mach-O unwind_info_section_header (28 bytes): 1 common encoding, 0 personalities, 2 top-level index entries.
+fn writeMachoUnwindHeader(out: Ptr) {
+    set32(out + 0, MachoUnwindVer1)   // version
+    set32(out + 4, 28)                // commonEncodingsArraySectionOffset
+    set32(out + 8, 1)                 // commonEncodingsArrayCount
+    set32(out + 12, 32)               // personalityArraySectionOffset
+    set32(out + 16, 0)                // personalityArrayCount
+    set32(out + 20, 32)               // indexSectionOffset
+    set32(out + 24, 2)                // indexCount (text start + sentinel end)
+}
+
+share fn emitMachoUnwind(textOff: i64, textLen: i64, isArm64: bool, out: Ptr) -> i64 {
+    mem_zero(out, 64)
+    writeMachoUnwindHeader(out)
+    set32(out + 28, if isArm64 { MachoEncArm64Frame } else { MachoEncX64RbpFrame })
+    set32(out + 32, textOff)          // index[0].functionOffset
+    set32(out + 36, 56)               // index[0].secondLevelPagesSectionOffset
+    set32(out + 40, 0)                // index[0].lsdaIndexArraySectionOffset
+    set32(out + 44, textOff + textLen) // index[1] sentinel end offset
+    set32(out + 48, 0)
+    set32(out + 52, 0)
+    return 56
+}

@@ -1,0 +1,313 @@
+// Target-neutral machine-code buffer, relocation table, W64 CFG witness table,
+// and shared per-function stack-slot / block-offset / branch-patch tables.
+//
+// Invariant: all buffers grow geometrically on overflow so large functions or
+// translation units never silently drop machine code bytes, relocations, or patches.
+
+summon {
+    bootstrap/core/bytes
+    core/types
+}
+
+share const McRelCall: i64   = 1
+share const McRelRodata: i64 = 2
+share const McRelData: i64   = 3
+share const McRelFaddr: i64  = 4
+share const W64NoSucc: i64   = 0xFFFFFFFF
+
+share const McRlKind: i64 = 0
+share const McRlOff: i64  = 8
+share const McRlTgt: i64  = 16
+
+share struct McJumpPatch {
+    off:    i64,
+    target: BlockId,
+    kind:   i64
+}
+
+const McRelRecSize: i64     = 24
+const McJumpRecSize: i64    = 24
+const McInitTextCap: i64    = 4194304
+const McInitRelCap: i64     = 262144
+const McInitW64Cap: i64     = 65536
+const McInitFnCap: i64      = 8192
+const McInitSlotCap: i64    = 65536
+const McInitBlkCap: i64     = 16384
+const McInitJumpCap: i64    = 16384
+
+share mut mcText: Ptr   = 0
+share mut mcLen: i64    = 0
+share mut mcRels: Ptr   = 0
+share mut mcRelCnt: i64 = 0
+share mut mcFnOffs: Ptr = 0
+share mut mcFnLens: Ptr = 0
+share mut mcW64Buf: Ptr = 0
+share mut mcW64Cnt: i64 = 0
+
+mut mcTextCap: i64  = 0
+mut mcRelCap: i64   = 0
+mut mcW64Cap: i64   = 0
+mut mcFnCap: i64    = 0
+
+mut mcSlotBuf: Ptr  = 0
+mut mcSlotCap: i64  = 0
+mut mcBlkBuf: Ptr   = 0
+mut mcBlkCap: i64   = 0
+mut mcJumpBuf: Ptr  = 0
+mut mcJumpCap: i64  = 0
+mut mcJumpCnt: i64  = 0
+
+fn ensureMcTextCap(extra: i64) {
+    if mcText != 0 and mcLen + extra <= mcTextCap { return }
+    mut nextCap: i64 = if mcTextCap > 0 { mcTextCap } else { McInitTextCap }
+    while mcLen + extra > nextCap { nextCap = nextCap * 2 }
+    let nextBuf: Ptr = mem_alloc(nextCap)
+    if mcText != 0 and mcLen > 0 { mem_copy(nextBuf, mcText, mcLen) }
+    mcText = nextBuf
+    mcTextCap = nextCap
+}
+
+fn ensureMcRelCap(needed: i64) {
+    if mcRels != 0 and needed < mcRelCap { return }
+    mut nextCap: i64 = if mcRelCap > 0 { mcRelCap } else { McInitRelCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    let nextBuf: Ptr = mem_alloc(nextCap * McRelRecSize)
+    if mcRels != 0 and mcRelCnt > 0 { mem_copy(nextBuf, mcRels, mcRelCnt * McRelRecSize) }
+    mcRels = nextBuf
+    mcRelCap = nextCap
+}
+
+fn ensureMcW64Cap(needed: i64) {
+    if mcW64Buf != 0 and needed < mcW64Cap { return }
+    mut nextCap: i64 = if mcW64Cap > 0 { mcW64Cap } else { McInitW64Cap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    let nextBuf: Ptr = mem_alloc(nextCap * 64)
+    if mcW64Buf != 0 and mcW64Cnt > 0 { mem_copy(nextBuf, mcW64Buf, mcW64Cnt * 64) }
+    mcW64Buf = nextBuf
+    mcW64Cap = nextCap
+}
+
+fn ensureMcFnCap(needed: i64) {
+    if mcFnOffs != 0 and needed < mcFnCap { return }
+    mut nextCap: i64 = if mcFnCap > 0 { mcFnCap } else { McInitFnCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    let nextOffs: Ptr = mem_alloc(nextCap * 8)
+    let nextLens: Ptr = mem_alloc(nextCap * 8)
+    mem_zero(nextOffs, nextCap * 8)
+    mem_zero(nextLens, nextCap * 8)
+    if mcFnOffs != 0 and mcFnCap > 0 {
+        mem_copy(nextOffs, mcFnOffs, mcFnCap * 8)
+        mem_copy(nextLens, mcFnLens, mcFnCap * 8)
+    }
+    mcFnOffs = nextOffs
+    mcFnLens = nextLens
+    mcFnCap = nextCap
+}
+
+fn ensureMcSlotCap(needed: i64) {
+    if mcSlotBuf != 0 and needed < mcSlotCap { return }
+    mut nextCap: i64 = if mcSlotCap > 0 { mcSlotCap } else { McInitSlotCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    let nextBuf: Ptr = mem_alloc(nextCap * 8)
+    mem_zero(nextBuf, nextCap * 8)
+    if mcSlotBuf != 0 and mcSlotCap > 0 { mem_copy(nextBuf, mcSlotBuf, mcSlotCap * 8) }
+    mcSlotBuf = nextBuf
+    mcSlotCap = nextCap
+}
+
+fn ensureMcBlkCap(needed: i64) {
+    if mcBlkBuf != 0 and needed < mcBlkCap { return }
+    mut nextCap: i64 = if mcBlkCap > 0 { mcBlkCap } else { McInitBlkCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    let nextBuf: Ptr = mem_alloc(nextCap * 8)
+    mem_zero(nextBuf, nextCap * 8)
+    if mcBlkBuf != 0 and mcBlkCap > 0 { mem_copy(nextBuf, mcBlkBuf, mcBlkCap * 8) }
+    mcBlkBuf = nextBuf
+    mcBlkCap = nextCap
+}
+
+fn ensureMcJumpCap(needed: i64) {
+    if mcJumpBuf != 0 and needed < mcJumpCap { return }
+    mut nextCap: i64 = if mcJumpCap > 0 { mcJumpCap } else { McInitJumpCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    let nextBuf: Ptr = mem_alloc(nextCap * McJumpRecSize)
+    if mcJumpBuf != 0 and mcJumpCnt > 0 { mem_copy(nextBuf, mcJumpBuf, mcJumpCnt * McJumpRecSize) }
+    mcJumpBuf = nextBuf
+    mcJumpCap = nextCap
+}
+
+// Allocate the shared code, relocation, function-offset, and CFG block buffers if needed, and reset lengths.
+share fn mcReset() {
+    ensureMcTextCap(0)
+    ensureMcRelCap(0)
+    ensureMcW64Cap(0)
+    ensureMcFnCap(0)
+    mcLen = 0
+    mcRelCnt = 0
+    mcW64Cnt = 0
+    mcJumpCnt = 0
+}
+
+// Reset per-function jump patch counter and ensure shared slot/block/patch buffers exist.
+share fn mcFnPatchReset() {
+    ensureMcSlotCap(0)
+    ensureMcBlkCap(0)
+    ensureMcJumpCap(0)
+    mcJumpCnt = 0
+}
+
+share fn mcSetSlotOff(instId: i64, off: i64) {
+    if instId < 0 { return }
+    ensureMcSlotCap(instId)
+    set64(mcSlotBuf + instId * 8, off)
+}
+
+share fn mcSlotOffAt(instId: i64) -> i64 {
+    if instId < 0 or instId >= mcSlotCap or mcSlotBuf == 0 { return 0 }
+    return get64(mcSlotBuf + instId * 8)
+}
+
+share fn mcSetBlkOff(blockId: BlockId, off: i64) {
+    if blockId < 0 { return }
+    ensureMcBlkCap(blockId)
+    set64(mcBlkBuf + blockId * 8, off)
+}
+
+share fn mcBlkOffAt(blockId: BlockId) -> i64 {
+    if blockId < 0 or blockId >= mcBlkCap or mcBlkBuf == 0 { return 0 }
+    return get64(mcBlkBuf + blockId * 8)
+}
+
+share fn mcAddJumpPatch(patchOff: i64, targetBlk: BlockId, kind: i64) {
+    ensureMcJumpCap(mcJumpCnt)
+    let slot: Ptr = mcJumpBuf + mcJumpCnt * McJumpRecSize
+    set64(slot + 0, patchOff)
+    set64(slot + 8, targetBlk)
+    set64(slot + 16, kind)
+    mcJumpCnt += 1
+}
+
+share fn mcJumpCount() -> i64 {
+    return mcJumpCnt
+}
+
+share fn mcJumpAt(idx: i64) -> McJumpPatch {
+    let slot: Ptr = mcJumpBuf + idx * McJumpRecSize
+    return McJumpPatch {
+        off:    get64(slot + 0),
+        target: get64(slot + 8),
+        kind:   get64(slot + 16)
+    }
+}
+
+share fn mcSetFnOff(fnId: FnId, codeOff: i64) {
+    if fnId < 0 { return }
+    ensureMcFnCap(fnId)
+    set64(mcFnOffs + fnId * 8, codeOff)
+}
+
+share fn mcSetFnLen(fnId: FnId, codeLen: i64) {
+    if fnId < 0 { return }
+    ensureMcFnCap(fnId)
+    set64(mcFnLens + fnId * 8, codeLen)
+}
+
+share fn mcEmit1(val: i64) {
+    ensureMcTextCap(1)
+    set8(mcText + mcLen, val & 255)
+    mcLen += 1
+}
+
+share fn mcEmit4(val: i64) {
+    ensureMcTextCap(4)
+    set32(mcText + mcLen, val)
+    mcLen += 4
+}
+
+share fn mcEmit8(val: i64) {
+    ensureMcTextCap(8)
+    set64(mcText + mcLen, val)
+    mcLen += 8
+}
+
+share fn mcPatch4(off: i64, val: i64) {
+    if off >= 0 and off + 4 <= mcLen {
+        set32(mcText + off, val)
+    }
+}
+
+share fn mcAddRel(kind: i64, patchOff: i64, target: i64) {
+    ensureMcRelCap(mcRelCnt)
+    let rec: Ptr = mcRels + mcRelCnt * McRelRecSize
+    set64(rec + McRlKind, kind)
+    set64(rec + McRlOff, patchOff)
+    set64(rec + McRlTgt, target)
+    mcRelCnt += 1
+}
+
+// Append one 64-byte CFG witness block descriptor for binary verification.
+share fn mcPushW64Block(codeOff: i64, codeLen: i64, isExit: bool, succ0: i64, succ1: i64) -> i64 {
+    if codeLen <= 0 { return 0 }
+    ensureMcW64Cap(mcW64Cnt)
+    mut clamped: i64 = codeLen
+    if clamped > 65535 { clamped = 65535 }
+    let id: i64 = mcW64Cnt
+    let rec: Ptr = mcW64Buf + id * 64
+    mem_zero(rec, 64)
+    set32(rec + 0, id)
+    set32(rec + 4, codeOff)
+    set16(rec + 8, clamped)
+    set16(rec + 10, if isExit { 1 } else { 0 })
+    set32(rec + 32, succ0)
+    set32(rec + 36, succ1)
+    mcW64Cnt += 1
+    return id
+}
+
+// Translate canonical Linux x86-64 syscall numbers used by `bootstrap/core/os.rx`
+// into Linux `<asm-generic/unistd.h>` numbers (shared by AArch64 and RISC-V 64).
+share fn linuxX64ToAsmGeneric(nr: i64) -> i64 {
+    when nr {
+        0   => { return 63 }    // read
+        1   => { return 64 }    // write
+        3   => { return 57 }    // close
+        9   => { return 222 }   // mmap
+        10  => { return 226 }   // mprotect
+        11  => { return 215 }   // munmap
+        13  => { return 134 }   // rt_sigaction
+        16  => { return 29 }    // ioctl
+        39  => { return 172 }   // getpid
+        41  => { return 198 }   // socket
+        42  => { return 203 }   // connect
+        49  => { return 200 }   // bind
+        50  => { return 201 }   // listen
+        51  => { return 204 }   // getsockname
+        54  => { return 208 }   // setsockopt
+        59  => { return 221 }   // execve
+        61  => { return 260 }   // wait4
+        62  => { return 129 }   // kill
+        72  => { return 25 }    // fcntl
+        74  => { return 82 }    // fsync
+        77  => { return 46 }    // ftruncate
+        79  => { return 17 }    // getcwd
+        131 => { return 132 }   // sigaltstack
+        202 => { return 98 }    // futex
+        228 => { return 113 }   // clock_gettime
+        231 => { return 94 }    // exit_group
+        233 => { return 21 }    // epoll_ctl
+        257 => { return 56 }    // openat
+        258 => { return 34 }    // mkdirat
+        262 => { return 79 }    // newfstatat
+        263 => { return 35 }    // unlinkat
+        288 => { return 242 }   // accept4
+        291 => { return 20 }    // epoll_create1
+        293 => { return 59 }    // pipe2
+        318 => { return 278 }   // getrandom
+        319 => { return 279 }   // memfd_create
+        322 => { return 281 }   // execveat
+        324 => { return 283 }   // membarrier
+        425 => { return 425 }   // io_uring_setup
+        435 => { return 435 }   // clone3
+        _   => { return nr }
+    }
+}

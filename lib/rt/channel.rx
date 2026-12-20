@@ -1,0 +1,124 @@
+summon bootstrap/core/bytes
+
+// Channel header layout (192 bytes, tail and head padded to separate cachelines).
+const ChanHdrBytes:  i64 = 192
+const ChanOffTail:   i64 = 0
+const ChanOffHead:   i64 = 64
+const ChanOffMask:   i64 = 128
+const ChanOffBuf:    i64 = 136
+const ChanOffClosed: i64 = 144
+
+// Send/receive status codes.
+share const ChanOk:     i64 = 1
+share const ChanEmpty:  i64 = 0
+share const ChanFull:   i64 = 0
+share const ChanClosed: i64 = -1
+
+share alias SpikeChannel = i64
+
+// Round capacity up to the nearest power of two (>= 2).
+fn chanPow2(cap: i64) -> i64 {
+    mut size: i64 = 2
+    while size < cap {
+        size = size << 1
+    }
+    return size
+}
+
+share fn chanNew(cap: i64) -> SpikeChannel {
+    let slots: i64 = chanPow2(cap)
+    let chan: SpikeChannel = mem_alloc(ChanHdrBytes)
+    let buf: Ptr = mem_alloc(slots * 8)
+    mem_zero(chan, ChanHdrBytes)
+    mem_zero(buf, slots * 8)
+    set64(chan + ChanOffMask, slots - 1)
+    set64(chan + ChanOffBuf, buf)
+    return chan
+}
+
+share fn chanNewIn(ext: Extent, cap: i64) -> SpikeChannel {
+    if ext == 0 {
+        return 0
+    }
+    let slots: i64 = chanPow2(cap)
+    let chan: SpikeChannel = extent_try_alloc(ext, ChanHdrBytes)
+    if chan == 0 {
+        return 0
+    }
+    let buf: Ptr = extent_try_alloc(ext, slots * 8)
+    if buf == 0 {
+        return 0
+    }
+    mem_zero(chan, ChanHdrBytes)
+    mem_zero(buf, slots * 8)
+    set64(chan + ChanOffMask, slots - 1)
+    set64(chan + ChanOffBuf, buf)
+    return chan
+}
+
+share fn chanTrySend(chan: SpikeChannel, val: i64) -> i64 {
+    if chan == 0 {
+        return ChanClosed
+    }
+    if get64(chan + ChanOffClosed) != 0 {
+        return ChanClosed
+    }
+    let tail: i64 = get64(chan + ChanOffTail)
+    let head: i64 = get64(chan + ChanOffHead)
+    let mask: i64 = get64(chan + ChanOffMask)
+    if (tail - head) > mask {
+        return ChanFull
+    }
+    let buf: Ptr = get64(chan + ChanOffBuf)
+    set64(buf + (tail & mask) * 8, val)
+    set64(chan + ChanOffTail, tail + 1)
+    return ChanOk
+}
+
+share fn chanTryRecv(chan: SpikeChannel, outPtr: Ptr) -> i64 {
+    if chan == 0 {
+        return ChanClosed
+    }
+    let tail: i64 = get64(chan + ChanOffTail)
+    let head: i64 = get64(chan + ChanOffHead)
+    if head == tail {
+        if get64(chan + ChanOffClosed) != 0 {
+            return ChanClosed
+        }
+        return ChanEmpty
+    }
+    let mask: i64 = get64(chan + ChanOffMask)
+    let buf: Ptr = get64(chan + ChanOffBuf)
+    set64(outPtr, get64(buf + (head & mask) * 8))
+    set64(chan + ChanOffHead, head + 1)
+    return ChanOk
+}
+
+share fn chanClose(chan: SpikeChannel) -> i64 {
+    if chan == 0 {
+        return -1
+    }
+    set64(chan + ChanOffClosed, 1)
+    return 0
+}
+
+share fn chanIsClosed(chan: SpikeChannel) -> bool {
+    if chan == 0 {
+        return true
+    }
+    return get64(chan + ChanOffClosed) != 0
+}
+
+share fn chanLen(chan: SpikeChannel) -> i64 {
+    if chan == 0 {
+        return 0
+    }
+    return get64(chan + ChanOffTail) - get64(chan + ChanOffHead)
+}
+
+share fn chanCap(chan: SpikeChannel) -> i64 {
+    if chan == 0 {
+        return 0
+    }
+    return get64(chan + ChanOffMask) + 1
+}

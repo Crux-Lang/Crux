@@ -1,0 +1,110 @@
+// Release x86-64 backend constants, global tables, allocator initialization, and ABI register maps.
+
+summon opt/pipeline
+summon codegen/targets/x64/enc
+
+share const RelMaxPatches: i64 = 65536
+share const RelNumCallee: i64  = 5
+share const RelNoReg: i64      = 255
+share const RelMaxFConst: i64  = 8
+
+const RelMaxInsts: i64  = 262144
+const RelMaxBlocks: i64 = 65536
+
+share mut relRegOf: Ptr       = 0
+share mut relXmmOf: Ptr       = 0
+share mut relSlotReg: Ptr     = 0
+share mut relSlotXmm: Ptr     = 0
+share mut relAliasReg: Ptr    = 0
+share mut relAliasXmm: Ptr    = 0
+share mut relFusedSkip: Ptr   = 0
+share mut relSlotOff: Ptr     = 0
+share mut relParamReg: Ptr    = 0
+share mut relParamOff: Ptr    = 0
+share mut relCalleeRegs: Ptr  = 0
+share mut relFConstBits: Ptr  = 0
+share mut relFConstXmm: Ptr   = 0
+share mut relFConstCount: i64 = 0
+
+share mut relBlkOffs: Ptr    = 0
+share mut relBlkW64Id: Ptr   = 0
+share mut relJumpOff: Ptr    = 0
+share mut relJumpTgt: Ptr    = 0
+share mut relJumpCount: i64  = 0
+share mut relMagicBuf: Ptr   = 0
+
+share mut relCurFn: FnId      = -1
+share mut relCurSecret: bool  = false
+share mut relIsLeaf: bool     = false
+share mut relFnHasCalls: bool = false
+share mut relFnHasDiv: bool   = false
+share mut relFnHasICall: bool = false
+share mut relFnHasWipe: bool  = false
+share mut relUseRbp: bool     = true
+share mut relNeedPad: bool    = false
+share mut relCurFrame: i64    = 0
+share mut relUsedCallee: i64  = 0
+share mut relTcoLoopOff: i64  = 0
+
+share mut relSecWipedFns: i64  = 0
+share mut relStatRegHits: i64  = 0
+share mut relStatImmFold: i64  = 0
+share mut relStatFallthru: i64 = 0
+share mut relStatIcfSkip: i64  = 0
+share mut relStatGcSkip: i64   = 0
+share mut relStatTcoJmps: i64  = 0
+share mut relStatMagicDiv: i64 = 0
+
+share fn relInitTables() {
+    if relRegOf == 0 {
+        relRegOf      = mem_alloc(RelMaxInsts)
+        relXmmOf      = mem_alloc(RelMaxInsts)
+        relSlotReg    = mem_alloc(RelMaxInsts)
+        relSlotXmm    = mem_alloc(RelMaxInsts)
+        relAliasReg   = mem_alloc(RelMaxInsts)
+        relAliasXmm   = mem_alloc(RelMaxInsts)
+        relFusedSkip  = mem_alloc(RelMaxInsts)
+        relSlotOff    = mem_alloc(RelMaxInsts * 8)
+        relParamReg   = mem_alloc(64)
+        relParamOff   = mem_alloc(64)
+        relCalleeRegs = mem_alloc(64)
+        relFConstBits = mem_alloc(RelMaxFConst * 8)
+        relFConstXmm  = mem_alloc(RelMaxFConst * 8)
+        relBlkOffs    = mem_alloc(RelMaxBlocks * 8)
+        relBlkW64Id   = mem_alloc(RelMaxBlocks * 4)
+        relJumpOff    = mem_alloc(RelMaxPatches * 8)
+        relJumpTgt    = mem_alloc(RelMaxPatches * 8)
+        relMagicBuf   = mem_alloc(24)
+    }
+}
+
+// Return the idx-th System V callee-saved GPR (rbx, r12, r13, r14, r15).
+share fn relCalleeReg(idx: i64) -> RegId {
+    if idx == 0 { return X64Rbx }
+    if idx == 1 { return X64R12 }
+    if idx == 2 { return X64R13 }
+    if idx == 3 { return X64R14 }
+    return X64R15
+}
+
+share fn relArgReg(idx: i64) -> RegId {
+    if idx == 0 { return X64Rdi }
+    if idx == 1 { return X64Rsi }
+    if idx == 2 { return X64Rdx }
+    if idx == 3 { return X64Rcx }
+    if idx == 4 { return X64R8 }
+    if idx == 5 { return X64R9 }
+    return X64Rax
+}
+
+// Return the idx-th Linux x86-64 syscall register (nr + 6 args).
+share fn relSysReg(idx: i64) -> RegId {
+    if idx == 0 { return X64Rax }
+    if idx == 1 { return X64Rdi }
+    if idx == 2 { return X64Rsi }
+    if idx == 3 { return X64Rdx }
+    if idx == 4 { return X64R10 }
+    if idx == 5 { return X64R8 }
+    if idx == 6 { return X64R9 }
+    return X64Rax
+}

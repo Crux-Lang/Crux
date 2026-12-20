@@ -1,0 +1,497 @@
+// Split DWARF v5 (.dwo) ELF64 emitter and section-header verifier.
+
+summon bootstrap/core/bytes
+summon bootstrap/core/blake3
+
+share const DwarfVer5: i64       = 5
+share const DwarfUtSplit: i64    = 0x05
+share const DwarfTagUnit: i64    = 0x11
+share const DwarfTagFn: i64      = 0x2E
+share const DwarfAtName: i64     = 0x03
+share const DwarfAtLowPc: i64    = 0x11
+share const DwarfAtHighPc: i64   = 0x12
+share const DwarfAtFile: i64     = 0x3A
+share const DwarfAtLine: i64     = 0x3B
+share const DwarfFormAddr: i64   = 0x01
+share const DwarfFormData4: i64  = 0x06
+share const DwarfFormString: i64 = 0x08
+share const DwarfFormStrp: i64   = 0x0E
+share const DwarfFormUdata: i64  = 0x0F
+
+const ShtNull: i64     = 0
+const ShtProgbits: i64 = 1
+const ShtStrtab: i64   = 3
+const ShfExclude: i64  = 0x80000000
+const ShfMergeStr: i64 = 0x80000030
+
+share struct DwoOutput {
+    data:   Ptr,
+    len:    ByteLen,
+    unitId: i64
+}
+
+share struct DwoBuilder {
+    fnNames:   Ptr,
+    fnLows:    Ptr,
+    fnSizes:   Ptr,
+    fnLines:   Ptr,
+    fnFiles:   Ptr,
+    fnCap:     i64,
+    fnCount:   i64,
+    fileTable: Ptr,
+    fileCap:   i64,
+    fileCount: i64,
+    unitName:  Ptr
+}
+
+fn growDwoCol(oldBuf: Ptr, count: i64, nextCap: i64) -> Ptr {
+    let nextBuf: Ptr = mem_alloc(nextCap * 8)
+    if oldBuf != 0 and count > 0 { mem_copy(nextBuf, oldBuf, count * 8) }
+    return nextBuf
+}
+
+mut fn DwoBuilder.ensureFnCap(needed: i64) {
+    if .fnNames != 0 and needed < .fnCap { return }
+    mut nextCap: i64 = if .fnCap > 0 { .fnCap } else { 256 }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    .fnNames = growDwoCol(.fnNames, .fnCount, nextCap)
+    .fnLows  = growDwoCol(.fnLows, .fnCount, nextCap)
+    .fnSizes = growDwoCol(.fnSizes, .fnCount, nextCap)
+    .fnLines = growDwoCol(.fnLines, .fnCount, nextCap)
+    .fnFiles = growDwoCol(.fnFiles, .fnCount, nextCap)
+    .fnCap   = nextCap
+}
+
+share mut fn DwoBuilder.addFile(path: Ptr) -> i64 {
+    if path == 0 { return 0 }
+    for i of 0..(.fileCount) {
+        if str_eq(get64(.fileTable + i * 8), path) {
+            return i
+        }
+    }
+    if .fileCount >= .fileCap {
+        let nextCap: i64 = if .fileCap < 64 { 64 } else { .fileCap * 2 }
+        let nextTab: Ptr = mem_alloc(nextCap * 8)
+        if .fileCount > 0 {
+            mem_copy(nextTab, .fileTable, .fileCount * 8)
+        }
+        .fileTable = nextTab
+        .fileCap = nextCap
+    }
+    let idx: i64 = .fileCount
+    set64(.fileTable + idx * 8, path)
+    .fileCount += 1
+    return idx
+}
+
+share fn dwoNew(name: Ptr) -> DwoBuilder {
+    let unit: Ptr = if name != 0 { name } else { "module.rx" }
+    mut b: DwoBuilder = DwoBuilder {
+        fnNames:   0,
+        fnLows:    0,
+        fnSizes:   0,
+        fnLines:   0,
+        fnFiles:   0,
+        fnCap:     0,
+        fnCount:   0,
+        fileTable: 0,
+        fileCap:   0,
+        fileCount: 0,
+        unitName:  unit
+    }
+    b.ensureFnCap(0)
+    b.addFile(unit)
+    return b
+}
+
+share mut fn DwoBuilder.addFnFile(name: Ptr, fileIdx: i64, lowPc: i64, size: i64, line: i64) -> i64 {
+    .ensureFnCap(.fnCount)
+    let idx: i64 = .fnCount
+    set64(.fnNames + idx * 8, name)
+    set64(.fnLows + idx * 8, lowPc)
+    set64(.fnSizes + idx * 8, size)
+    set64(.fnLines + idx * 8, line)
+    set64(.fnFiles + idx * 8, if fileIdx >= 0 and fileIdx < .fileCount { fileIdx } else { 0 })
+    .fnCount += 1
+    return idx
+}
+
+share mut fn DwoBuilder.addFn(name: Ptr, lowPc: i64, size: i64, line: i64) -> i64 {
+    return .addFnFile(name, 0, lowPc, size, line)
+}
+
+struct ByteBuf {
+    data: Ptr,
+    pos:  i64,
+    cap:  i64
+}
+
+fn byteBufNew(cap: i64) -> ByteBuf {
+    return ByteBuf { data: mem_alloc(cap), pos: 0, cap: cap }
+}
+
+mut fn ByteBuf.u8(val: i64) {
+    set8(.data + .pos, val & 255)
+    .pos += 1
+}
+
+mut fn ByteBuf.u16(val: i64) {
+    set16(.data + .pos, val & 65535)
+    .pos += 2
+}
+
+mut fn ByteBuf.u32(val: i64) {
+    set32(.data + .pos, val)
+    .pos += 4
+}
+
+mut fn ByteBuf.u64(val: i64) {
+    set64(.data + .pos, val)
+    .pos += 8
+}
+
+mut fn ByteBuf.uleb(val: i64) {
+    mut cur: i64 = val
+    while true {
+        mut byteVal: i64 = cur & 0x7F
+        cur = ushr64(cur, 7)
+        if cur != 0 {
+            byteVal |= 0x80
+        }
+        .u8(byteVal)
+        if cur == 0 {
+            break
+        }
+    }
+}
+
+mut fn ByteBuf.sleb(val: i64) {
+    mut cur: i64 = val
+    while true {
+        mut byteVal: i64 = cur & 0x7F
+        cur = cur >> 7
+        let signBit: i64 = byteVal & 0x40
+        let done: bool = (cur == 0 and signBit == 0) or (cur == -1 and signBit != 0)
+        if not done {
+            byteVal |= 0x80
+        }
+        .u8(byteVal)
+        if done {
+            break
+        }
+    }
+}
+
+mut fn ByteBuf.cstr(text: Ptr) -> i64 {
+    let len: ByteLen = str_len(text)
+    let at: i64 = .pos
+    if len > 0 {
+        mem_copy(.data + at, text, len)
+    }
+    set8(.data + at + len, 0)
+    .pos = at + len + 1
+    return at
+}
+
+mut fn ByteBuf.attr(attr: i64, form: i64) {
+    .uleb(attr)
+    .uleb(form)
+}
+
+mut fn ByteBuf.addStr(text: Ptr) -> i64 {
+    let len: ByteLen = str_len(text)
+    if .pos + len + 1 > .cap {
+        return 0
+    }
+    let off: i64 = .pos
+    mem_copy(.data + off, text, len)
+    set8(.data + off + len, 0)
+    .pos = off + len + 1
+    return off
+}
+
+fn buildAbbrev() -> ByteBuf {
+    mut out: ByteBuf = byteBufNew(256)
+
+    // NOTE: GNU readelf 2.45+ mishandles DW_FORM_strx in standalone .dwo objects without
+    // a skeleton .o, so emit inline DW_FORM_string here and keep .debug_str.dwo for tooling.
+    // Abbrev 1: split compile unit with children.
+    out.uleb(1)
+    out.uleb(DwarfTagUnit)
+    out.u8(1)
+    out.attr(DwarfAtName, DwarfFormString)
+    out.u8(0)
+    out.u8(0)
+
+    // Abbrev 2: subprogram DIE with inline name, low_pc, byte-length high_pc, decl_file, and decl_line.
+    out.uleb(2)
+    out.uleb(DwarfTagFn)
+    out.u8(0)
+    out.attr(DwarfAtName, DwarfFormString)
+    out.attr(DwarfAtLowPc, DwarfFormAddr)
+    out.attr(DwarfAtHighPc, DwarfFormData4)
+    out.attr(DwarfAtFile, DwarfFormUdata)
+    out.attr(DwarfAtLine, DwarfFormUdata)
+    out.u8(0)
+    out.u8(0)
+
+    out.u8(0)
+    return out
+}
+
+fn DwoBuilder.buildInfo(id: i64, mut strs: ByteBuf) -> ByteBuf {
+    mut out: ByteBuf = byteBufNew(strs.cap + .fnCount * 40 + 256)
+    out.u32(0)
+    out.u16(DwarfVer5)
+    out.u8(DwarfUtSplit)
+    out.u8(8)
+    out.u32(0)
+    out.u64(id)
+
+    out.uleb(1)
+    strs.addStr(.unitName)
+    out.cstr(.unitName)
+    for i of 0..(.fnCount) {
+        let name: Ptr = get64(.fnNames + i * 8)
+        out.uleb(2)
+        strs.addStr(name)
+        out.cstr(name)
+        out.u64(get64(.fnLows + i * 8))
+        out.u32(get64(.fnSizes + i * 8))
+        out.uleb(get64(.fnFiles + i * 8))
+        out.uleb(get64(.fnLines + i * 8))
+    }
+    out.u8(0)
+
+    set32(out.data, out.pos - 4)
+    return out
+}
+
+// Build a complete DWARF v5 .debug_line.dwo header and per-function address-to-line sequences.
+fn DwoBuilder.buildLine() -> ByteBuf {
+    mut fileBytes: i64 = 64
+    for fi of 0..(.fileCount) {
+        fileBytes += str_len(get64(.fileTable + fi * 8)) + 4
+    }
+    mut out: ByteBuf = byteBufNew(fileBytes + .fnCount * 40 + 256)
+
+    out.u32(0)          // unit_length (patched below)
+    out.u16(DwarfVer5)  // version = 5
+    out.u8(8)           // address_size = 8
+    out.u8(0)           // segment_selector_size = 0
+    let hdrLenOff: i64 = out.pos
+    out.u32(0)          // header_length (patched below)
+    let hdrStart: i64 = out.pos
+
+    out.u8(1)           // minimum_instruction_length
+    out.u8(1)           // maximum_operations_per_instruction
+    out.u8(1)           // default_is_stmt
+    out.u8(251)         // line_base (-5)
+    out.u8(14)          // line_range
+    out.u8(13)          // opcode_base
+
+    // Standard opcode operand counts for opcodes 1..12.
+    out.u8(0) out.u8(1) out.u8(1) out.u8(1)
+    out.u8(1) out.u8(0) out.u8(0) out.u8(0)
+    out.u8(1) out.u8(0) out.u8(0) out.u8(1)
+
+    // Directory table: 1 entry "."
+    out.u8(1)
+    out.uleb(1)
+    out.uleb(DwarfFormString)
+    out.uleb(1)
+    out.cstr(".")
+
+    // File name table: one entry per distinct source file in the compilation unit.
+    out.u8(2)
+    out.uleb(1)
+    out.uleb(DwarfFormString)
+    out.uleb(2)
+    out.uleb(DwarfFormUdata)
+    out.uleb(.fileCount)
+    for fi of 0..(.fileCount) {
+        out.cstr(get64(.fileTable + fi * 8))
+        out.uleb(0)
+    }
+
+    let hdrEnd: i64 = out.pos
+    set32(out.data + hdrLenOff, hdrEnd - hdrStart)
+
+    // Emit one self-contained line sequence per function so addresses map back to exact file:line.
+    for i of 0..(.fnCount) {
+        let lowPc: i64   = get64(.fnLows + i * 8)
+        let size: i64    = get64(.fnSizes + i * 8)
+        let line: i64    = get64(.fnLines + i * 8)
+        let fileIdx: i64 = get64(.fnFiles + i * 8)
+        if size <= 0 { continue }
+
+        // DW_LNE_set_address (extended opcode 2, 9 bytes payload)
+        out.u8(0)
+        out.uleb(9)
+        out.u8(2)
+        out.u64(lowPc)
+
+        // DWARF v5 file table is 0-indexed while state machine file register starts at 1.
+        out.u8(4)
+        out.uleb(fileIdx)
+
+        // DW_LNS_advance_line from default initial line=1
+        if line != 1 {
+            out.u8(3)
+            out.sleb(line - 1)
+        }
+        // DW_LNS_copy
+        out.u8(1)
+
+        // DW_LNS_advance_pc by function size, then DW_LNE_end_sequence
+        out.u8(2)
+        out.uleb(size)
+        out.u8(0)
+        out.uleb(1)
+        out.u8(1)
+    }
+
+    set32(out.data, out.pos - 4)
+    return out
+}
+
+fn writeDwoShdr(
+    elf: Ptr, shoff: i64, idx: i64, nameOff: i64, kind: i64, flags: i64, off: i64, size: i64, align: i64, entsize: i64
+) {
+    let p: Ptr = elf + shoff + idx * 64
+    set32(p + 0, nameOff)
+    set32(p + 4, kind)
+    set64(p + 8, flags)
+    set64(p + 16, 0)
+    set64(p + 24, off)
+    set64(p + 32, size)
+    set32(p + 40, 0)
+    set32(p + 44, 0)
+    set64(p + 48, align)
+    set64(p + 56, entsize)
+}
+
+// Build a standard ELF64 relocatable .dwo object with 6 sections (NULL + 4 DWARF v5 sections + .shstrtab).
+share fn DwoBuilder.emitElf(machine: i64) -> DwoOutput {
+    mut strCap: i64 = str_len(.unitName) + 64
+    for i of 0..(.fnCount) {
+        let name: Ptr = get64(.fnNames + i * 8)
+        if name != 0 {
+            strCap += str_len(name) + 1
+        }
+    }
+    mut strs: ByteBuf = byteBufNew(strCap)
+
+    let hash: Ptr = mem_alloc(32)
+    blake3_hash(.unitName, str_len(.unitName), hash)
+    let id: i64 = get64(hash) ^ (.fnCount * 0x9E3779B97F4A7C15)
+
+    let abbrev: ByteBuf = buildAbbrev()
+    let info: ByteBuf   = .buildInfo(id, strs)
+    let line: ByteBuf   = .buildLine()
+
+    mut shstr: ByteBuf = byteBufNew(256)
+    shstr.u8(0)
+    let nmInfo: i64   = shstr.cstr(".debug_info.dwo")
+    let nmAbbrev: i64 = shstr.cstr(".debug_abbrev.dwo")
+    let nmStr: i64    = shstr.cstr(".debug_str.dwo")
+    let nmLine: i64   = shstr.cstr(".debug_line.dwo")
+    let nmShstr: i64  = shstr.cstr(".shstrtab")
+
+    // Keep .debug_info.dwo immediately after the 64-byte ELF header.
+    let offInfo: i64   = 64
+    let offAbbrev: i64 = offInfo + info.pos
+    let offStr: i64    = offAbbrev + abbrev.pos
+    let offLine: i64   = offStr + strs.pos
+    let offShstr: i64  = offLine + line.pos
+    let shoff: i64     = (offShstr + shstr.pos + 7) & (~7)
+    let shnum: i64     = 6
+    let total: i64     = shoff + shnum * 64
+
+    let elf: Ptr = mem_alloc(total)
+    mem_zero(elf, total)
+    set8(elf + 0, 0x7F)
+    mem_copy(elf + 1, "ELF", 3)
+    set8(elf + 4, 2)            // ELFCLASS64
+    set8(elf + 5, 1)            // ELFDATA2LSB
+    set8(elf + 6, 1)            // EV_CURRENT
+    set16(elf + 16, 1)          // ET_REL
+    set16(elf + 18, machine)
+    set32(elf + 20, 1)          // EV_CURRENT
+    set64(elf + 40, shoff)      // e_shoff
+    set32(elf + 48, 0)          // e_flags
+    set16(elf + 52, 64)         // e_ehsize
+    set16(elf + 58, 64)         // e_shentsize
+    set16(elf + 60, shnum)      // e_shnum
+    set16(elf + 62, 5)          // e_shstrndx (.shstrtab)
+
+    mem_copy(elf + offInfo, info.data, info.pos)
+    mem_copy(elf + offAbbrev, abbrev.data, abbrev.pos)
+    mem_copy(elf + offStr, strs.data, strs.pos)
+    mem_copy(elf + offLine, line.data, line.pos)
+    mem_copy(elf + offShstr, shstr.data, shstr.pos)
+
+    writeDwoShdr(elf, shoff, 0, 0,        ShtNull,     0,           0,         0,          0, 0)
+    writeDwoShdr(elf, shoff, 1, nmInfo,   ShtProgbits, ShfExclude,  offInfo,   info.pos,   1, 0)
+    writeDwoShdr(elf, shoff, 2, nmAbbrev, ShtProgbits, ShfExclude,  offAbbrev, abbrev.pos, 1, 0)
+    writeDwoShdr(elf, shoff, 3, nmStr,    ShtProgbits, ShfMergeStr, offStr,    strs.pos,   1, 1)
+    writeDwoShdr(elf, shoff, 4, nmLine,   ShtProgbits, ShfExclude,  offLine,   line.pos,   1, 0)
+    writeDwoShdr(elf, shoff, 5, nmShstr,  ShtStrtab,   0,           offShstr,  shstr.pos,  1, 0)
+
+    return DwoOutput { data: elf, len: total, unitId: id }
+}
+
+// Validate the ELF64 header, section table, .debug_info.dwo section, and DWARF v5 split header.
+share fn dwoVerify(buf: Ptr, len: ByteLen) -> bool {
+    if buf == 0 or len < 128 {
+        return false
+    }
+    if get8(buf) != 0x7F or get8(buf + 1) != 'E' or get8(buf + 2) != 'L' or get8(buf + 3) != 'F' {
+        return false
+    }
+    if get8(buf + 4) != 2 or get16(buf + 16) != 1 {
+        return false
+    }
+    let shoff: i64    = get64(buf + 40)
+    let shentsz: i64  = get16(buf + 58)
+    let shnum: i64    = get16(buf + 60)
+    let shstrndx: i64 = get16(buf + 62)
+    if shentsz != 64 or shnum < 6 or shstrndx < 1 or shstrndx >= shnum {
+        return false
+    }
+    if shoff < 64 or shoff + shnum * 64 > len {
+        return false
+    }
+    let shstrHdr: Ptr = buf + shoff + shstrndx * 64
+    let shstrOff: i64 = get64(shstrHdr + 24)
+    let shstrSz: i64  = get64(shstrHdr + 32)
+    if shstrOff < 64 or shstrOff + shstrSz > len {
+        return false
+    }
+
+    mut foundInfo: bool = false
+    mut infoOff: i64 = 0
+    mut infoLen: i64 = 0
+    for si of 1..shnum {
+        let sh: Ptr = buf + shoff + si * 64
+        let sOff: i64 = get64(sh + 24)
+        let sSz: i64  = get64(sh + 32)
+        let nmOff: i64 = get32(sh + 0)
+        if sOff < 64 or sOff + sSz > len or nmOff < 0 or nmOff >= shstrSz {
+            return false
+        }
+        if str_eq(buf + shstrOff + nmOff, ".debug_info.dwo") {
+            foundInfo = true
+            infoOff = sOff
+            infoLen = sSz
+        }
+    }
+    if not foundInfo or infoLen < 20 {
+        return false
+    }
+    if get32(buf + infoOff) + 4 != infoLen {
+        return false
+    }
+    return get16(buf + infoOff + 4) == DwarfVer5 and get8(buf + infoOff + 6) == DwarfUtSplit and
+        get8(buf + infoOff + 7) == 8
+}

@@ -1,0 +1,97 @@
+summon ./surface
+
+fn testIncrementalQueryAndCache() -> i64 {
+    put_str("[Query] Incremental early-cutoff memoization and cache plate\n")
+    resetDiags()
+    queryReset()
+
+    let libV1: Ptr = makeCode("share fn compute(x: i64) -> i64 $ return x + 1 `\n")
+    let appV1: Ptr = makeCode("summon lib\nfn main() -> i64 $ return compute(41) `\n")
+    querySetFile(0, "lib.rx", libV1, str_len(libV1), true)
+    querySetFile(1, "app.rx", appV1, str_len(appV1), true)
+
+    let items1: i64 = queryDownstream(1, 0)
+    checkEq("initial downstream item count", items1, 1)
+    checkEq("initial parse runs == 1",       statParseRuns, 1)
+    checkEq("initial skeleton runs == 1",    statSkelRuns, 1)
+    checkEq("initial downstream runs == 1",  statDepRuns, 1)
+
+    let changed0: bool = querySetFile(0, "lib.rx", libV1, str_len(libV1), true)
+    checkTrue("identical edit returns false", not changed0)
+    queryDownstream(1, 0)
+    checkEq("no-op edit keeps parse runs at 1", statParseRuns, 1)
+
+    let libV2: Ptr = makeCode("share fn compute(x: i64) -> i64 $ let tmp: i64 = x * 2\n return tmp + 99 `\n")
+    checkTrue("body edit updates file", querySetFile(0, "lib.rx", libV2, str_len(libV2), true))
+    queryDownstream(1, 0)
+    checkEq("body edit re-parses lib",           statParseRuns, 2)
+    checkEq("body edit re-checks skeleton",      statSkelRuns, 2)
+    checkEq("body edit hits early cutoff",       statEarlyCutoffs, 1)
+    checkEq("body edit skips downstream rebuild", statDepRuns, 1)
+
+    let libV3: Ptr =
+        makeCode("// comment added\nshare fn compute(x: i64) -> i64 $ let tmp: i64 = x * 2\n return tmp + 99 `\n")
+    checkTrue("comment edit updates file", querySetFile(0, "lib.rx", libV3, str_len(libV3), true))
+    queryDownstream(1, 0)
+    checkEq("comment edit hits CST cutoff",     statEarlyCutoffs, 2)
+    checkEq("comment edit skips skeleton",      statSkelRuns, 2)
+    checkEq("comment edit skips downstream",    statDepRuns, 1)
+
+    let libV4: Ptr = makeCode("share fn compute(x: i64, y: i64) -> i64 $ return x + y `\nshare const K: i64 = 7\n")
+    checkTrue("signature edit updates file", querySetFile(0, "lib.rx", libV4, str_len(libV4), true))
+    let items2: i64 = queryDownstream(1, 0)
+    checkEq("signature edit updates item count", items2, 2)
+    checkEq("signature edit rebuilds downstream", statDepRuns, 2)
+
+    let plate: RxdPlate = exportCachePlate()
+    let plateLen: ByteLen = rxdOutLen
+    checkTrue("exportCachePlate succeeds", plate != 0 and plateLen > 0)
+    checkEq("verifyCachePlate file count == 2", verifyCachePlate(plate, plateLen), 2)
+    set8(plate + 70, get8(plate + 70) ^ 1)
+    checkEq("tampered cache plate rejected", verifyCachePlate(plate, plateLen), -1)
+    return 0
+}
+
+fn testDogfoodParseAndSwar() -> i64 {
+    put_str("[Query] Self-parsing live compiler files and SWAR scanner\n")
+    resetDiags()
+    resetLoader("compiler")
+
+    let paths: Ptr = mem_alloc(5 * 8)
+    set64(paths + 0,  "compiler/core/softfloat.rx")
+    set64(paths + 8,  "bootstrap/rxd/compile.rx")
+    set64(paths + 16, "compiler/parse/expr.rx")
+    set64(paths + 24, "compiler/query/db.rx")
+    set64(paths + 32, "bootstrap/core/arena.rx")
+
+    mut parsedOk: i64 = 0
+    for i of 0..5 {
+        let path: Ptr = get64(paths + i * 8)
+        let fid: i64 = loadSource(path)
+        if fid >= 0 {
+            let ts: Ptr = lexSource(fid, sourceBuf(fid), sourceLen(fid), true)
+            let tree: Ptr = parseModule(ts)
+            if tree != 0 and cstChildCount(tree, 1) > 0 {
+                parsedOk += 1
+            }
+        }
+    }
+    checkEq("parsed 5 live compiler and bootstrap files", parsedOk, 5)
+    checkTrue("live parse produced zero errors", not hasDiagErrors())
+
+    let sample: Ptr = "                let x = 1\nnext"
+    checkEq("SWAR skips 16 spaces",            skipSpacesWord(sample, 0, 30), 16)
+    checkEq("SWAR finds newline at offset 25", findNewlineWord(sample, 0, 30), 25)
+    checkTrue("SWAR printable ASCII word",     isPrintableAsciiWord(get64("abcdefgh")))
+    checkTrue("SWAR newline word is false",    not isPrintableAsciiWord(get64("abc\ndefg")))
+    return 0
+}
+
+share fn runQueryTests() -> i64 {
+    testLexerKeywordsAndLiterals()
+    testParserPrecedenceAndErrors()
+    testFullSurfaceAndResilience()
+    testIncrementalQueryAndCache()
+    testDogfoodParseAndSwar()
+    return 0
+}

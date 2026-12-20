@@ -1,0 +1,33 @@
+summon core/bytes
+
+share fn limbsMul10Add(buf: Ptr, dig: i64) -> i64 {
+    mut carry: i64 = dig
+    for k of 0..16 {
+        let word: i64 = get64(buf + k * 8)
+        let x2: i64 = word << 1
+        let c2: i64 = ushr64(word, 63)
+        let x8: i64 = word << 3
+        let c8: i64 = ushr64(word, 61)
+        let s1: i64 = x8 + x2
+        let ca: i64 = if ult64(s1, x8) { 1 } else { 0 }
+        let s2: i64 = s1 + carry
+        let cb: i64 = if ult64(s2, s1) { 1 } else { 0 }
+        set64(buf + k * 8, s2)
+        carry = c8 + c2 + ca + cb
+    }
+    return carry
+}
+
+share fn limbsShlIn(buf: Ptr, shift: i64, bits: i64) -> i64 {
+    let inv: i64 = 64 - shift
+    let ovf: i64 = ushr64(get64(buf + 15 * 8), inv)
+    mut idx: i64 = 15
+    while idx > 0 {
+        let cur: i64 = get64(buf + idx * 8)
+        let prev: i64 = get64(buf + (idx - 1) * 8)
+        set64(buf + idx * 8, (cur << shift) | ushr64(prev, inv))
+        idx -= 1
+    }
+    set64(buf + 0, (get64(buf + 0) << shift) | bits)
+    return ovf
+}

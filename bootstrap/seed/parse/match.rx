@@ -1,0 +1,227 @@
+summon ./expr
+
+// Flag indicating last parsed pattern was wildcard '_'
+mut patIsWild: bool = false
+
+fn makePatInt(neg: bool, idx: i64) -> AstNode {
+    let lo: i64 = lexNum(idx)
+    let big: Ptr = lexBig(idx)
+    if big != 0 {
+        let copy: Ptr = mem_alloc(128)
+        mem_copy(copy, big, 128)
+        if neg { limbsNeg(copy) }
+        let node: AstNode = astNew(Ast.Int)
+        astSet(node, AstVal, get64(copy))
+        astSet(node, AstBig, copy)
+        if neg { astSet(node, AstType, 0x30000 | limbsBitLen(copy)) }
+        else { astSet(node, AstType, 0x20000 | limbsBitLen(copy)) }
+        return node
+    }
+    if neg {
+        if lo < 0 {
+            let sub: AstNode = astNew(Ast.Int)
+            astSet(sub, AstVal, lo)
+            astSet(sub, AstType, TyLitU64)
+            return makeUnary(Tok.Minus, sub)
+        }
+        return makeInt(-lo)
+    }
+    let node: AstNode = astNew(Ast.Int)
+    astSet(node, AstVal, lo)
+    astSet(node, AstType, if lo < 0 { TyLitU64 } else { TyLitPos })
+    return node
+}
+
+fn parseRangePat(scrut: AstNode) -> AstNode {
+    let negLo: bool = matchTok(Tok.Minus)
+    let loNode: AstNode = makePatInt(negLo, expectTok(Tok.Int))
+    if matchTok(Tok.DotDotEq) {
+        let negHi: bool = matchTok(Tok.Minus)
+        let hiNode: AstNode = makePatInt(negHi, expectTok(Tok.Int))
+        let loCmp: AstNode = makeBin(Tok.Ge, cloneNode(scrut), loNode)
+        let hiCmp: AstNode = makeBin(Tok.Le, cloneNode(scrut), hiNode)
+        return makeBin(Tok.And, loCmp, hiCmp)
+    }
+    return makeBin(Tok.Eq, cloneNode(scrut), loNode)
+}
+
+fn parseEnumPat(scrut: AstNode) -> AstNode {
+    let eidx: i64 = parsePos
+    parsePos += 1
+    if matchTok(Tok.Dot) {
+        let vidx: i64 = expectIdent()
+        if not findEnumVariant(lexText(eidx), lexLen(eidx), lexText(vidx), lexLen(vidx)) {
+            parseFail("E-SYN-002", 21, lexSpan(vidx), lexLen(vidx), "unknown enum variant in 'when' pattern", 0, lexText(vidx), lexLen(vidx))
+            return 0
+        }
+        return makeBin(Tok.Eq, cloneNode(scrut), makeInt(foundVal))
+    }
+    return makeBin(Tok.Eq, cloneNode(scrut), makeVar(lexText(eidx), lexLen(eidx)))
+}
+
+fn parseWhenPat(scrut: AstNode) -> AstNode {
+    patIsWild = false
+    mut cond: AstNode = 0
+    while parseErr == 0 {
+        let kind: i64 = peekTok()
+        if kind == Tok.Id and word_eq(lexText(parsePos), 0, lexLen(parsePos), "_") {
+            parsePos += 1
+            patIsWild = true
+            return 0
+        }
+
+        mut one: AstNode = 0
+        if kind == Tok.Int or kind == Tok.Minus {
+            one = parseRangePat(scrut)
+        } else if kind == Tok.True or kind == Tok.False {
+            parsePos += 1
+            let val: i64 = if kind == Tok.True { 1 } else { 0 }
+            one = makeBin(Tok.Eq, cloneNode(scrut), makeInt(val))
+        } else if kind == Tok.Id {
+            one = parseEnumPat(scrut)
+        } else {
+            if parseErr == 0 {
+                parseErr = 20
+                addExpectedDiag(curSpan(), Tok.Int, kind, lexText(parsePos), lexLen(parsePos))
+            }
+            return 0
+        }
+        cond = if cond == 0 { one } else { makeBin(Tok.Or, cond, one) }
+        if not matchTok(Tok.Pipe) { break }
+    }
+    return cond
+}
+
+fn buildIfExprChain(conds: Ptr, vals: Ptr, count: i64, fallback: AstNode) -> AstNode {
+    mut res: AstNode = if fallback != 0 { fallback } else { makeInt(0) }
+    mut idx: i64 = count - 1
+    while idx >= 0 {
+        let node: AstNode = astNew(Ast.IfExpr)
+        astSet(node, AstA, get64(conds + idx * 8))
+        astSet(node, AstB, get64(vals + idx * 8))
+        astSet(node, AstC, res)
+        res = node
+        idx -= 1
+    }
+    return res
+}
+
+share fn parseWhenExpr() -> AstNode {
+    let raw: AstNode = parseExpr()
+    mut scrut: AstNode = raw
+    let kind: i64 = astGet(raw, AstKind)
+    if kind != Ast.Var and kind != Ast.Int and parseHoistOk {
+        let name: Ptr = freshTempName()
+        let len: ByteLen = freshLen
+        emitPre(makeLet(name, len, TyI64, raw))
+        scrut = makeVar(name, len)
+    }
+
+    expectTok(Tok.LBrace)
+    let saved: bool = parseHoistOk
+    parseHoistOk = false
+    let conds: Ptr = mem_alloc(64 * 8)
+    let vals: Ptr = mem_alloc(64 * 8)
+    mut count: i64 = 0
+    mut defVal: AstNode = 0
+    mut wilds: i64 = 0
+
+    while parseErr == 0 and not matchTok(Tok.RBrace) {
+        if peekTok() == Tok.Eof {
+            parseErr = 20
+            addExpectedDiag(curSpan(), Tok.RBrace, Tok.Eof, 0, 0)
+            parseHoistOk = saved
+            return 0
+        }
+        let cond: AstNode = parseWhenPat(scrut)
+        let wild: bool = patIsWild
+        expectTok(Tok.FatArrow)
+        mut val: AstNode = 0
+        if matchTok(Tok.LBrace) {
+            val = parseExpr()
+            expectTok(Tok.RBrace)
+        } else {
+            val = parseExpr()
+        }
+        matchTok(Tok.Comma)
+
+        if wild {
+            wilds += 1
+            if wilds > 1 {
+                parseFail("E-SYN-003", 22, curSpan(), 1, "duplicate '_' arm in 'when' expression", "keep at most one '_' default arm", 0, 0)
+            }
+            defVal = val
+        } else {
+            if count >= 64 {
+                parseFail("E-CAP-001", 70, curSpan(), 1, "'when' expression exceeds 64 arms", 0, 0, 0)
+                parseHoistOk = saved
+                return 0
+            }
+            set64(conds + count * 8, cond)
+            set64(vals + count * 8, val)
+            count += 1
+        }
+    }
+    parseHoistOk = saved
+    return buildIfExprChain(conds, vals, count, defVal)
+}
+
+fn buildIfStmtChain(conds: Ptr, bodies: Ptr, count: i64, fallback: AstNode) -> AstNode {
+    mut chain: AstNode = fallback
+    mut idx: i64 = count - 1
+    while idx >= 0 {
+        chain = makeIf(get64(conds + idx * 8), get64(bodies + idx * 8), chain)
+        idx -= 1
+    }
+    return chain
+}
+
+share fn parseWhenStmt() -> AstNode {
+    let scrut: AstNode = parseExpr()
+    let pre: AstNode = wrapPre(0)
+    expectTok(Tok.LBrace)
+
+    let name: Ptr = freshTempName()
+    let len: ByteLen = freshLen
+    let slet: AstNode = makeLet(name, len, TyI64, scrut)
+    let svar: AstNode = makeVar(name, len)
+
+    let conds: Ptr = mem_alloc(64 * 8)
+    let bodies: Ptr = mem_alloc(64 * 8)
+    mut count: i64 = 0
+    mut defBody: AstNode = 0
+    mut wilds: i64 = 0
+
+    while parseErr == 0 and not matchTok(Tok.RBrace) {
+        if peekTok() == Tok.Eof {
+            parseErr = 20
+            addExpectedDiag(curSpan(), Tok.RBrace, Tok.Eof, 0, 0)
+            return 0
+        }
+        let cond: AstNode = parseWhenPat(svar)
+        let wild: bool = patIsWild
+        expectTok(Tok.FatArrow)
+        let body: AstNode = if peekTok() == Tok.LBrace { parseBlock() } else { wrapStmtBlock(parseStmt()) }
+        matchTok(Tok.Comma)
+
+        if wild {
+            wilds += 1
+            if wilds > 1 {
+                parseFail("E-SYN-003", 22, curSpan(), 1, "duplicate '_' arm in 'when' statement", "keep at most one '_' default arm", 0, 0)
+            }
+            defBody = body
+        } else {
+            if count >= 64 {
+                parseFail("E-CAP-001", 70, curSpan(), 1, "'when' statement exceeds 64 arms", 0, 0, 0)
+                return 0
+            }
+            set64(conds + count * 8, cond)
+            set64(bodies + count * 8, body)
+            count += 1
+        }
+    }
+
+    let chain: AstNode = buildIfStmtChain(conds, bodies, count, defBody)
+    if chain != 0 { astSet(slet, AstNext, chain) }
+    return makeBlock(appendStmt(pre, slet))
+}

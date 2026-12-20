@@ -1,0 +1,345 @@
+summon {
+    core {
+        bytes
+        blake3
+        map
+    }
+    rxd/plate
+    seed/parse/ast
+}
+
+share const RxdbOk: i64        = 0
+share const RxdbErrMagic: i64  = -4
+share const RxdbErrBounds: i64 = -6
+share const RxdbErrHash: i64   = -11
+
+share mut rxdbPrunedFns: i64 = 0
+
+mut hashBuf: i64 = 0
+mut hashPos: i64 = 0
+mut hashCap: i64 = 0
+mut bfsTail: i64 = 0
+
+fn putHashU8(val: i64) -> i64 {
+    if hashPos + 1 <= hashCap {
+        set8(hashBuf + hashPos, val)
+        hashPos += 1
+    }
+    return 0
+}
+
+fn putHashU32(val: i64) -> i64 {
+    if hashPos + 4 <= hashCap {
+        set32(hashBuf + hashPos, val)
+        hashPos += 4
+    }
+    return 0
+}
+
+fn putHashU64(val: i64) -> i64 {
+    if hashPos + 8 <= hashCap {
+        set64(hashBuf + hashPos, val)
+        hashPos += 8
+    }
+    return 0
+}
+
+fn putHashBytes(ptr: i64, len: i64) -> i64 {
+    if ptr == 0 or len <= 0 { return 0 }
+    mut take: i64 = len
+    if hashPos + take > hashCap { take = hashCap - hashPos }
+    if take > 0 {
+        mem_copy(hashBuf + hashPos, ptr, take)
+        hashPos += take
+    }
+    return 0
+}
+
+share fn rxdbCountNodes(node: i64) -> i64 {
+    if node == 0 { return 0 }
+    mut cnt: i64 = 1
+    let kind: i64 = astGet(node, AstKind)
+    if kind == Ast.Block or kind == Ast.Call {
+        mut cur: i64 = astGet(node, AstA)
+        while cur != 0 {
+            cnt += rxdbCountNodes(cur)
+            cur = astGet(cur, AstNext)
+        }
+        return cnt
+    }
+    if kind == Ast.Fn {
+        cnt += rxdbCountNodes(astGet(node, AstA))
+        mut param: i64 = astGet(node, AstB)
+        while param != 0 {
+            cnt += 1
+            param = astGet(param, AstNext)
+        }
+        return cnt
+    }
+    cnt += rxdbCountNodes(astGet(node, AstA))
+    cnt += rxdbCountNodes(astGet(node, AstB))
+    cnt += rxdbCountNodes(astGet(node, AstC))
+    return cnt
+}
+
+fn hashAstNode(node: i64) -> i64 {
+    if node == 0 {
+        putHashU8(0xFC)
+        return 0
+    }
+    let kind: i64 = astGet(node, AstKind)
+    putHashU32(kind)
+    putHashU32(astGet(node, AstOp))
+    putHashU64(astGet(node, AstVal))
+    putHashU64(astGet(node, AstExtra))
+    putHashU64(astGet(node, AstType))
+    let name: i64 = astGet(node, AstName)
+    let len: i64 = astGet(node, AstNameLen)
+    putHashU64(len)
+    if name != 0 and len > 0 { putHashBytes(name, len) }
+    let big: i64 = astGet(node, AstBig)
+    if big != 0 {
+        putHashU8(1)
+        putHashBytes(big, 128)
+    } else {
+        putHashU8(0)
+    }
+    putHashU8(0xFD)
+    if kind == Ast.Block or kind == Ast.Call {
+        mut cur: i64 = astGet(node, AstA)
+        while cur != 0 {
+            hashAstNode(cur)
+            putHashU8(0xFE)
+            cur = astGet(cur, AstNext)
+        }
+    } else if kind == Ast.Fn {
+        mut param: i64 = astGet(node, AstB)
+        while param != 0 {
+            hashAstNode(param)
+            putHashU8(0xFE)
+            param = astGet(param, AstNext)
+        }
+        putHashU8(0xFD)
+        hashAstNode(astGet(node, AstA))
+    } else {
+        hashAstNode(astGet(node, AstA))
+        putHashU8(0xFE)
+        hashAstNode(astGet(node, AstB))
+        putHashU8(0xFE)
+        hashAstNode(astGet(node, AstC))
+    }
+    putHashU8(0xFF)
+    return 0
+}
+
+share fn rxdbHashReset() -> i64 {
+    hashCap = 262144
+    hashBuf = mem_alloc(hashCap)
+    hashPos = 0
+    return 0
+}
+
+// Compute BLAKE3 hex digest for AST item, ISA, and ABI
+share fn rxdbAstHash(node: i64, isa: i64, abi: i64, outHex: i64) -> i64 {
+    if hashBuf == 0 { rxdbHashReset() }
+    hashPos = 0
+    putHashU64(isa)
+    putHashU64(abi)
+    hashAstNode(node)
+    blake3_hex(hashBuf, hashPos, outHex)
+    return 0
+}
+
+fn sortWeightsDesc(order: i64, weights: i64, count: i64) -> i64 {
+    for i of 0..count { set64(order + i * 8, i) }
+    for i of 1..count {
+        let idx: i64 = get64(order + i * 8)
+        let wt: i64 = get64(weights + idx * 8)
+        mut j: i64 = i - 1
+        while j >= 0 and get64(weights + get64(order + j * 8) * 8) < wt {
+            set64(order + (j + 1) * 8, get64(order + j * 8))
+            j -= 1
+        }
+        set64(order + (j + 1) * 8, idx)
+    }
+    return 0
+}
+
+fn pickLightestBatch(loads: i64, maxBatches: i64) -> i64 {
+    mut best: i64 = 0
+    mut bestLoad: i64 = get64(loads)
+    for b of 1..maxBatches {
+        let cur: i64 = get64(loads + b * 8)
+        if cur < bestLoad {
+            bestLoad = cur
+            best = b
+        }
+    }
+    return best
+}
+
+share fn lptSchedule(weights: i64, count: i64, maxBatches: i64, batchCap: i64, outBatch: i64) -> i64 {
+    if count <= 0 { return 0 }
+    mut total: i64 = 0
+    for i of 0..count { total += get64(weights + i * 8) }
+    if count <= 8 or total <= 2048 or maxBatches <= 1 {
+        for i of 0..count { set64(outBatch + i * 8, 0) }
+        return 1
+    }
+
+    let order: i64 = mem_alloc(count * 8)
+    sortWeightsDesc(order, weights, count)
+    let loads: i64 = mem_alloc(maxBatches * 8)
+    mem_zero(loads, maxBatches * 8)
+    mut used: i64 = 0
+
+    for k of 0..count {
+        let fi: i64 = get64(order + k * 8)
+        let wt: i64 = get64(weights + fi * 8)
+        if wt > batchCap and used < maxBatches {
+            set64(outBatch + fi * 8, used)
+            set64(loads + used * 8, wt)
+            used += 1
+            continue
+        }
+        let dst: i64 = pickLightestBatch(loads, maxBatches)
+        set64(outBatch + fi * 8, dst)
+        set64(loads + dst * 8, get64(loads + dst * 8) + wt)
+        if dst + 1 > used { used = dst + 1 }
+    }
+    return used
+}
+
+fn unitSchemaSig(out32: i64) -> i64 {
+    return blake3_domain("CRUX:RXDB:UNIT:v1", "key:str;isa:i64;abi:i64;code:blob", 33, out32)
+}
+
+share fn rxdbBuildUnit(keyHex: i64, isa: i64, abi: i64, code: i64, codeLen: i64) -> i64 {
+    let schema: i64 = mem_alloc(32)
+    unitSchemaSig(schema)
+    let recs: i64 = mem_alloc(4 * 32)
+    set64(recs + 0,   "key")  set64(recs + 8,   RxdKind.Str)  set64(recs + 16,  keyHex) set64(recs + 24,  str_len(keyHex))
+    set64(recs + 32,  "isa")  set64(recs + 40,  RxdKind.I64)  set64(recs + 48,  isa)    set64(recs + 56,  0)
+    set64(recs + 64,  "abi")  set64(recs + 72,  RxdKind.I64)  set64(recs + 80,  abi)    set64(recs + 88,  0)
+    set64(recs + 96,  "code") set64(recs + 104, RxdKind.Blob) set64(recs + 112, code)   set64(recs + 120, codeLen)
+    return buildFlatPlate(recs, 4, schema)
+}
+
+share fn rxdbVerifyUnit(buf: i64, total: i64) -> i64 {
+    let rc: i64 = verifyPlate(buf, total)
+    if rc != RxdOk { return rc }
+    let expect: i64 = mem_alloc(32)
+    unitSchemaSig(expect)
+    let toff: i64 = get64(buf + 40)
+    if not mem_eq(buf + toff + 32, expect, 32) { return RxdbErrHash }
+    return RxdbOk
+}
+
+fn enqueueFn(fi: i64, fcnt: i64, seen: i64, queue: i64) -> i64 {
+    if fi >= 0 and fi < fcnt and get8(seen + fi) == 0 {
+        set8(seen + fi, 1)
+        set64(queue + bfsTail * 8, fi)
+        bfsTail += 1
+    }
+    return 0
+}
+
+fn scanCallsBfs(node: i64, fmap: i64, seen: i64, queue: i64, fcnt: i64) -> i64 {
+    if node == 0 { return 0 }
+    let kind: i64 = astGet(node, AstKind)
+    if kind == Ast.Call {
+        let fi: i64 = map_get_slice(fmap, astGet(node, AstName), astGet(node, AstNameLen), -1)
+        enqueueFn(fi, fcnt, seen, queue)
+        mut arg: i64 = astGet(node, AstA)
+        while arg != 0 {
+            scanCallsBfs(arg, fmap, seen, queue, fcnt)
+            arg = astGet(arg, AstNext)
+        }
+        return 0
+    }
+    if kind == Ast.Block {
+        mut cur: i64 = astGet(node, AstA)
+        while cur != 0 {
+            scanCallsBfs(cur, fmap, seen, queue, fcnt)
+            cur = astGet(cur, AstNext)
+        }
+        return 0
+    }
+    scanCallsBfs(astGet(node, AstA), fmap, seen, queue, fcnt)
+    scanCallsBfs(astGet(node, AstB), fmap, seen, queue, fcnt)
+    scanCallsBfs(astGet(node, AstC), fmap, seen, queue, fcnt)
+    return 0
+}
+
+fn filterLiveItems(prog: i64, fmap: i64, seen: i64) -> i64 {
+    mut head: i64 = 0
+    mut tail: i64 = 0
+    mut cur: i64 = prog
+    while cur != 0 {
+        let nxt: i64 = astGet(cur, AstNext)
+        mut keep: bool = true
+        if astGet(cur, AstKind) == Ast.Fn {
+            let fi: i64 = map_get_slice(fmap, astGet(cur, AstName), astGet(cur, AstNameLen), -1)
+            if fi >= 0 and get8(seen + fi) == 0 {
+                keep = false
+                rxdbPrunedFns += 1
+            }
+        }
+        if keep {
+            astSet(cur, AstNext, 0)
+            if head == 0 { head = cur } else { astSet(tail, AstNext, cur) }
+            tail = cur
+        }
+        cur = nxt
+    }
+    return head
+}
+
+share fn rxdbPruneProg(prog: i64, keepShared: bool) -> i64 {
+    rxdbPrunedFns = 0
+    let nodes: i64 = mem_alloc(8192 * 8)
+    let fmap: i64 = map_new(16384)
+    mut fcnt: i64 = 0
+    mut cur: i64 = prog
+    while cur != 0 and fcnt < 8192 {
+        if astGet(cur, AstKind) == Ast.Fn {
+            set64(nodes + fcnt * 8, cur)
+            map_set_slice(fmap, astGet(cur, AstName), astGet(cur, AstNameLen), fcnt)
+            fcnt += 1
+        }
+        cur = astGet(cur, AstNext)
+    }
+    if fcnt == 0 { return prog }
+
+    let seen: i64 = mem_alloc(fcnt)
+    let queue: i64 = mem_alloc(fcnt * 8)
+    mem_zero(seen, fcnt)
+    bfsTail = 0
+
+    let mainIdx: i64 = map_get_slice(fmap, "main", 4, -1)
+    if mainIdx < 0 { return prog }
+    enqueueFn(mainIdx, fcnt, seen, queue)
+
+    if keepShared {
+        for fi of 0..fcnt {
+            let fnNode: i64 = get64(nodes + fi * 8)
+            if (astGet(fnNode, AstOp) & 2) != 0 { enqueueFn(fi, fcnt, seen, queue) }
+        }
+    }
+
+    cur = prog
+    while cur != 0 {
+        if astGet(cur, AstKind) == Ast.Global {
+            scanCallsBfs(astGet(cur, AstA), fmap, seen, queue, fcnt)
+        }
+        cur = astGet(cur, AstNext)
+    }
+
+    mut qhead: i64 = 0
+    while qhead < bfsTail {
+        let fi: i64 = get64(queue + qhead * 8)
+        qhead += 1
+        scanCallsBfs(astGet(get64(nodes + fi * 8), AstA), fmap, seen, queue, fcnt)
+    }
+    return filterLiveItems(prog, fmap, seen)
+}

@@ -1,0 +1,116 @@
+// Strict RFC 3629 UTF-8 decoder, encoder, validator, and bidi control guard.
+
+summon bootstrap/core/bytes
+
+share enum Utf8Err { OutOfBounds, Truncated, Overlong, Surrogate, BadCont, InvalidLead }
+
+share struct DecodedChar {
+    cp: i64,
+    width: i64
+}
+
+share fn utf8TryDecode(ptr: Ptr, len: ByteLen, off: i64) -> DecodedChar ! Utf8Err {
+    if off < 0 or off >= len {
+        fail Utf8Err.OutOfBounds
+    }
+    let b0: i64 = get8(ptr + off)
+    if b0 < 0x80 {
+        return DecodedChar { cp: b0, width: 1 }
+    }
+    if b0 >= 0xC2 and b0 <= 0xDF {
+        if off + 1 >= len { fail Utf8Err.Truncated }
+        let b1: i64 = get8(ptr + off + 1)
+        if (b1 & 0xC0) != 0x80 { fail Utf8Err.BadCont }
+        return DecodedChar { cp: ((b0 & 0x1F) << 6) | (b1 & 0x3F), width: 2 }
+    }
+    if b0 >= 0xE0 and b0 <= 0xEF {
+        if off + 2 >= len { fail Utf8Err.Truncated }
+        let b1: i64 = get8(ptr + off + 1)
+        let b2: i64 = get8(ptr + off + 2)
+        if (b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80 { fail Utf8Err.BadCont }
+        if b0 == 0xE0 and b1 < 0xA0 { fail Utf8Err.Overlong }
+        if b0 == 0xED and b1 >= 0xA0 { fail Utf8Err.Surrogate }
+        return DecodedChar { cp: ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F), width: 3 }
+    }
+    if b0 >= 0xF0 and b0 <= 0xF4 {
+        if off + 3 >= len { fail Utf8Err.Truncated }
+        let b1: i64 = get8(ptr + off + 1)
+        let b2: i64 = get8(ptr + off + 2)
+        let b3: i64 = get8(ptr + off + 3)
+        if (b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80 or (b3 & 0xC0) != 0x80 { fail Utf8Err.BadCont }
+        if b0 == 0xF0 and b1 < 0x90 { fail Utf8Err.Overlong }
+        if b0 == 0xF4 and b1 > 0x8F { fail Utf8Err.OutOfBounds }
+        let cp: i64 = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+        return DecodedChar { cp: cp, width: 4 }
+    }
+    fail Utf8Err.InvalidLead
+}
+
+share fn utf8EncodeOne(cp: i64, dst: Ptr) -> i64 {
+    if cp < 0 or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF) {
+        return -1
+    }
+    if cp < 0x80 {
+        set8(dst + 0, cp)
+        return 1
+    }
+    if cp < 0x800 {
+        set8(dst + 0, 0xC0 | (cp >> 6))
+        set8(dst + 1, 0x80 | (cp & 0x3F))
+        return 2
+    }
+    if cp < 0x10000 {
+        set8(dst + 0, 0xE0 | (cp >> 12))
+        set8(dst + 1, 0x80 | ((cp >> 6) & 0x3F))
+        set8(dst + 2, 0x80 | (cp & 0x3F))
+        return 3
+    }
+    set8(dst + 0, 0xF0 | (cp >> 18))
+    set8(dst + 1, 0x80 | ((cp >> 12) & 0x3F))
+    set8(dst + 2, 0x80 | ((cp >> 6) & 0x3F))
+    set8(dst + 3, 0x80 | (cp & 0x3F))
+    return 4
+}
+
+share fn utf8IsValid(ptr: Ptr, len: ByteLen) -> bool {
+    mut pos: i64 = 0
+    while pos < len {
+        let dec: DecodedChar = utf8TryDecode(ptr, len, pos) catch {
+            DecodedChar { cp: 0, width: -1 }
+        }
+        if dec.width <= 0 {
+            return false
+        }
+        pos += dec.width
+    }
+    return true
+}
+
+share fn utf8CharCount(ptr: Ptr, len: ByteLen) -> i64 {
+    mut pos: i64 = 0
+    mut count: i64 = 0
+    while pos < len {
+        let dec: DecodedChar = utf8TryDecode(ptr, len, pos) catch {
+            DecodedChar { cp: 0, width: -1 }
+        }
+        if dec.width <= 0 {
+            return -1
+        }
+        pos += dec.width
+        count += 1
+    }
+    return count
+}
+
+share fn utf8IsTrojanCp(cp: i64) -> bool {
+    if cp >= 0x202A and cp <= 0x202E {
+        return true
+    }
+    if cp >= 0x2066 and cp <= 0x2069 {
+        return true
+    }
+    if cp == 0x061C or cp == 0x200B or cp == 0x200C or cp == 0x200D or cp == 0xFEFF {
+        return true
+    }
+    return false
+}

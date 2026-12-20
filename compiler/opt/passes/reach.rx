@@ -1,0 +1,114 @@
+summon ssa/builders
+summon opt/stats
+
+const MaxReachBlocks: i64 = 65536
+const MaxReachFns: i64    = 8192
+
+share mut reachBlkLive: Ptr = 0
+share mut reachFnLive: Ptr  = 0
+
+share fn initReachable() {
+    if reachBlkLive == 0 {
+        reachBlkLive = mem_alloc(MaxReachBlocks)
+        reachFnLive  = mem_alloc(MaxReachFns)
+    }
+    mem_zero(reachBlkLive, MaxReachBlocks)
+    mem_zero(reachFnLive, MaxReachFns)
+}
+
+share fn blockIsLive(blkId: BlockId) -> bool {
+    if reachBlkLive == 0 { return true }
+    return get8(reachBlkLive + blkId) != 0
+}
+
+share fn reachFnIsLive(fnId: FnId) -> bool {
+    if reachFnLive == 0 or fnId < 0 or fnId >= MaxReachFns { return true }
+    return get8(reachFnLive + fnId) != 0
+}
+
+// Whole-program BFS reachability from `irEntryFn` over `OpCall` and `OpFnAddr`
+share fn markReachableFunctions(mut stats: OptStats) -> i64 {
+    if reachFnLive == 0 { initReachable() }
+    mem_zero(reachFnLive, MaxReachFns)
+    stats.deadFns = 0
+    if irEntryFn < 0 or irEntryFn >= irFnCount or irFnCount <= 0 {
+        for f of 0..irFnCount {
+            if f < MaxReachFns { set8(reachFnLive + f, 1) }
+        }
+        return 0
+    }
+
+    let queue: Ptr = mem_alloc(MaxReachFns * 4)
+    mut head: i64 = 0
+    mut tail: i64 = 0
+    set8(reachFnLive + irEntryFn, 1)
+    set32(queue + tail * 4, irEntryFn)
+    tail += 1
+
+    while head < tail {
+        let cur: FnId = get32(queue + head * 4)
+        head += 1
+        let bStart: BlockId = irFnBlockStart(cur)
+        let bEnd: BlockId = bStart + irFnBlockCount(cur)
+        for b of bStart..bEnd {
+            mut id: InstId = blockHead(b)
+            while id != 0 {
+                let op: i64 = instOp(id)
+                if op == OpCall or op == OpFAddr {
+                    let target: FnId = instImm(id)
+                    if target >= 0 and target < irFnCount and target < MaxReachFns and get8(reachFnLive + target) == 0 {
+                        set8(reachFnLive + target, 1)
+                        set32(queue + tail * 4, target)
+                        tail += 1
+                    }
+                }
+                id = instNext(id)
+            }
+        }
+    }
+
+    for f of 0..irFnCount {
+        if f < MaxReachFns and get8(reachFnLive + f) == 0 {
+            stats.deadFns += 1
+        }
+    }
+    return stats.deadFns
+}
+
+// Breadth-first search from `fnId` entry block to mark live blocks
+share fn markReachableBlocks(fnId: FnId, mut stats: OptStats) {
+    if reachBlkLive == 0 { initReachable() }
+    let start: BlockId = irFnBlockStart(fnId)
+    let count: i64 = irFnBlockCount(fnId)
+    let end: BlockId = start + count
+    if count <= 0 { return }
+
+    for b of start..end { set8(reachBlkLive + b, 0) }
+    let queue: Ptr = mem_alloc(count * 4)
+    mut head: i64 = 0
+    mut tail: i64 = 0
+    set8(reachBlkLive + start, 1)
+    set32(queue + tail * 4, start)
+    tail += 1
+
+    while head < tail {
+        let cur: BlockId = get32(queue + head * 4)
+        head += 1
+        let s0: BlockId = blockSucc0(cur)
+        let s1: BlockId = blockSucc1(cur)
+        if s0 >= start and s0 < end and get8(reachBlkLive + s0) == 0 {
+            set8(reachBlkLive + s0, 1)
+            set32(queue + tail * 4, s0)
+            tail += 1
+        }
+        if s1 >= start and s1 < end and get8(reachBlkLive + s1) == 0 {
+            set8(reachBlkLive + s1, 1)
+            set32(queue + tail * 4, s1)
+            tail += 1
+        }
+    }
+
+    for b of start..end {
+        if get8(reachBlkLive + b) == 0 { stats.deadBlocks += 1 }
+    }
+}

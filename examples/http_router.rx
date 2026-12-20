@@ -1,0 +1,117 @@
+// Minimal HTTP/1.1 request router demonstrating std/net/http, enums, structs,
+// typed error handling (`T ! E`, `?`, `catch`), `when` matching, and extent memory.
+
+summon {
+    std/net/http [HttpMethod, HttpErr, HttpReq, HttpSlice, HttpResp, httpTryParse, httpOkJson, httpErrJson]
+    std/fmt/json [JsonObj, jsonObjNew]
+    bootstrap/core/bytes [str_len]
+}
+
+enum RouteKind {
+    Health,
+    Users,
+    CreateUser,
+    NotFound
+}
+
+struct RouteReply {
+    status: i64,
+    resp:   HttpResp
+}
+
+fn classifyRoute(req: HttpReq) -> RouteKind {
+    return when req.method() {
+        HttpMethod.Get => {
+            if req.pathEq("/health") { RouteKind.Health }
+            else if req.pathEq("/api/users") { RouteKind.Users }
+            else { RouteKind.NotFound }
+        }
+        HttpMethod.Post => {
+            if req.pathEq("/api/users") { RouteKind.CreateUser }
+            else { RouteKind.NotFound }
+        }
+        _ => RouteKind.NotFound
+    }
+}
+
+fn buildHealthJson() -> HttpResp {
+    mut obj: JsonObj = jsonObjNew()
+    obj.str("status", "ok")
+    obj.str("service", "crux-demo")
+    let body: Ptr = obj.finish()
+    return httpOkJson(body, obj.len)
+}
+
+fn buildUserJson(role: Ptr, hasKey: bool) -> HttpResp {
+    mut obj: JsonObj = jsonObjNew()
+    obj.str("role", role)
+    obj.bool("authorized", hasKey)
+    let body: Ptr = obj.finish()
+    return httpOkJson(body, obj.len)
+}
+
+fn handleRequest(raw: Ptr) -> RouteReply ! HttpErr {
+    let req: HttpReq = httpTryParse(raw, str_len(raw))?
+    let route: RouteKind = classifyRoute(req)
+    return when route {
+        RouteKind.Health => RouteReply { status: 200, resp: buildHealthJson() }
+        RouteKind.Users => {
+            let role: Ptr = if req.queryEq("role=admin") { "admin" } else { "viewer" }
+            let keyHdr: HttpSlice = req.header("x-api-key") catch { HttpSlice { ptr: 0, len: 0 } }
+            let okKey: bool = keyHdr.eqCstr("dev-token")
+            RouteReply { status: 200, resp: buildUserJson(role, okKey) }
+        }
+        RouteKind.CreateUser => {
+            if req.contentLength <= 0 {
+                RouteReply { status: 400, resp: httpErrJson(400, "empty body") }
+            } else {
+                RouteReply { status: 201, resp: buildUserJson("created", true) }
+            }
+        }
+        RouteKind.NotFound => RouteReply { status: 404, resp: httpErrJson(404, "route not found") }
+    }
+}
+
+fn errName(err: HttpErr) -> str {
+    return when err {
+        HttpErr.MalformedLine    => "malformed request line"
+        HttpErr.BadVersion       => "unsupported HTTP version"
+        HttpErr.MissingHeaders   => "missing header terminator"
+        HttpErr.BadHeader        => "invalid header syntax"
+        HttpErr.BadContentLength => "mismatched Content-Length"
+    }
+}
+
+fn dispatchSample(label: str, raw: Ptr) -> i64 with io.stdout {
+    mut failed: bool = false
+    let reply: RouteReply = handleRequest(raw) catch err {
+        failed = true
+        say(label, "->", errName(err))
+        RouteReply { status: 400, resp: httpErrJson(400, "bad request") }
+    }
+    if not failed {
+        say(label, "->", reply.status, "bytes:", reply.resp.len)
+    }
+    return reply.status
+}
+
+fn main() -> i64 with io.stdout {
+    mut statusSum: i64 = 0
+    with extent arena(1MB) {
+        let req1: Ptr = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        let req2: Ptr =
+            "GET /api/users?role=admin HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: dev-token\r\n\r\n"
+        let req3: Ptr =
+            "POST /api/users HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n{{\"id\":101}}"
+        let req4: Ptr = "GET / HTTP/1.1\r\nBad Header: smuggle\r\n\r\n"
+
+        statusSum += dispatchSample("GET /health", req1)
+        statusSum += dispatchSample("GET /api/users", req2)
+        statusSum += dispatchSample("POST /api/users", req3)
+        statusSum += dispatchSample("Bad Header", req4)
+    }
+    if statusSum != 1001 {
+        return 1
+    }
+    return 0
+}

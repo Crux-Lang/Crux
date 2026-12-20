@@ -1,0 +1,245 @@
+summon core/bytes
+summon abi/defs
+
+// Hole layout and x86-64 probe constants
+const HoleRecordBytes: i64 = 32
+const CacheLineShift: i64  = 6
+const StackProbeLimit: i64 = 4096
+const FlagStackProbe: i64  = 1
+const X64CallOpcode: i64   = 0xE8
+const X64NopLen: i64       = 5
+const Int32Min: i64        = -2147483648
+const Int32Max: i64        = 2147483647
+
+share fn patchWidth(kind: i64) -> i64 {
+    if kind == PATCH_ARM64_ADRP_ADD or kind == PATCH_RV64_AUIPC_ADDI { return 8 }
+    if kind == PATCH_MSP430_IMM16 or kind == PATCH_AVR_RJMP12 { return 2 }
+    if kind >= PATCH_X64_DISP32 and kind <= PATCH_SOA_STENCIL { return 4 }
+    return 0
+}
+
+fn crossesCacheLine(offset: i64, width: i64) -> bool {
+    return (offset >> CacheLineShift) != ((offset + width - 1) >> CacheLineShift)
+}
+
+fn rangesOverlap(offA: i64, widthA: i64, offB: i64, widthB: i64) -> bool {
+    return offB < offA + widthA and offA < offB + widthB
+}
+
+fn holeInBounds(offset: i64, width: i64, codeLen: i64) -> bool {
+    return width > 0 and offset >= 0 and offset + width <= codeLen
+}
+
+// Validate hole bounds and cache-line alignment
+fn checkHoleBounds(offset: i64, width: i64, codeLen: i64) -> i64 {
+    if not holeInBounds(offset, width, codeLen) { return ABI_ERR_HOLE_RANGE }
+    if crossesCacheLine(offset, width) { return ABI_ERR_RELOC_OVERLAP }
+    return ABI_ERR_OK
+}
+
+fn hasOverlappingHole(holes: i64, count: i64, index: i64, offset: i64, width: i64) -> bool {
+    for j of (index + 1)..count {
+        let other: i64 = holes + j * HoleRecordBytes
+        let otherOff: i64 = get64(other + 0)
+        let otherWidth: i64 = patchWidth(get32(other + 8))
+        if rangesOverlap(offset, width, otherOff, otherWidth) {
+            return true
+        }
+    }
+    return false
+}
+
+// Validate all relocation holes in table
+share fn validateHoles(holes: i64, count: i64, codeLen: i64) -> i64 {
+    for i of 0..count {
+        let rec: i64 = holes + i * HoleRecordBytes
+        let offset: i64 = get64(rec + 0)
+        let width: i64 = patchWidth(get32(rec + 8))
+        let status: i64 = checkHoleBounds(offset, width, codeLen)
+        if status != ABI_ERR_OK { return status }
+        if hasOverlappingHole(holes, count, i, offset, width) {
+            return ABI_ERR_RELOC_OVERLAP
+        }
+    }
+    return ABI_ERR_OK
+}
+
+fn isFtraceNop5(code: i64, offset: i64) -> bool {
+    return get8(code + offset + 0) == 0x0F and
+           get8(code + offset + 1) == 0x1F and
+           get8(code + offset + 2) == 0x44 and
+           get8(code + offset + 3) == 0x00 and
+           get8(code + offset + 4) == 0x00
+}
+
+share fn patchFtraceNop(code: i64, codeLen: i64, nopOff: i64, probeOff: i64) -> bool {
+    if nopOff < 0 or nopOff + X64NopLen > codeLen { return false }
+    if not isFtraceNop5(code, nopOff) { return false }
+    let rel: i64 = probeOff - (nopOff + X64NopLen)
+    if rel < Int32Min or rel > Int32Max { return false }
+    set8(code + nopOff, X64CallOpcode)
+    set32(code + nopOff + 1, rel)
+    return true
+}
+
+fn markStackProbe(flagsOut: i64) -> i64 {
+    if flagsOut != 0 {
+        set64(flagsOut, get64(flagsOut) | FlagStackProbe)
+    }
+    return 0
+}
+
+fn isSigned32Kind(kind: i64) -> bool {
+    return kind == PATCH_X64_DISP32 or
+           kind == PATCH_X64_CALL32 or
+           kind == PATCH_STACK_SLOT or
+           kind == PATCH_SPEC_SLOT or
+           kind == PATCH_TAG_IMM or
+           kind == PATCH_SOA_STENCIL
+}
+
+fn patchSigned32(code: i64, offset: i64, kind: i64, value: i64, flagsOut: i64) -> i64 {
+    if value < Int32Min or value > Int32Max { return ABI_ERR_HOLE_RANGE }
+    set32(code + offset, value)
+    if kind == PATCH_STACK_SLOT and (value > StackProbeLimit or value < -StackProbeLimit) {
+        markStackProbe(flagsOut)
+    }
+    return ABI_ERR_OK
+}
+
+fn patchFrameOrSize(code: i64, codeLen: i64, offset: i64, kind: i64, value: i64, flagsOut: i64, probeOff: i64) -> i64 {
+    if value < 0 or value > Int32Max { return ABI_ERR_HOLE_RANGE }
+    set32(code + offset, value)
+    if kind == PATCH_X64_FRAME_SZ and value > StackProbeLimit {
+        markStackProbe(flagsOut)
+        if probeOff >= 0 {
+            patchFtraceNop(code, codeLen, offset + 4, probeOff)
+        }
+    }
+    return ABI_ERR_OK
+}
+
+fn patchArm64Imm12(code: i64, offset: i64, value: i64) -> i64 {
+    if (offset & 3) != 0 or (value & 7) != 0 { return ABI_ERR_HOLE_ALIGN }
+    if value < 0 or value > 32760 { return ABI_ERR_HOLE_RANGE }
+    let insn: i64 = get32(code + offset) & 0xFFFFFFFF
+    if (insn & 0x3B000000) != 0x39000000 { return ABI_ERR_BAD_INSN }
+    set32(code + offset, (insn & 0xFFC003FF) | (((value >> 3) & 0xFFF) << 10))
+    return ABI_ERR_OK
+}
+
+fn patchArm64Bl26(code: i64, offset: i64, value: i64) -> i64 {
+    if (offset & 3) != 0 or (value & 3) != 0 { return ABI_ERR_HOLE_ALIGN }
+    if value < -134217728 or value > 134217724 { return ABI_ERR_HOLE_RANGE }
+    let insn: i64 = get32(code + offset) & 0xFFFFFFFF
+    if (insn & 0x7C000000) != 0x14000000 { return ABI_ERR_BAD_INSN }
+    set32(code + offset, (insn & 0xFC000000) | ((value >> 2) & 0x03FFFFFF))
+    return ABI_ERR_OK
+}
+
+fn patchArm64AdrpAdd(code: i64, offset: i64, value: i64) -> i64 {
+    if (offset & 3) != 0 { return ABI_ERR_HOLE_ALIGN }
+    let word0: i64 = get32(code + offset) & 0xFFFFFFFF
+    if (word0 & 0x9F000000) != 0x90000000 { return ABI_ERR_BAD_INSN }
+    let reg: i64 = word0 & 31
+    let target: i64 = offset + value
+    let pageDelta: i64 = ((target & (-4096)) - (offset & (-4096))) >> 12
+    if pageDelta < -1048576 or pageDelta > 1048575 { return ABI_ERR_HOLE_RANGE }
+    let adrp: i64 = 0x90000000 | ((pageDelta & 3) << 29) | (((pageDelta >> 2) & 0x7FFFF) << 5) | reg
+    let add: i64 = 0x91000000 | ((target & 4095) << 10) | (reg << 5) | reg
+    set32(code + offset, adrp)
+    set32(code + offset + 4, add)
+    return ABI_ERR_OK
+}
+
+fn patchRv64Imm12(code: i64, offset: i64, value: i64) -> i64 {
+    if (offset & 1) != 0 { return ABI_ERR_HOLE_ALIGN }
+    if value < -2048 or value > 2047 { return ABI_ERR_HOLE_RANGE }
+    let insn: i64 = get32(code + offset) & 0xFFFFFFFF
+    let opcode: i64 = insn & 0x7F
+    if opcode != 0x03 and opcode != 0x13 and opcode != 0x1B and opcode != 0x67 {
+        return ABI_ERR_BAD_INSN
+    }
+    set32(code + offset, (insn & 0x000FFFFF) | ((value & 0xFFF) << 20))
+    return ABI_ERR_OK
+}
+
+fn patchRv64Jal20(code: i64, offset: i64, value: i64) -> i64 {
+    if (offset & 1) != 0 or (value & 1) != 0 { return ABI_ERR_HOLE_ALIGN }
+    if value < -1048576 or value > 1048574 { return ABI_ERR_HOLE_RANGE }
+    let insn: i64 = get32(code + offset) & 0xFFFFFFFF
+    if (insn & 0x7F) != 0x6F { return ABI_ERR_BAD_INSN }
+    let bit20: i64 = (value >> 20) & 1
+    let bits10To1: i64 = (value >> 1) & 0x3FF
+    let bit11: i64 = (value >> 11) & 1
+    let bits19To12: i64 = (value >> 12) & 0xFF
+    let encoded: i64 = (bit20 << 31) | (bits10To1 << 21) | (bit11 << 20) | (bits19To12 << 12) | (insn & 0xFFF)
+    set32(code + offset, encoded)
+    return ABI_ERR_OK
+}
+
+fn patchRv64AuipcAddi(code: i64, offset: i64, value: i64) -> i64 {
+    if (offset & 1) != 0 { return ABI_ERR_HOLE_ALIGN }
+    if value < Int32Min or value > 2147481599 { return ABI_ERR_HOLE_RANGE }
+    let word0: i64 = get32(code + offset) & 0xFFFFFFFF
+    if (word0 & 0x7F) != 0x17 { return ABI_ERR_BAD_INSN }
+    let reg: i64 = (word0 >> 7) & 31
+    let hi: i64 = (value + 2048) & (-4096)
+    let lo: i64 = value & 4095
+    set32(code + offset, (hi & 0xFFFFF000) | (reg << 7) | 0x17)
+    set32(code + offset + 4, (lo << 20) | (reg << 15) | (reg << 7) | 0x13)
+    return ABI_ERR_OK
+}
+
+fn patchArm32Imm12(code: i64, offset: i64, value: i64) -> i64 {
+    if (offset & 3) != 0 { return ABI_ERR_HOLE_ALIGN }
+    if value < 0 or value > 4095 { return ABI_ERR_HOLE_RANGE }
+    let insn: i64 = get32(code + offset) & 0xFFFFFFFF
+    if (insn & 0x0C000000) != 0x04000000 { return ABI_ERR_BAD_INSN }
+    set32(code + offset, (insn & 0xFFFFF000) | (value & 0xFFF))
+    return ABI_ERR_OK
+}
+
+fn patchMsp430Imm16(code: i64, offset: i64, value: i64) -> i64 {
+    if (offset & 1) != 0 { return ABI_ERR_HOLE_ALIGN }
+    if value < -32768 or value > 65535 { return ABI_ERR_HOLE_RANGE }
+    set16(code + offset, value & 0xFFFF)
+    return ABI_ERR_OK
+}
+
+fn patchAvrRjmp12(code: i64, offset: i64, value: i64) -> i64 {
+    if (offset & 1) != 0 or (value & 1) != 0 { return ABI_ERR_HOLE_ALIGN }
+    if value < -4096 or value > 4094 { return ABI_ERR_HOLE_RANGE }
+    let insn: i64 = get16(code + offset) & 0xFFFF
+    if (insn & 0xE000) != 0xC000 { return ABI_ERR_BAD_INSN }
+    set16(code + offset, (insn & 0xF000) | ((value >> 1) & 0xFFF))
+    return ABI_ERR_OK
+}
+
+share fn patchHole(
+    code: i64,
+    codeLen: i64,
+    offset: i64,
+    kind: i64,
+    value: i64,
+    flagsOut: i64,
+    probeOff: i64
+) -> i64 {
+    let status: i64 = checkHoleBounds(offset, patchWidth(kind), codeLen)
+    if status != ABI_ERR_OK { return status }
+
+    if isSigned32Kind(kind) { return patchSigned32(code, offset, kind, value, flagsOut) }
+    if kind == PATCH_X64_FRAME_SZ or kind == PATCH_SIZEOF_IMM {
+        return patchFrameOrSize(code, codeLen, offset, kind, value, flagsOut, probeOff)
+    }
+    if kind == PATCH_ARM64_IMM12 { return patchArm64Imm12(code, offset, value) }
+    if kind == PATCH_ARM64_BL26 { return patchArm64Bl26(code, offset, value) }
+    if kind == PATCH_ARM64_ADRP_ADD { return patchArm64AdrpAdd(code, offset, value) }
+    if kind == PATCH_RV64_IMM12 { return patchRv64Imm12(code, offset, value) }
+    if kind == PATCH_RV64_JAL20 { return patchRv64Jal20(code, offset, value) }
+    if kind == PATCH_RV64_AUIPC_ADDI { return patchRv64AuipcAddi(code, offset, value) }
+    if kind == PATCH_ARM32_IMM12 { return patchArm32Imm12(code, offset, value) }
+    if kind == PATCH_MSP430_IMM16 { return patchMsp430Imm16(code, offset, value) }
+    if kind == PATCH_AVR_RJMP12 { return patchAvrRjmp12(code, offset, value) }
+    return ABI_ERR_BAD_FORMAT
+}

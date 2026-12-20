@@ -1,0 +1,87 @@
+summon ./state
+summon ./wide
+
+const SliceLenOffset: i64 = 8
+
+fn lowerFieldAddr(basePtr: SsaRef, structId: StructId, fieldName: InternId) -> SsaRef {
+    let fieldId: FieldId = findStructField(structId, fieldName)
+    if fieldId < 0 { return RefNone }
+    let fieldTy: TypeId = structFieldType(fieldId)
+    lowerLastType = fieldTy
+    lowerLastSlotSize = fieldStorageBytes(fieldTy)
+    lowerLastLvalInline = isInlineAggregate(fieldTy)
+    return emitAddOffset(basePtr, structFieldOffset(fieldId))
+}
+
+fn lowerIndexAddr(tree: Ptr, node: CstNode) -> SsaRef {
+    let hdrPtr: SsaRef = lowerExpr(tree, cstNthChild(tree, node, 0))
+    let arrTy: TypeId = stripSecType(lowerLastType)
+    let idxVal: SsaRef = lowerExpr(tree, cstNthChild(tree, node, 1))
+    let isArr: bool = typeKind(arrTy) == KindArray
+    let isSlc: bool = typeKind(arrTy) == KindSlice
+    let elemTy: TypeId = if isArr or isSlc { typeP1(arrTy) } else { TyI64 }
+    let stride: i64 = arrayElemBytes(elemTy)
+
+    let arrLen: SsaRef = if isArr {
+        emitConstI64(typeP2(arrTy))
+    } else {
+        emitLoad64(emitAddOffset(hdrPtr, SliceLenOffset))
+    }
+    let inBounds: SsaRef = emitBinop(OpULt, SecFlagTrap, TyBool, idxVal, arrLen)
+
+    let okBlk: BlockId = newIrBlock()
+    let oobBlk: BlockId = newIrBlock()
+    emitIr(OpBr, SecFlagTrap, TyVoid, inBounds, okBlk, oobBlk, 0)
+
+    setIrBlock(oobBlk)
+    emitTrap(TrapOutOfBounds)
+
+    setIrBlock(okBlk)
+    let dataPtr: SsaRef = if isArr { hdrPtr } else { emitLoad64(hdrPtr) }
+    let byteOff: SsaRef = emitMul(idxVal, emitConstI64(stride))
+    lowerLastType = elemTy
+    lowerLastLvalInline = isInlineAggregate(elemTy)
+    return emitAdd(dataPtr, byteOff)
+}
+
+share fn lowerLvalAddr(tree: Ptr, node: CstNode) -> SsaRef {
+    let tokens: Ptr = cstTokens(tree)
+    let kind: i64 = cstKind(tree, node)
+    let tok: TokenId = cstTok(tree, node)
+    lowerLastSlotSize = 8
+    lowerLastLvalInline = false
+
+    if kind == NodeUnary and streamKind(tokens, tok) == TokMut {
+        return lowerLvalAddr(tree, cstFirst(tree, node))
+    }
+    if kind == NodeIdent {
+        let name: InternId = streamVal(tokens, tok)
+        let locId: LocalId = findLowerLocal(name)
+        if locId >= 0 {
+            lowerLastType = lowerLocalType(locId)
+            return lowerLocalAddr(locId)
+        }
+        if lowerCurRecvSid >= 0 {
+            let addr: SsaRef = lowerFieldAddr(lowerCurRecvRef, lowerCurRecvSid, name)
+            if not isNoneRef(addr) { return addr }
+        }
+        let globId: GlobalId = findVisibleGlobal(name, lowerCurFile)
+        if globId >= 0 {
+            lowerLastType = globalType(globId)
+            return emitGlobalAddr(irGlobOfSkel(globId))
+        }
+        return RefNone
+    }
+    if kind == NodeRecvField and lowerCurRecvSid >= 0 {
+        return lowerFieldAddr(lowerCurRecvRef, lowerCurRecvSid, streamVal(tokens, tok))
+    }
+    if kind == NodeField {
+        let baseVal: SsaRef = lowerExpr(tree, cstFirst(tree, node))
+        let baseTy: TypeId = stripSecType(lowerLastType)
+        if typeKind(baseTy) == KindStruct {
+            return lowerFieldAddr(baseVal, typeP1(baseTy), streamVal(tokens, tok))
+        }
+    }
+    if kind == NodeIndex { return lowerIndexAddr(tree, node) }
+    return RefNone
+}

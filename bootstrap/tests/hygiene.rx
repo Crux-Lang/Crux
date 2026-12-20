@@ -1,0 +1,116 @@
+fn testUtf8AndTrojanSource() -> i64 {
+    let okBuf: i64 = mem_alloc(16)
+    set8(okBuf + 0, 'o')
+    set8(okBuf + 1, 'k')
+    set8(okBuf + 2, 0xC3)
+    set8(okBuf + 3, 0xA9)
+    set8(okBuf + 4, 0xE2)
+    set8(okBuf + 5, 0x82)
+    set8(okBuf + 6, 0xAC)
+    set8(okBuf + 7, 0xF0)
+    set8(okBuf + 8, 0x9F)
+    set8(okBuf + 9, 0x98)
+    set8(okBuf + 10, 0x80)
+    btCheckEq("valid utf-8 passes", checkHygiene(okBuf, 11), CleanOk)
+
+    let over: i64 = mem_alloc(4)
+    set8(over + 0, 0xC0)
+    set8(over + 1, 0xAF)
+    btCheckEq("overlong utf-8 rejected", checkHygiene(over, 2), ErrUtf8)
+
+    let sur: i64 = mem_alloc(4)
+    set8(sur + 0, 0xED)
+    set8(sur + 1, 0xA0)
+    set8(sur + 2, 0x80)
+    btCheckEq("surrogate rejected", checkHygiene(sur, 3), ErrUtf8)
+
+    let trunc: i64 = mem_alloc(4)
+    set8(trunc + 0, 0xE2)
+    set8(trunc + 1, 0x82)
+    btCheckEq("truncated utf-8 rejected", checkHygiene(trunc, 2), ErrUtf8)
+
+    let bidi: i64 = mem_alloc(8)
+    set8(bidi + 0, 'a')
+    set8(bidi + 1, 0xE2)
+    set8(bidi + 2, 0x80)
+    set8(bidi + 3, 0xAE)
+    btCheckEq("bidi U+202E rejected", checkHygiene(bidi, 4), ErrBidi)
+
+    let lri: i64 = mem_alloc(4)
+    set8(lri + 0, 0xE2)
+    set8(lri + 1, 0x81)
+    set8(lri + 2, 0xA6)
+    btCheckEq("bidi U+2066 rejected", checkHygiene(lri, 3), ErrBidi)
+
+    let zw: i64 = mem_alloc(4)
+    set8(zw + 0, 0xE2)
+    set8(zw + 1, 0x80)
+    set8(zw + 2, 0x8B)
+    btCheckEq("zero-width U+200B rejected", checkHygiene(zw, 3), ErrInvisible)
+    return 0
+}
+
+fn testRelativePathsAndBundling() -> i64 {
+    btCheckTrue("relative path passes", isSafePath("core/os.rx"))
+    btCheckTrue("leading slash rejected", not isSafePath("/home/user/os.rx"))
+    btCheckTrue("parent '..' rejected", not isSafePath("../secret.rx"))
+    btCheckTrue("backslash rejected", not isSafePath("core\\os.rx"))
+
+    let pAb: i64 = mem_alloc(16)
+    let bAb: i64 = mem_alloc(16)
+    let lAb: i64 = mem_alloc(16)
+    set64(pAb + 0, "a/one.rx")
+    set64(pAb + 8, "b/two.rx")
+    set64(bAb + 0, "fn a() -> i64 { return 1 }")
+    set64(bAb + 8, "fn b() -> i64 { return 2 }")
+    set64(lAb + 0, str_len(get64(bAb + 0)))
+    set64(lAb + 8, str_len(get64(bAb + 8)))
+
+    let pBa: i64 = mem_alloc(16)
+    let bBa: i64 = mem_alloc(16)
+    let lBa: i64 = mem_alloc(16)
+    set64(pBa + 0, "b/two.rx")
+    set64(pBa + 8, "a/one.rx")
+    set64(bBa + 0, "fn b() -> i64 { return 2 }")
+    set64(bBa + 8, "fn a() -> i64 { return 1 }")
+    set64(lBa + 0, str_len(get64(bBa + 0)))
+    set64(lBa + 8, str_len(get64(bBa + 8)))
+
+    let hAb: i64 = mem_alloc(65)
+    let hBa: i64 = mem_alloc(65)
+    btCheckEq("bundle [a, b] succeeds", hashBundle(pAb, bAb, lAb, 2, hAb), CleanOk)
+    btCheckEq("bundle [b, a] succeeds", hashBundle(pBa, bBa, lBa, 2, hBa), CleanOk)
+    btCheckStrEq("bundle hash is order-invariant", hAb, hBa)
+
+    let pBad: i64 = mem_alloc(8)
+    set64(pBad + 0, "/etc/passwd")
+    btCheckEq("bundle rejects absolute path", hashBundle(pBad, bAb, lAb, 1, hAb), ErrBadPath)
+    return 0
+}
+
+fn testS0ClosureGate() -> i64 {
+    let clean: i64 = "fn add(a: i64, b: i64) -> i64 { /* struct secret */ let s: i64 = \"spawn enum\" return a + b }"
+    btCheckEq("ignores keywords in comments/strings", checkS0Source(clean, str_len(clean), false), S0_OK)
+
+    let leakStruct: i64 = "struct Point { x: i64 }"
+    btCheckEq("rejects struct", checkS0Source(leakStruct, str_len(leakStruct), false), S0_ERR_NON_S0_KW)
+
+    let okCrux: i64 = "summon foo.bar share enum Mode alias Word when for of with secret extent taint after pass release_secret bless_clean ct_zero ct_select"
+    btCheckEq("allows core crux keywords", checkS0Source(okCrux, str_len(okCrux), false), S0_OK)
+
+    let leakF64: i64 = "fn f(x: f64) -> i64 { return 0 }"
+    btCheckEq("rejects f64", checkS0Source(leakF64, str_len(leakF64), false), S0_ERR_NON_S0_KW)
+
+    let rawSys: i64 = "fn f() -> i64 { unchecked { syscall(1, 1, \"hi\", 2) } return 0 }"
+    btCheckEq("rejects raw syscall outside os.rx", checkS0Source(rawSys, str_len(rawSys), false), S0_ERR_RAW_SYSCALL)
+    btCheckEq("allows raw syscall in os.rx", checkS0Source(rawSys, str_len(rawSys), true), S0_OK)
+    return 0
+}
+
+fn runTestHygieneS0() -> i64 {
+    put_str("\n[2/7] test_hygiene_s0\n")
+    testUtf8AndTrojanSource()
+    testRelativePathsAndBundling()
+    testS0ClosureGate()
+    return 0
+}

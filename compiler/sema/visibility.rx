@@ -1,0 +1,379 @@
+// Module visibility, alias resolution, re-export lookup, and import verification.
+
+summon skeleton/driver
+
+share mut curCheckFile: i64 = 0
+
+share fn resetVisibility() {
+    resetNormImports()
+    curCheckFile = 0
+}
+
+share fn collectFileImports(file: i64, tree: Ptr) {
+    normalizeFileSummons(file, tree)
+}
+
+// Verify visibility of a declaration across module boundaries
+share fn checkFnVisibility(fnId: FnId, callerFile: i64, span: Span64) {
+    if fnId < 0 { return }
+    if skelFnFile(fnId) != callerFile and (skelFnFlags(fnId) & CstFlagShare) == 0 {
+        let name: InternId = skelFnName(fnId)
+        emitDiag(
+            "E-RES-006", DiagExitSema, span, "cannot access private function across module boundary",
+            "mark the declaration with 'share fn'", internPtr(name), internLen(name)
+        )
+    }
+}
+
+share fn checkGlobalVisibility(globId: GlobalId, callerFile: i64, span: Span64) {
+    if globId < 0 { return }
+    if globalFile(globId) != callerFile and (globalFlags(globId) & CstFlagShare) == 0 {
+        let name: InternId = globalName(globId)
+        emitDiag(
+            "E-RES-006", DiagExitSema, span, "cannot access private global or const across module boundary",
+            "mark the declaration with 'share'", internPtr(name), internLen(name)
+        )
+    }
+}
+
+share fn checkStructVisibility(structId: StructId, callerFile: i64, span: Span64) {
+    if structId < 0 { return }
+    if structFile(structId) != callerFile and (structFlags(structId) & CstFlagShare) == 0 {
+        let name: InternId = structName(structId)
+        emitDiag(
+            "E-RES-006", DiagExitSema, span, "cannot access private struct across module boundary",
+            "mark the declaration with 'share struct'", internPtr(name), internLen(name)
+        )
+    }
+}
+
+share fn checkEnumVisibility(enumId: EnumId, callerFile: i64, span: Span64) {
+    if enumId < 0 { return }
+    if enumFile(enumId) != callerFile and (enumFlags(enumId) & CstFlagShare) == 0 {
+        let name: InternId = enumName(enumId)
+        emitDiag(
+            "E-RES-006", DiagExitSema, span, "cannot access private enum across module boundary",
+            "mark the declaration with 'share enum'", internPtr(name), internLen(name)
+        )
+    }
+}
+
+fn checkDeclVisibilityInOrigin(
+    origFile: i64, origSym: InternId, callerFile: i64, span: Span64, varName: InternId
+) -> bool {
+    let fnId: FnId = findFnInFile(origFile, origSym, -1)
+    if fnId >= 0 {
+        checkFnVisibility(fnId, callerFile, span)
+        return true
+    }
+    let globId: GlobalId = findGlobalInFile(origFile, origSym)
+    if globId >= 0 {
+        checkGlobalVisibility(globId, callerFile, span)
+        return true
+    }
+    let structId: StructId = findStructInFile(origFile, origSym)
+    if structId >= 0 {
+        checkStructVisibility(structId, callerFile, span)
+        return true
+    }
+    let enumId: EnumId = findEnumInFile(origFile, origSym)
+    if enumId >= 0 {
+        checkEnumVisibility(enumId, callerFile, span)
+        if varName != 0 and findVariant(enumId, varName) < 0 {
+            emitDiag(
+                "E-RES-001", DiagExitSema, span, "imported enum variant not found", "verify variant spelling on enum",
+                internPtr(varName), internLen(varName)
+            )
+        }
+        return true
+    }
+    let aliasId: i64 = findAliasInFile(origFile, origSym)
+    if aliasId >= 0 {
+        if origFile != callerFile and (aliasFlags(aliasId) & CstFlagShare) == 0 {
+            emitDiag(
+                "E-RES-006", DiagExitSema, span, "cannot access private type alias across module boundary",
+                "mark the declaration with 'share alias'", internPtr(origSym), internLen(origSym)
+            )
+        }
+        return true
+    }
+    let specId: i64 = findSpecInFile(origFile, origSym)
+    if specId >= 0 {
+        if origFile != callerFile and (specFlags(specId) & CstFlagShare) == 0 {
+            emitDiag(
+                "E-RES-006", DiagExitSema, span, "cannot access private spec across module boundary",
+                "mark the declaration with 'share spec'", internPtr(origSym), internLen(origSym)
+            )
+        }
+        return true
+    }
+    return false
+}
+
+share struct ImportedVariant {
+    found:     bool,
+    enumId:    EnumId,
+    variantId: i64
+}
+
+// Verify all cycles, conflicts, selective imports, re-export chains, and visibility rules.
+share fn verifySelectiveImports(fileCount: i64) {
+    detectImportCycles(fileCount)
+    verifyImportConflicts()
+
+    for i of 0..normImportCount {
+        let imp: NormImport = normImportAt(i)
+        if not imp.condActive or imp.kind != ImportKind.Selective { continue }
+
+        if imp.target >= 0 {
+            let orig: OriginMatch = resolveReExportOrigin(imp.target, imp.sym, 0)
+            if not orig.found {
+                emitDiag(
+                    "E-RES-001", DiagExitSema, imp.span,
+                    "imported symbol not found in target module",
+                    "verify symbol spelling and that it is marked 'share'",
+                    internPtr(imp.sym), internLen(imp.sym)
+                )
+                continue
+            }
+            checkDeclVisibilityInOrigin(orig.file, orig.sym, imp.owner, imp.span, imp.varName)
+            if imp.isShare {
+                markImportUsed(i, DepClassDecl)
+            }
+        } else {
+            let fnId: FnId = findFn(imp.sym, -1)
+            if fnId >= 0 {
+                checkFnVisibility(fnId, imp.owner, imp.span)
+                continue
+            }
+            let globId: GlobalId = findGlobal(imp.sym)
+            if globId >= 0 {
+                checkGlobalVisibility(globId, imp.owner, imp.span)
+            }
+        }
+    }
+}
+
+share fn isModuleAlias(file: i64, name: InternId) -> bool {
+    return resolveModuleNsImport(file, name) >= 0
+}
+
+// Resolve `alias.fnName(...)` strictly in the module bound to `alias` (following `share summon`).
+share fn findFnInModuleAlias(file: i64, aliasName: InternId, fnName: InternId) -> FnId {
+    let impIdx: i64 = resolveModuleNsImport(file, aliasName)
+    if impIdx < 0 { return -1 }
+    let targetFile: i64 = normImportAt(impIdx).target
+    lastResolvedImp = impIdx
+
+    if targetFile >= 0 {
+        let orig: OriginMatch = resolveReExportOrigin(targetFile, fnName, 0)
+        if orig.found {
+            let fnId: FnId = findFnInFile(orig.file, orig.sym, -1)
+            if fnId >= 0 {
+                markImportUsed(impIdx, DepClassRuntime)
+                return fnId
+            }
+        }
+        return -1
+    }
+    let fallback: FnId = findFn(fnName, -1)
+    if fallback >= 0 { markImportUsed(impIdx, DepClassRuntime) }
+    return fallback
+}
+
+// Resolve `alias.constName` or `alias.globalName` strictly in the module bound to `alias`.
+share fn findGlobalInModuleAlias(file: i64, aliasName: InternId, globName: InternId) -> GlobalId {
+    let impIdx: i64 = resolveModuleNsImport(file, aliasName)
+    if impIdx < 0 { return -1 }
+    let targetFile: i64 = normImportAt(impIdx).target
+    lastResolvedImp = impIdx
+    if targetFile >= 0 {
+        let orig: OriginMatch = resolveReExportOrigin(targetFile, globName, 0)
+        if orig.found {
+            let gid: GlobalId = findGlobalInFile(orig.file, orig.sym)
+            if gid >= 0 {
+                let dcls: i64 = if globalIsMut(gid) { DepClassRuntime } else { DepClassDecl }
+                markImportUsed(impIdx, dcls)
+                return gid
+            }
+        }
+        return -1
+    }
+    let fallback: GlobalId = findGlobal(globName)
+    if fallback >= 0 { markImportUsed(impIdx, DepClassDecl) }
+    return fallback
+}
+
+share fn findEnumInModuleAlias(file: i64, aliasName: InternId, enumName: InternId) -> EnumId {
+    let impIdx: i64 = resolveModuleNsImport(file, aliasName)
+    if impIdx < 0 { return -1 }
+    let targetFile: i64 = normImportAt(impIdx).target
+    if targetFile >= 0 {
+        let orig: OriginMatch = resolveReExportOrigin(targetFile, enumName, 0)
+        if orig.found {
+            let eid: EnumId = findEnumInFile(orig.file, orig.sym)
+            if eid >= 0 {
+                markImportUsed(impIdx, DepClassDecl)
+                return eid
+            }
+        }
+        return -1
+    }
+    return findEnum(enumName)
+}
+
+// Resolve a selectively imported enum variant (`summon mod [HttpErr.BadHeader => BadHdr]`).
+share fn findImportedEnumVariant(file: i64, localName: InternId) -> ImportedVariant {
+    let impIdx: i64 = findSelectiveImport(file, localName)
+    if impIdx < 0 {
+        return ImportedVariant { found: false, enumId: -1, variantId: -1 }
+    }
+    let imp: NormImport = normImportAt(impIdx)
+    if imp.varName == 0 {
+        return ImportedVariant { found: false, enumId: -1, variantId: -1 }
+    }
+    let orig: OriginMatch = resolveReExportOrigin(imp.target, imp.sym, 0)
+    if not orig.found {
+        return ImportedVariant { found: false, enumId: -1, variantId: -1 }
+    }
+    let eid: EnumId = findEnumInFile(orig.file, orig.sym)
+    if eid < 0 {
+        return ImportedVariant { found: false, enumId: -1, variantId: -1 }
+    }
+    let vid: i64 = findVariant(eid, imp.varName)
+    if vid >= 0 {
+        markImportUsed(impIdx, DepClassDecl)
+        return ImportedVariant { found: true, enumId: eid, variantId: vid }
+    }
+    return ImportedVariant { found: false, enumId: -1, variantId: -1 }
+}
+
+share fn findVisibleGlobal(name: InternId, prefFile: i64) -> GlobalId {
+    lastResolvedImp = -1
+    let own: GlobalId = findGlobalInFile(prefFile, name)
+    if own >= 0 { return own }
+
+    let impIdx: i64 = findSelectiveImport(prefFile, name)
+    if impIdx >= 0 {
+        let imp: NormImport = normImportAt(impIdx)
+        if imp.varName == 0 and imp.target >= 0 {
+            let orig: OriginMatch = resolveReExportOrigin(imp.target, imp.sym, 0)
+            if orig.found {
+                let gid: GlobalId = findGlobalInFile(orig.file, orig.sym)
+                if gid >= 0 {
+                    let dcls: i64 = if globalIsMut(gid) { DepClassRuntime } else { DepClassDecl }
+                    markImportUsed(impIdx, dcls)
+                    lastResolvedImp = impIdx
+                    return gid
+                }
+            }
+        }
+    }
+
+    // Backward-compatible fallback for legacy dot-imports.
+    mut fallback: GlobalId = -1
+    for i of 0..skelGlobalCount {
+        if globalName(i) == name {
+            if fallback < 0 or (globalFlags(i) & CstFlagShare) != 0 {
+                fallback = i
+            }
+        }
+    }
+    if fallback >= 0 {
+        let dcls: i64 = if globalIsMut(fallback) { DepClassRuntime } else { DepClassDecl }
+        let imp: i64 = markImportChainUsed(prefFile, globalFile(fallback), dcls)
+        if imp >= 0 { lastResolvedImp = imp }
+    }
+    return fallback
+}
+
+share fn findVisibleFn(name: InternId, recvStruct: i64, prefFile: i64) -> FnId {
+    lastResolvedImp = -1
+    if recvStruct >= 0 {
+        let mid: FnId = findFn(name, recvStruct)
+        if mid >= 0 {
+            let imp: i64 = markImportChainUsed(prefFile, skelFnFile(mid), DepClassRuntime)
+            if imp >= 0 { lastResolvedImp = imp }
+        }
+        return mid
+    }
+
+    let own: FnId = findFnInFile(prefFile, name, -1)
+    if own >= 0 { return own }
+
+    let impIdx: i64 = findSelectiveImport(prefFile, name)
+    if impIdx >= 0 {
+        let imp: NormImport = normImportAt(impIdx)
+        if imp.target >= 0 {
+            let orig: OriginMatch = resolveReExportOrigin(imp.target, imp.sym, 0)
+            if orig.found {
+                let fnId: FnId = findFnInFile(orig.file, orig.sym, -1)
+                if fnId >= 0 {
+                    markImportUsed(impIdx, DepClassRuntime)
+                    lastResolvedImp = impIdx
+                    return fnId
+                }
+            }
+        }
+    }
+
+    // Backward-compatible fallback for legacy dot-imports.
+    mut fallback: FnId = -1
+    for i of 0..skelFnCount {
+        if skelFnName(i) == name and skelFnRecv(i) == -1 {
+            if fallback < 0 or (skelFnFlags(i) & CstFlagShare) != 0 {
+                fallback = i
+            }
+        }
+    }
+    if fallback >= 0 {
+        let imp: i64 = markImportChainUsed(prefFile, skelFnFile(fallback), DepClassRuntime)
+        if imp >= 0 { lastResolvedImp = imp }
+    }
+    return fallback
+}
+
+share fn findVisibleStruct(name: InternId, prefFile: i64, runtimeUse: bool) -> StructId {
+    let own: StructId = findStructInFile(prefFile, name)
+    if own >= 0 { return own }
+    let dcls: i64 = if runtimeUse { DepClassDecl | DepClassRuntime } else { DepClassDecl }
+    let impIdx: i64 = findSelectiveImport(prefFile, name)
+    if impIdx >= 0 {
+        let imp: NormImport = normImportAt(impIdx)
+        let orig: OriginMatch = resolveReExportOrigin(imp.target, imp.sym, 0)
+        if orig.found {
+            let sid: StructId = findStructInFile(orig.file, orig.sym)
+            if sid >= 0 {
+                markImportUsed(impIdx, dcls)
+                return sid
+            }
+        }
+    }
+    let fallback: StructId = findStruct(name)
+    if fallback >= 0 {
+        markImportChainUsed(prefFile, structFile(fallback), dcls)
+    }
+    return fallback
+}
+
+share fn findVisibleEnum(name: InternId, prefFile: i64) -> EnumId {
+    let own: EnumId = findEnumInFile(prefFile, name)
+    if own >= 0 { return own }
+    let impIdx: i64 = findSelectiveImport(prefFile, name)
+    if impIdx >= 0 {
+        let imp: NormImport = normImportAt(impIdx)
+        let orig: OriginMatch = resolveReExportOrigin(imp.target, imp.sym, 0)
+        if orig.found {
+            let eid: EnumId = findEnumInFile(orig.file, orig.sym)
+            if eid >= 0 {
+                markImportUsed(impIdx, DepClassDecl)
+                return eid
+            }
+        }
+    }
+    let fallback: EnumId = findEnum(name)
+    if fallback >= 0 {
+        markImportChainUsed(prefFile, enumFile(fallback), DepClassDecl)
+    }
+    return fallback
+}

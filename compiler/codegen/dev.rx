@@ -1,0 +1,599 @@
+// Fast unoptimized x86-64 development backend (`--dev`).
+//
+// Every SSA value gets a dedicated stack slot below `%rbp` so emission is a single linear
+// pass with no register-allocation overhead. Jump patching and stack-slot tables are shared
+// with the other native backends via `codegen/mc`.
+
+summon ssa/builders
+summon codegen/mc
+summon codegen/targets/x64/enc
+
+share mut devCurFrame: i64   = 0
+share mut devCurSecret: bool = false
+
+share fn devArgReg(idx: i64) -> RegId {
+    when idx {
+        0 => { return X64Rdi }
+        1 => { return X64Rsi }
+        2 => { return X64Rdx }
+        3 => { return X64Rcx }
+        4 => { return X64R8 }
+        5 => { return X64R9 }
+        _ => { return X64Rax }
+    }
+}
+
+// Return the Linux x86-64 syscall register for argument slot 0..6 (nr + 6 args).
+share fn devSysReg(idx: i64) -> RegId {
+    when idx {
+        0 => { return X64Rax }
+        1 => { return X64Rdi }
+        2 => { return X64Rsi }
+        3 => { return X64Rdx }
+        4 => { return X64R10 }
+        5 => { return X64R8 }
+        6 => { return X64R9 }
+        _ => { return X64Rax }
+    }
+}
+
+share fn devLoadRef(dstReg: RegId, ref: SsaRef) {
+    let tag: i64 = refTag(ref)
+    let idx: i64 = refIdx(ref)
+    if tag == RefTagNone {
+        x64MovRi64(dstReg, 0)
+        return
+    }
+    if tag == RefTagParam {
+        if idx < 6 {
+            x64Load64Rbp(dstReg, -((idx + 1) * 8))
+            return
+        }
+        x64Load64Rbp(dstReg, 16 + (idx - 6) * 8)
+        return
+    }
+    let off: i64 = mcSlotOffAt(idx)
+    x64Load64Rbp(dstReg, -off)
+}
+
+share fn devStoreInst(instId: InstId, srcReg: RegId) {
+    let off: i64 = mcSlotOffAt(instId)
+    if off > 0 {
+        x64Store64Rbp(-off, srcReg)
+    }
+}
+
+share fn devEmitStart(entryFn: FnId) {
+    let startOff: i64 = mcLen
+    x64Load64Mem(X64Rdi, X64Rsp)
+    x64LeaRsiRsp8()
+    x64AlignRsp16()
+    mcAddRel(McRelCall, x64CallRel32(), entryFn)
+    x64MovRr(X64Rdi, X64Rax)
+    x64MovRi64(X64Rax, LinuxX64SysExitGroup)
+    x64Syscall()
+    x64Ud2()
+    mcPushW64Block(startOff, mcLen - startOff, true, W64NoSucc, W64NoSucc)
+}
+
+// Emit function epilogue, scrubbing scratch registers first for secret functions.
+share fn devEmitEpilogueErr(errFlag: i64) {
+    if devCurSecret {
+        x64MovRi64(X64Rcx, 0)
+        x64MovRi64(X64Rdx, 0)
+        x64MovRi64(X64Rsi, 0)
+        x64MovRi64(X64Rdi, 0)
+        x64MovRi64(X64R8, 0)
+        x64MovRi64(X64R9, 0)
+        x64MovRi64(X64R10, 0)
+        x64MovRi64(X64R11, 0)
+    }
+    x64MovRi32Sext(X64Rdx, errFlag)
+    x64Leave()
+    x64Ret()
+}
+
+fn devCmpCc(op: i64) -> i64 {
+    when op {
+        OpEq  => { return X64CcE }
+        OpNe  => { return X64CcNe }
+        OpSLt => { return X64CcL }
+        OpSLe => { return X64CcLe }
+        OpSGt => { return X64CcG }
+        OpSGe => { return X64CcGe }
+        OpULt => { return X64CcB }
+        OpULe => { return X64CcBe }
+        _     => { return X64CcE }
+    }
+}
+
+share fn devEmitAluMem(id: InstId, op: i64, a: SsaRef, b: SsaRef, c: SsaRef, imm: i64) -> bool {
+    when op {
+        OpNop => {
+            return true
+        }
+        OpIConst | OpFConst => {
+            x64MovRi64(X64Rax, imm)
+            devStoreInst(id, X64Rax)
+            return true
+        }
+        OpSConst => {
+            mcAddRel(McRelRodata, x64LeaRip(X64Rax), imm)
+            devStoreInst(id, X64Rax)
+            return true
+        }
+        OpGAddr => {
+            mcAddRel(McRelData, x64LeaRip(X64Rax), imm)
+            devStoreInst(id, X64Rax)
+            return true
+        }
+        OpFAddr => {
+            mcAddRel(McRelFaddr, x64LeaRip(X64Rax), imm)
+            devStoreInst(id, X64Rax)
+            return true
+        }
+        OpAlloca => {
+            let ptrOff: i64 = mcSlotOffAt(id)
+            mut size: i64 = (imm + 7) & (-8)
+            if size < 8 {
+                size = 8
+            }
+            x64LeaRbp(X64Rax, -(ptrOff + size))
+            devStoreInst(id, X64Rax)
+            return true
+        }
+        OpCopy => {
+            devLoadRef(X64Rax, a)
+            devStoreInst(id, X64Rax)
+            return true
+        }
+        OpLoad64 => {
+            devLoadRef(X64Rcx, a)
+            x64Load64Mem(X64Rax, X64Rcx)
+            devStoreInst(id, X64Rax)
+            return true
+        }
+        OpStore64 => {
+            devLoadRef(X64Rcx, a)
+            devLoadRef(X64Rax, b)
+            x64Store64Mem(X64Rcx, X64Rax)
+            return true
+        }
+        OpLoad32 => {
+            devLoadRef(X64Rcx, a)
+            x64Load32Mem(X64Rax, X64Rcx)
+            devStoreInst(id, X64Rax)
+            return true
+        }
+        OpStore32 => {
+            devLoadRef(X64Rcx, a)
+            devLoadRef(X64Rax, b)
+            x64Store32Mem(X64Rcx, X64Rax)
+            return true
+        }
+        OpLoad8 => {
+            devLoadRef(X64Rcx, a)
+            x64Load8zMem(X64Rax, X64Rcx)
+            devStoreInst(id, X64Rax)
+            return true
+        }
+        OpStore8 => {
+            devLoadRef(X64Rcx, a)
+            devLoadRef(X64Rax, b)
+            x64Store8Mem(X64Rcx, X64Rax)
+            return true
+        }
+        OpAdd => {
+            devLoadRef(X64Rax, a)
+            devLoadRef(X64Rcx, b)
+            x64AddRr(X64Rax, X64Rcx)
+            devStoreInst(id, X64Rax)
+            return true
+        }
+        OpSub => {
+            devLoadRef(X64Rax, a)
+            devLoadRef(X64Rcx, b)
+            x64SubRr(X64Rax, X64Rcx)
+            devStoreInst(id, X64Rax)
+            return true
+        }
+        OpMul => {
+            devLoadRef(X64Rax, a)
+            devLoadRef(X64Rcx, b)
+            x64ImulRr(X64Rax, X64Rcx)
+            devStoreInst(id, X64Rax)
+            return true
+        }
+        OpSDiv | OpSRem => {
+            devLoadRef(X64Rax, a)
+            devLoadRef(X64Rcx, b)
+            x64TrapIfZero(X64Rcx)
+            x64TrapIfSdivOvf(X64Rax, X64Rcx)
+            x64Cqo()
+            x64IdivR(X64Rcx)
+            mut outReg: RegId = X64Rdx
+            if op == OpSDiv {
+                outReg = X64Rax
+            }
+            devStoreInst(id, outReg)
+            return true
+        }
+        OpUDiv | OpURem => {
+            devLoadRef(X64Rax, a)
+            devLoadRef(X64Rcx, b)
+            x64TrapIfZero(X64Rcx)
+            x64MovRi64(X64Rdx, 0)
+            x64DivR(X64Rcx)
+            mut outReg: RegId = X64Rdx
+            if op == OpUDiv {
+                outReg = X64Rax
+            }
+            devStoreInst(id, outReg)
+            return true
+        }
+        OpAnd => {
+            devLoadRef(X64Rax, a)
+            devLoadRef(X64Rcx, b)
+            x64AndRr(X64Rax, X64Rcx)
+            devStoreInst(id, X64Rax)
+            return true
+        }
+        OpOr => {
+            devLoadRef(X64Rax, a)
+            devLoadRef(X64Rcx, b)
+            x64OrRr(X64Rax, X64Rcx)
+            devStoreInst(id, X64Rax)
+            return true
+        }
+        OpXor => {
+            devLoadRef(X64Rax, a)
+            devLoadRef(X64Rcx, b)
+            x64XorRr(X64Rax, X64Rcx)
+            devStoreInst(id, X64Rax)
+            return true
+        }
+        OpShl | OpAShr | OpLShr => {
+            devLoadRef(X64Rax, a)
+            devLoadRef(X64Rcx, b)
+            mut shiftExt: i64 = X64ShiftSar
+            if op == OpShl {
+                shiftExt = X64ShiftShl
+            } else if op == OpLShr {
+                shiftExt = X64ShiftShr
+            }
+            x64ShiftCl(shiftExt, X64Rax)
+            devStoreInst(id, X64Rax)
+            return true
+        }
+        OpNeg => {
+            devLoadRef(X64Rax, a)
+            x64NegR(X64Rax)
+            devStoreInst(id, X64Rax)
+            return true
+        }
+        OpBNot => {
+            devLoadRef(X64Rax, a)
+            x64NotR(X64Rax)
+            devStoreInst(id, X64Rax)
+            return true
+        }
+        OpLNot => {
+            devLoadRef(X64Rax, a)
+            x64TestRr(X64Rax, X64Rax)
+            x64SetccAl(X64CcE)
+            devStoreInst(id, X64Rax)
+            return true
+        }
+        OpEq | OpNe | OpSLt | OpSLe | OpSGt | OpSGe | OpULt | OpULe => {
+            devLoadRef(X64Rax, a)
+            devLoadRef(X64Rcx, b)
+            x64CmpRr(X64Rax, X64Rcx)
+            x64SetccAl(devCmpCc(op))
+            devStoreInst(id, X64Rax)
+            return true
+        }
+        OpCtSelect => {
+            devLoadRef(X64Rax, b)
+            devLoadRef(X64Rcx, a)
+            devLoadRef(X64Rdx, c)
+            x64TestRr(X64Rdx, X64Rdx)
+            x64CmovccRr(X64CcNe, X64Rax, X64Rcx)
+            devStoreInst(id, X64Rax)
+            return true
+        }
+        OpWipe => {
+            devLoadRef(X64Rdi, a)
+            devLoadRef(X64Rcx, b)
+            x64RepStosbZero()
+            return true
+        }
+        _ => {
+            return false
+        }
+    }
+}
+
+share fn devEmitInst(id: InstId) {
+    let op: i64 = instOp(id)
+    let a: SsaRef = instA(id)
+    let b: SsaRef = instB(id)
+    let c: SsaRef = instC(id)
+    let imm: i64 = instImm(id)
+
+    if devEmitAluMem(id, op, a, b, c, imm) {
+        return
+    }
+
+    when op {
+        OpFAdd | OpFSub | OpFMul | OpFDiv => {
+            devLoadRef(X64Rax, a)
+            devLoadRef(X64Rcx, b)
+            x64MovqXmmR(0, X64Rax)
+            x64MovqXmmR(1, X64Rcx)
+            mut sseOp: i64 = X64SseDivsd
+            if op == OpFAdd {
+                sseOp = X64SseAddsd
+            } else if op == OpFSub {
+                sseOp = X64SseSubsd
+            } else if op == OpFMul {
+                sseOp = X64SseMulsd
+            }
+            x64SdOp(sseOp, 0, 1)
+            x64MovqRXmm(X64Rax, 0)
+            devStoreInst(id, X64Rax)
+            return
+        }
+        OpFNeg => {
+            devLoadRef(X64Rax, a)
+            x64MovRi64(X64Rcx, F64SignBitMask)
+            x64XorRr(X64Rax, X64Rcx)
+            devStoreInst(id, X64Rax)
+            return
+        }
+        OpFEq | OpFLt | OpFLe => {
+            devLoadRef(X64Rax, a)
+            devLoadRef(X64Rcx, b)
+            x64MovqXmmR(0, X64Rax)
+            x64MovqXmmR(1, X64Rcx)
+            x64Ucomisd(0, 1)
+            if op == OpFEq {
+                x64SetccAl(X64CcE)
+                x64MovRr(X64Rdx, X64Rax)
+                x64Ucomisd(0, 1)
+                x64SetccAl(X64CcNp)
+                x64AndRr(X64Rax, X64Rdx)
+            } else if op == OpFLt {
+                x64Ucomisd(1, 0)
+                x64SetccAl(X64CcA)
+            } else {
+                x64Ucomisd(1, 0)
+                x64SetccAl(X64CcAe)
+            }
+            devStoreInst(id, X64Rax)
+            return
+        }
+        OpI64ToF64 => {
+            devLoadRef(X64Rax, a)
+            x64Cvtsi2sd(0, X64Rax)
+            x64MovqRXmm(X64Rax, 0)
+            devStoreInst(id, X64Rax)
+            return
+        }
+        OpF64ToI64 => {
+            devLoadRef(X64Rax, a)
+            x64MovqXmmR(0, X64Rax)
+            x64Cvttsd2si(X64Rax, 0)
+            devStoreInst(id, X64Rax)
+            return
+        }
+        OpCall | OpICall => {
+            let argsOff: i64 = a
+            let argCount: i64 = b
+            mut stackArgs: i64 = 0
+            if argCount > 6 {
+                stackArgs = argCount - 6
+            }
+            let needPad: bool = (stackArgs & 1) != 0
+            if needPad {
+                x64SubRspImm32(8)
+            }
+            mut stackIdx: i64 = argCount - 1
+            while stackIdx >= 6 {
+                devLoadRef(X64Rax, irArgAt(argsOff, stackIdx))
+                x64Push(X64Rax)
+                stackIdx -= 1
+            }
+            mut regArgs: i64 = argCount
+            if regArgs > 6 {
+                regArgs = 6
+            }
+            for regIdx of 0..regArgs {
+                devLoadRef(devArgReg(regIdx), irArgAt(argsOff, regIdx))
+            }
+            if op == OpCall {
+                mcAddRel(McRelCall, x64CallRel32(), imm)
+            } else {
+                devLoadRef(X64R11, c)
+                x64CallR(X64R11)
+            }
+            mut popSlots: i64 = stackArgs
+            if needPad {
+                popSlots += 1
+            }
+            if popSlots > 0 {
+                x64AddRspImm32(popSlots * 8)
+            }
+            devStoreInst(id, X64Rax)
+            return
+        }
+        OpSyscall => {
+            for argIdx of 0..b {
+                if argIdx < 7 {
+                    devLoadRef(devSysReg(argIdx), irArgAt(a, argIdx))
+                }
+            }
+            x64Syscall()
+            devStoreInst(id, X64Rax)
+            return
+        }
+        OpSpawnFork => {
+            x64MovRi64(X64Rax, 57)
+            x64Syscall()
+            devStoreInst(id, X64Rax)
+            return
+        }
+        OpSpawnExit => {
+            devLoadRef(X64Rdi, a)
+            x64MovRi64(X64Rax, 231)
+            x64Syscall()
+            x64Ud2()
+            return
+        }
+        OpSpawnWait => {
+            devLoadRef(X64Rdi, a)
+            x64MovRi64(X64Rsi, 0)
+            x64MovRi64(X64Rdx, 0)
+            x64MovRi64(X64R10, 0)
+            x64MovRi64(X64Rax, 61)
+            x64Syscall()
+            devStoreInst(id, X64Rax)
+            return
+        }
+        OpJmp => {
+            mcAddJumpPatch(x64JmpRel32(), imm, 0)
+            return
+        }
+        OpBr => {
+            devLoadRef(X64Rax, a)
+            x64TestRr(X64Rax, X64Rax)
+            mcAddJumpPatch(x64JccRel32(X64CcNe), b, 0)
+            mcAddJumpPatch(x64JmpRel32(), c, 0)
+            return
+        }
+        OpRet | OpRetErr => {
+            if not isNoneRef(a) {
+                devLoadRef(X64Rax, a)
+            } else {
+                x64MovRi64(X64Rax, 0)
+            }
+            mut errFlag: i64 = 0
+            if op == OpRetErr {
+                errFlag = 1
+            }
+            devEmitEpilogueErr(errFlag)
+            return
+        }
+        OpErrFlag => {
+            devStoreInst(id, X64Rdx)
+            return
+        }
+        OpTrap => {
+            x64Ud2()
+            return
+        }
+        _ => {
+            return
+        }
+    }
+}
+
+fn devAssignStackSlots(blockStart: BlockId, blockEnd: BlockId, regParams: i64) -> i64 {
+    mut curOff: i64 = regParams * 8
+    for blockId of blockStart..blockEnd {
+        mut id: InstId = blockHead(blockId)
+        while id != 0 {
+            let op: i64 = instOp(id)
+            if op == OpAlloca {
+                curOff += 8
+                mcSetSlotOff(id, curOff)
+                mut size: i64 = (instImm(id) + 7) & (-8)
+                if size < 8 {
+                    size = 8
+                }
+                curOff += size
+            } else if not isTermOp(op) and op != OpStore64 and op != OpStore32 and
+                      op != OpStore8 and op != OpWipe and op != OpNop {
+                curOff += 8
+                mcSetSlotOff(id, curOff)
+            } else {
+                mcSetSlotOff(id, 0)
+            }
+            id = instNext(id)
+        }
+    }
+    return (curOff + 15) & (-16)
+}
+
+fn devCompileFn(fnId: FnId) {
+    let blockStart: BlockId = irFnBlockStart(fnId)
+    let blockEnd: BlockId = blockStart + irFnBlockCount(fnId)
+    let paramCount: i64 = irFnParamCount(fnId)
+    mut regParams: i64 = paramCount
+    if regParams > 6 {
+        regParams = 6
+    }
+    devCurSecret = irFnIsSecret(fnId)
+
+    let frameSize: i64 = devAssignStackSlots(blockStart, blockEnd, regParams)
+    devCurFrame = frameSize
+    setIrFnFrame(fnId, frameSize)
+
+    mcSetFnOff(fnId, mcLen)
+    mcFnPatchReset()
+    let prologueOff: i64 = mcLen
+    x64Endbr64()
+    x64Push(X64Rbp)
+    x64MovRr(X64Rbp, X64Rsp)
+    if frameSize > 0 {
+        x64SubRspProbed(frameSize)
+    }
+    for paramIdx of 0..regParams {
+        x64Store64Rbp(-((paramIdx + 1) * 8), devArgReg(paramIdx))
+    }
+
+    let w64Base: i64 = mcW64Cnt
+    for blockId of blockStart..blockEnd {
+        mut blkStartOff: i64 = mcLen
+        if blockId == blockStart {
+            blkStartOff = prologueOff
+        }
+        mcSetBlkOff(blockId, mcLen)
+
+        mut id: InstId = blockHead(blockId)
+        while id != 0 {
+            devEmitInst(id)
+            id = instNext(id)
+        }
+
+        let s0: BlockId = blockSucc0(blockId)
+        let s1: BlockId = blockSucc1(blockId)
+        mut ws0: i64 = W64NoSucc
+        if s0 >= blockStart and s0 < blockEnd {
+            ws0 = w64Base + (s0 - blockStart)
+        }
+        mut ws1: i64 = W64NoSucc
+        if s1 >= blockStart and s1 < blockEnd {
+            ws1 = w64Base + (s1 - blockStart)
+        }
+        mcPushW64Block(blkStartOff, mcLen - blkStartOff, ws0 == W64NoSucc and ws1 == W64NoSucc, ws0, ws1)
+    }
+
+    for patchIdx of 0..mcJumpCount() {
+        let patch: McJumpPatch = mcJumpAt(patchIdx)
+        let targetOff: i64 = mcBlkOffAt(patch.target)
+        mcPatch4(patch.off, targetOff - (patch.off + 4))
+    }
+}
+
+share fn compileDevX64Module() -> bool {
+    mcReset()
+    mcFnPatchReset()
+    if irEntryFn < 0 {
+        return false
+    }
+    devEmitStart(irEntryFn)
+    for fnId of 0..irFnCount {
+        devCompileFn(fnId)
+    }
+    return true
+}

@@ -1,0 +1,171 @@
+summon ./state
+
+share fn relIsFpProducer(op: i64) -> bool {
+    if op == OpFConst or op == OpFAdd or op == OpFSub or op == OpFMul {
+        return true
+    }
+    return op == OpFDiv or op == OpFNeg or op == OpI64ToF64
+}
+
+share fn relIsFpConsumer(op: i64) -> bool {
+    if op == OpFAdd or op == OpFSub or op == OpFMul or op == OpFDiv or op == OpFNeg {
+        return true
+    }
+    return op == OpFEq or op == OpFLt or op == OpFLe or op == OpF64ToI64
+}
+
+share fn relIsCmpOp(op: i64) -> bool {
+    if op == OpEq or op == OpNe or op == OpSLt or op == OpSLe {
+        return true
+    }
+    return op == OpSGt or op == OpSGe or op == OpULt or op == OpULe
+}
+
+fn profileMarkEscape(esc: Ptr, instStart: InstId, instCount: i64, ref: SsaRef) {
+    if refTag(ref) == RefTagInst {
+        let rel: i64 = refIdx(ref) - instStart
+        if rel >= 0 and rel < instCount {
+            set8(esc + rel, 1)
+        }
+    }
+}
+
+fn profileMarkParamUse(paramUsed: Ptr, ref: SsaRef) {
+    if refTag(ref) == RefTagParam and refIdx(ref) < 6 {
+        set8(paramUsed + refIdx(ref), 1)
+    }
+}
+
+// Disqualify any alloca loaded into a non-float instruction from living in an XMM register.
+fn profileClearNonFpLoads(blockStart: BlockId, blockEnd: BlockId, instStart: InstId, instCount: i64, isFp: Ptr) {
+    for blk of blockStart..blockEnd {
+        if not blockIsLive(blk) {
+            continue
+        }
+        mut id: InstId = blockHead(blk)
+        while id != 0 {
+            let op: i64 = instOp(id)
+            if not relIsFpConsumer(op) and op != OpNop {
+                let a: SsaRef = instA(id)
+                let b: SsaRef = instB(id)
+                let c: SsaRef = instC(id)
+                for idx of 0..3 {
+                    if idx > 0 and (op == OpBr or op == OpCall or op == OpICall or op == OpSyscall) {
+                        break
+                    }
+                    mut ref: SsaRef = c
+                    if idx == 0 {
+                        ref = a
+                    } else if idx == 1 {
+                        ref = b
+                    }
+                    if refTag(ref) == RefTagInst and instOp(refIdx(ref)) == OpLoad64 {
+                        let loadAddr: SsaRef = instA(refIdx(ref))
+                        if refTag(loadAddr) == RefTagInst {
+                            let rel: i64 = refIdx(loadAddr) - instStart
+                            if rel >= 0 and rel < instCount {
+                                set8(isFp + rel, 0)
+                            }
+                        }
+                    }
+                }
+            }
+            id = instNext(id)
+        }
+    }
+}
+
+share fn relScanProfile(
+    fnId: FnId, blockStart: BlockId, blockEnd: BlockId, instStart: InstId, instCount: i64, paramUsed: Ptr, cand: Ptr,
+    esc: Ptr, isFp: Ptr
+) {
+    relFnHasCalls = false
+    relFnHasDiv = false
+    relFnHasICall = false
+    relFnHasWipe = relCurSecret
+
+    for blk of blockStart..blockEnd {
+        if not blockIsLive(blk) {
+            continue
+        }
+        mut id: InstId = blockHead(blk)
+        while id != 0 {
+            let op: i64 = instOp(id)
+            let a: SsaRef = instA(id)
+            let b: SsaRef = instB(id)
+            let c: SsaRef = instC(id)
+
+            if op == OpAlloca and not relCurSecret and instImm(id) <= 8 and
+               (instSec(id) & (SecFlagVolatile | SecFlagTrap)) == 0 {
+                let rel: i64 = id - instStart
+                if rel >= 0 and rel < instCount {
+                    set8(cand + rel, 1)
+                    set8(isFp + rel, 1)
+                }
+            }
+
+            if op == OpCall or op == OpICall or op == OpSyscall {
+                let isSelfTail: bool = op == OpCall and not relCurSecret and b <= 6 and
+                                       isTailCallInst(id) and instImm(id) == fnId
+                if not isSelfTail {
+                    relFnHasCalls = true
+                }
+                if op == OpICall {
+                    relFnHasICall = true
+                }
+                for argIdx of 0..b {
+                    let argRef: SsaRef = irArgAt(a, argIdx)
+                    profileMarkParamUse(paramUsed, argRef)
+                    profileMarkEscape(esc, instStart, instCount, argRef)
+                }
+                if op == OpICall {
+                    profileMarkParamUse(paramUsed, c)
+                    profileMarkEscape(esc, instStart, instCount, c)
+                }
+            } else {
+                if isSpawnOp(op) {
+                    relFnHasCalls = true
+                }
+                if op == OpSDiv or op == OpSRem or op == OpUDiv or op == OpURem {
+                    relFnHasDiv = true
+                }
+                if op == OpWipe {
+                    relFnHasWipe = true
+                }
+                profileMarkParamUse(paramUsed, a)
+                if op != OpBr {
+                    profileMarkParamUse(paramUsed, b)
+                    profileMarkParamUse(paramUsed, c)
+                }
+                if op == OpLoad64 {
+                    if (instSec(id) & SecFlagVolatile) != 0 {
+                        profileMarkEscape(esc, instStart, instCount, a)
+                    }
+                } else if op == OpStore64 {
+                    profileMarkEscape(esc, instStart, instCount, b)
+                    if (instSec(id) & SecFlagVolatile) != 0 {
+                        profileMarkEscape(esc, instStart, instCount, a)
+                    }
+                    if refTag(a) == RefTagInst {
+                        let relAddr: i64 = refIdx(a) - instStart
+                        if relAddr >= 0 and relAddr < instCount {
+                            if refTag(b) != RefTagInst or not relIsFpProducer(instOp(refIdx(b))) {
+                                set8(isFp + relAddr, 0)
+                            }
+                        }
+                    }
+                } else {
+                    profileMarkEscape(esc, instStart, instCount, a)
+                    if op != OpBr {
+                        profileMarkEscape(esc, instStart, instCount, b)
+                        profileMarkEscape(esc, instStart, instCount, c)
+                    }
+                }
+            }
+            id = instNext(id)
+        }
+    }
+
+    profileClearNonFpLoads(blockStart, blockEnd, instStart, instCount, isFp)
+    relIsLeaf = not relFnHasCalls and not relCurSecret
+}

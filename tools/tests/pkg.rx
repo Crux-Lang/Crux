@@ -1,0 +1,113 @@
+summon {
+    ./harness
+    pkg/resolver
+    pkg/sbom
+}
+
+fn testPkgSemverAndResolver() -> i64 {
+    tCheck(semverSatisfies("1.4.2", "^1.2.0"), "semver ^1.2.0 matches 1.4.2")
+    tCheck(not semverSatisfies("2.0.0", "^1.2.0"), "semver ^1.2.0 rejects 2.0.0")
+    tCheck(semverSatisfies("0.2.5", "^0.2.1"), "semver ^0.2.1 matches 0.2.5")
+    tCheck(not semverSatisfies("0.3.0", "^0.2.1"), "semver ^0.2.1 rejects 0.3.0")
+    tCheck(semverSatisfies("1.2.9", "~1.2.3"), "semver ~1.2.3 matches 1.2.9")
+    tCheck(semverSatisfies("1.5.0", ">=1.2.0, <2.0.0"), "semver compound range matches")
+    tCheck(not semverSatisfies("1.5.0-alpha.1", "^1.0.0"), "semver rejects prerelease by default")
+    let sv: SemVer = semverTryParse("2.4.9") catch {
+        SemVer { major: 0, minor: 0, patch: 0, hasPre: false, prePtr: 0, preLen: 0 }
+    }
+    tCheck(
+        sv.major == 2 and sv.minor == 4 and sv.patch == 9 and not sv.hasPre,
+        "semverTryParse returns typed SemVer struct"
+    )
+
+    mut res: Resolver = resNew()
+    res.addRelease("@crux/json", "1.0.0", AuthNone, true, false)
+    res.addRelease("@crux/json", "1.1.0", AuthNone, false, false)
+    res.addRelease("@crux/json", "1.3.2", AuthNone, false, false)
+    let http1: i64 = res.addRelease("@crux/http", "2.0.0", AuthNet, false, false)
+    res.addDep(http1, "@crux/json", "^1.0.0", AuthNone)
+    res.addRootReq("@crux/http", "^2.0.0", AuthNet)
+
+    let mvsOk: bool = when res.solve(ResMode.Mvs) { ResStatus.Ok => true, _ => false }
+    tCheck(mvsOk, "resolver MVS succeeds")
+    tCheck(str_eq(res.getVersion("@crux/json") ?? "", "1.1.0"), "MVS picks lowest non-yanked 1.1.0")
+    let upgOk: bool = when res.solve(ResMode.Upgrade) { ResStatus.Ok => true, _ => false }
+    tCheck(upgOk, "resolver Upgrade succeeds")
+    tCheck(str_eq(res.getVersion("@crux/json") ?? "", "1.3.2"), "Upgrade picks highest 1.3.2")
+
+    res.addRootReq("@crux/json", ">=2.0.0", AuthNone)
+    let conflictHit: bool = when res.solve(ResMode.Mvs) { ResStatus.Conflict => true, _ => false }
+    tCheck(conflictHit, "resolver catches conflict E-PKG-004")
+    let report: Ptr = res.report()
+    tCheck(sliceContains(report, str_len(report), "E-PKG-004"), "conflict proof includes E-PKG-004")
+    return 0
+}
+
+fn testPkgFirewallLockSbom() -> i64 {
+    mut fw1: Firewall = fwNew(AuthUnchecked)
+    let app: i64 = fw1.addPkg("@acme/app", AuthIo, false)
+    let mid: i64 = fw1.addPkg("@acme/mid", AuthNone, false)
+    let evil: i64 = fw1.addPkg("@evil/util", AuthNet, false)
+    fw1.addEdge(app, mid, AuthNone)
+    fw1.addEdge(mid, evil, AuthNet)
+    let blocked: bool = when fw1.verify() { FwStatus.AuthViolation => true, FwStatus.Ok => false }
+    tCheck(blocked, "firewall blocks transitive authority laundering")
+    let fwRep: Ptr = fw1.report()
+    tCheck(sliceContains(fwRep, str_len(fwRep), "transitive authority laundering"), "firewall explains laundering")
+
+    mut fw2: Firewall = fwNew(AuthUnchecked)
+    let app2: i64 = fw2.addPkg("@acme/app", AuthIo, false)
+    let json2: i64 = fw2.addPkg("@crux/json", AuthNone, false)
+    fw2.addEdge(app2, json2, AuthNone)
+    let allowed: bool = when fw2.verify() { FwStatus.Ok => true, FwStatus.AuthViolation => false }
+    tCheck(allowed, "firewall accepts zero-authority dependency")
+
+    mut lf: Lockfile = lockNew()
+    let hashA: Ptr = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let hashB: Ptr = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let hash1: Ptr = "1111111111111111111111111111111111111111111111111111111111111111"
+    let hash2: Ptr = "2222222222222222222222222222222222222222222222222222222222222222"
+    lf.addPkg(LockPkg {
+        name: "@crux/net", ver: "2.1.0", authMask: AuthNet,
+        srcHash: hashA, eiaHash: hashB, tgtMask: TgtAllStd
+    })
+    lf.addPkg(LockPkg {
+        name: "@crux/json", ver: "1.1.0", authMask: AuthNone,
+        srcHash: hash1, eiaHash: hash2, tgtMask: TgtAllStd
+    })
+    lf.addEdge("@crux/net", "@crux/json", AuthNone)
+    let lockSb: Ptr = sbNew(1024)
+    tEq(lf.emitRxd(lockSb), 2, "lockfile emits 2 sorted packages")
+    tCheck(str_eq(lf.at(0).name, "@crux/json"), "lockfile sorts packages deterministically")
+    let digest: Ptr = mem_alloc(65)
+    lockBlake3Hex(sbPtr(lockSb), sbLen(lockSb), digest)
+    tCheck(lockVerifyRxd(sbPtr(lockSb), sbLen(lockSb), digest), "lockfile compiles to valid RXD plate + digest matches")
+    let loaded: Lockfile = lockParseText(sbPtr(lockSb), sbLen(lockSb))
+    tCheck(loaded.count == 2 and loaded.edgeCount == 1, "lockParseText parses 2 packages and 1 embedded edge")
+    tCheck(
+        str_eq(loaded.at(0).name, "@crux/json") and str_eq(loaded.at(1).ver, "2.1.0"),
+        "lockParseText preserves pkg names & versions"
+    )
+    let e0: LockEdge = loaded.edgeAt(0)
+    tCheck(
+        str_eq(e0.parent, "@crux/net") and str_eq(e0.child, "@crux/json") and e0.grantMask == AuthNone,
+        "lockParseText preserves grant edge"
+    )
+
+    let cdx: Ptr = sbNew(1024)
+    tEq(sbomEmitCyclonedx(loaded, "@acme/app", "1.0.0", cdx), 2, "CycloneDX emits 2 components")
+    tCheck(sbomVerifyJson(sbPtr(cdx), sbLen(cdx)), "CycloneDX JSON balanced")
+    tCheck(sliceContains(sbPtr(cdx), sbLen(cdx), "pkg:crux/@crux/json@1.1.0"), "CycloneDX contains purl")
+
+    let spdx: Ptr = sbNew(1024)
+    tEq(sbomEmitSpdx(loaded, "@acme/app", "1.0.0", spdx), 2, "SPDX emits 2 packages")
+    tCheck(sbomVerifyJson(sbPtr(spdx), sbLen(spdx)), "SPDX JSON balanced")
+    tCheck(sliceContains(sbPtr(spdx), sbLen(spdx), "SPDX-2.3"), "SPDX header present")
+    return 0
+}
+
+share fn runToolsPkgTests() -> i64 {
+    testPkgSemverAndResolver()
+    testPkgFirewallLockSbom()
+    return 0
+}

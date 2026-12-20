@@ -1,0 +1,194 @@
+summon bootstrap/core/bytes
+
+share fn chIsDigit(ch: i64) -> bool {
+    return ch >= '0' and ch <= '9'
+}
+
+share fn chIsAlpha(ch: i64) -> bool {
+    return (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or ch == '_'
+}
+
+share fn chIsIdent(ch: i64) -> bool {
+    return chIsAlpha(ch) or chIsDigit(ch)
+}
+
+share fn chHexVal(ch: i64) -> i64 {
+    if ch >= '0' and ch <= '9' {
+        return ch - '0'
+    }
+    if ch >= 'a' and ch <= 'f' {
+        return ch - 'a' + 10
+    }
+    if ch >= 'A' and ch <= 'F' {
+        return ch - 'A' + 10
+    }
+    return -1
+}
+
+// Duplicate a byte slice into a NUL-terminated string.
+share fn sliceDupCstr(src: Ptr, len: ByteLen) -> Ptr {
+    let out: Ptr = mem_alloc(len + 1)
+    if len > 0 {
+        mem_copy(out, src, len)
+    }
+    set8(out + len, 0)
+    return out
+}
+
+share fn sliceContains(hay: Ptr, hayLen: ByteLen, needle: Ptr) -> bool {
+    let needleLen: ByteLen = str_len(needle)
+    if hay == 0 or needle == 0 or needleLen <= 0 or needleLen > hayLen {
+        return false
+    }
+    let limit: i64 = hayLen - needleLen + 1
+    for i of 0..limit {
+        if mem_eq(hay + i, needle, needleLen) {
+            return true
+        }
+    }
+    return false
+}
+
+// String builder header layout (24 bytes).
+const SbOffData: i64 = 0
+const SbOffLen:  i64 = 8
+const SbOffCap:  i64 = 16
+const SbHdrSize: i64 = 24
+
+share fn sbNew(initCap: ByteLen) -> Ptr {
+    mut cap: ByteLen = initCap
+    if cap < 64 {
+        cap = 64
+    }
+    let sb: Ptr = mem_alloc(SbHdrSize)
+    let buf: Ptr = mem_alloc(cap + 1)
+    set8(buf, 0)
+    set64(sb + SbOffData, buf)
+    set64(sb + SbOffLen, 0)
+    set64(sb + SbOffCap, cap)
+    return sb
+}
+
+share fn sbLen(sb: Ptr) -> ByteLen {
+    return get64(sb + SbOffLen)
+}
+
+share fn sbPtr(sb: Ptr) -> Ptr {
+    return get64(sb + SbOffData)
+}
+
+share fn sbClear(sb: Ptr) {
+    set64(sb + SbOffLen, 0)
+    set8(get64(sb + SbOffData), 0)
+}
+
+share fn sbReserve(sb: Ptr, extra: ByteLen) {
+    let curLen: ByteLen = get64(sb + SbOffLen)
+    mut cap: ByteLen = get64(sb + SbOffCap)
+    let need: ByteLen = curLen + extra
+    if need <= cap {
+        return
+    }
+    while cap < need {
+        cap = cap * 2
+    }
+    let nextBuf: Ptr = mem_alloc(cap + 1)
+    if curLen > 0 {
+        mem_copy(nextBuf, get64(sb + SbOffData), curLen)
+    }
+    set8(nextBuf + curLen, 0)
+    set64(sb + SbOffData, nextBuf)
+    set64(sb + SbOffCap, cap)
+}
+
+share fn sbPushByte(sb: Ptr, ch: i64) {
+    sbReserve(sb, 1)
+    let pos: ByteLen = get64(sb + SbOffLen)
+    let buf: Ptr = get64(sb + SbOffData)
+    set8(buf + pos, ch & 255)
+    set8(buf + pos + 1, 0)
+    set64(sb + SbOffLen, pos + 1)
+}
+
+share fn sbPushBytes(sb: Ptr, src: Ptr, count: ByteLen) {
+    if src == 0 or count <= 0 {
+        return
+    }
+    sbReserve(sb, count)
+    let pos: ByteLen = get64(sb + SbOffLen)
+    let buf: Ptr = get64(sb + SbOffData)
+    mem_copy(buf + pos, src, count)
+    set8(buf + pos + count, 0)
+    set64(sb + SbOffLen, pos + count)
+}
+
+share fn sbPushCstr(sb: Ptr, text: Ptr) {
+    if text == 0 {
+        return
+    }
+    sbPushBytes(sb, text, str_len(text))
+}
+
+share fn sbPushLbrace(sb: Ptr) {
+    sbPushByte(sb, '{')
+}
+
+share fn sbPushRbrace(sb: Ptr) {
+    sbPushByte(sb, '}')
+}
+
+share fn sbPushIndent(sb: Ptr, spaces: i64) {
+    for idx of 0..spaces {
+        sbPushByte(sb, 32)
+    }
+}
+
+share fn sbPushInt(sb: Ptr, val: i64) {
+    let tmp: Ptr = mem_alloc(32)
+    let n: i64 = fmt_i64_dec(tmp, val)
+    sbPushBytes(sb, tmp, n)
+}
+
+share fn sbPushJsonStr(sb: Ptr, src: Ptr, count: ByteLen) {
+    let hex: Ptr = "0123456789abcdef"
+    sbPushByte(sb, '"')
+    for i of 0..count {
+        let ch: i64 = get8(src + i)
+        if ch == '"' {
+            sbPushBytes(sb, "\\\"", 2)
+        } else if ch == '\\' {
+            sbPushBytes(sb, "\\\\", 2)
+        } else if ch == '\n' {
+            sbPushBytes(sb, "\\n", 2)
+        } else if ch == '\r' {
+            sbPushBytes(sb, "\\r", 2)
+        } else if ch == '\t' {
+            sbPushBytes(sb, "\\t", 2)
+        } else if ch < 32 {
+            sbPushBytes(sb, "\\u00", 4)
+            sbPushByte(sb, get8(hex + ((ch >> 4) & 15)))
+            sbPushByte(sb, get8(hex + (ch & 15)))
+        } else {
+            sbPushByte(sb, ch)
+        }
+    }
+    sbPushByte(sb, '"')
+}
+
+share fn sbPushJsonCstr(sb: Ptr, text: Ptr) {
+    if text == 0 {
+        sbPushCstr(sb, "\"\"")
+        return
+    }
+    sbPushJsonStr(sb, text, str_len(text))
+}
+
+share fn sbFinish(sb: Ptr) -> Ptr {
+    let len: ByteLen = get64(sb + SbOffLen)
+    let out: Ptr = mem_alloc(len + 1)
+    if len > 0 {
+        mem_copy(out, get64(sb + SbOffData), len)
+    }
+    set8(out + len, 0)
+    return out
+}

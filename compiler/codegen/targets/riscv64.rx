@@ -1,0 +1,695 @@
+summon ssa/builders
+summon codegen/mc
+
+share const RvOpLoad: i64   = 0x03
+share const RvOpImm: i64    = 0x13
+share const RvOpAuipc: i64  = 0x17
+share const RvOpImm32: i64  = 0x1B
+share const RvOpStore: i64  = 0x23
+share const RvOpReg: i64    = 0x33
+share const RvOpLui: i64    = 0x37
+share const RvOpFp: i64     = 0x53
+share const RvOpBranch: i64 = 0x63
+share const RvOpJalr: i64   = 0x67
+share const RvOpJal: i64    = 0x6F
+
+share const RvInsnEcall: i64    = 0x00000073
+share const RvInsnEbreak: i64   = 0x00100073
+share const RvInsnJalZero: i64  = 0x0000006F
+share const RvSysExitGroup: i64 = 94
+share const RvSysClone: i64     = 220
+share const RvSysWait4: i64     = 260
+
+share const RvF7Base: i64   = 0x00
+share const RvF7Muldiv: i64 = 0x01
+share const RvF7Sub: i64    = 0x20
+
+share const RvZero: i64 = 0
+share const RvRa: i64   = 1
+share const RvSp: i64   = 2
+share const RvT0: i64   = 5
+share const RvT1: i64   = 6
+share const RvT2: i64   = 7
+share const RvFp: i64   = 8
+share const RvA0: i64   = 10
+share const RvA1: i64   = 11
+share const RvA7: i64   = 17
+share const RvT3: i64   = 28
+share const RvT4: i64   = 29
+share const RvT5: i64   = 30
+share const RvT6: i64   = 31
+
+share fn rvW(insn: i64) {
+    mcEmit4(insn)
+}
+
+share fn rvR(f7: i64, rs2: RegId, rs1: RegId, f3: i64, rd: RegId, op: i64) {
+    let word: i64 = ((f7 & 127) << 25) | ((rs2 & 31) << 20) | ((rs1 & 31) << 15) |
+                    ((f3 & 7) << 12) | ((rd & 31) << 7) | (op & 127)
+    rvW(word)
+}
+
+share fn rvI(imm12: i64, rs1: RegId, f3: i64, rd: RegId, op: i64) {
+    let word: i64 = ((imm12 & 0xFFF) << 20) | ((rs1 & 31) << 15) |
+                    ((f3 & 7) << 12) | ((rd & 31) << 7) | (op & 127)
+    rvW(word)
+}
+
+share fn rvS(imm12: i64, rs2: RegId, rs1: RegId, f3: i64, op: i64) {
+    let hi7: i64 = (imm12 >> 5) & 127
+    let lo5: i64 = imm12 & 31
+    let word: i64 = (hi7 << 25) | ((rs2 & 31) << 20) | ((rs1 & 31) << 15) |
+                    ((f3 & 7) << 12) | (lo5 << 7) | (op & 127)
+    rvW(word)
+}
+
+share fn rvU(imm20: i64, rd: RegId, op: i64) {
+    rvW(((imm20 & 0xFFFFF) << 12) | ((rd & 31) << 7) | (op & 127))
+}
+
+share fn rvJEnc(delta: i64, rd: RegId) -> i64 {
+    let bit20: i64    = (delta >> 20) & 1
+    let bits10To1: i64 = (delta >> 1) & 0x3FF
+    let bit11: i64    = (delta >> 11) & 1
+    let bits19To12: i64 = (delta >> 12) & 0xFF
+    return (bit20 << 31) | (bits10To1 << 21) | (bit11 << 20) |
+           (bits19To12 << 12) | ((rd & 31) << 7) | RvOpJal
+}
+
+share fn rvBEnc(delta: i64, rs2: RegId, rs1: RegId, f3: i64) -> i64 {
+    let bit12: i64    = (delta >> 12) & 1
+    let bits10To5: i64 = (delta >> 5) & 0x3F
+    let bits4To1: i64  = (delta >> 1) & 0xF
+    let bit11: i64    = (delta >> 11) & 1
+    return (bit12 << 31) | (bits10To5 << 25) | ((rs2 & 31) << 20) |
+           ((rs1 & 31) << 15) | ((f3 & 7) << 12) | (bits4To1 << 8) | (bit11 << 7) | RvOpBranch
+}
+
+// Common I-type and S-type shorthand emitters.
+share fn rvAddi(rd: RegId, rs1: RegId, imm: i64) { rvI(imm, rs1, 0, rd, RvOpImm) }
+share fn rvSlli(rd: RegId, rs1: RegId, sh: i64) { rvI(sh & 63, rs1, 1, rd, RvOpImm) }
+share fn rvLd(rd: RegId, rs1: RegId, off: i64) { rvI(off, rs1, 3, rd, RvOpLoad) }
+share fn rvLwu(rd: RegId, rs1: RegId, off: i64) { rvI(off, rs1, 6, rd, RvOpLoad) }
+share fn rvLbu(rd: RegId, rs1: RegId, off: i64) { rvI(off, rs1, 4, rd, RvOpLoad) }
+share fn rvSd(rs2: RegId, rs1: RegId, off: i64) { rvS(off, rs2, rs1, 3, RvOpStore) }
+share fn rvSw(rs2: RegId, rs1: RegId, off: i64) { rvS(off, rs2, rs1, 2, RvOpStore) }
+share fn rvSb(rs2: RegId, rs1: RegId, off: i64) { rvS(off, rs2, rs1, 0, RvOpStore) }
+
+// Materialize an arbitrary 64-bit signed integer constant into rd.
+share fn rvLi64(rd: RegId, val: i64) {
+    if val >= -2048 and val <= 2047 {
+        rvAddi(rd, RvZero, val)
+        return
+    }
+    if val >= -2147483648 and val <= 2147483647 {
+        let hi20: i64 = ((val + 0x800) >> 12) & 0xFFFFF
+        let lo12: i64 = val & 0xFFF
+        rvU(hi20, rd, RvOpLui)
+        if lo12 != 0 {
+            rvI(lo12, rd, 0, rd, RvOpImm32)
+        }
+        return
+    }
+    let hi32: i64 = val >> 32
+    let lo32: i64 = val & 0xFFFFFFFF
+    let top11: i64 = (lo32 >> 21) & 0x7FF
+    let mid11: i64 = (lo32 >> 10) & 0x7FF
+    let low10: i64 = lo32 & 0x3FF
+    rvLi64(rd, hi32)
+    rvSlli(rd, rd, 11)
+    if top11 != 0 {
+        rvAddi(rd, rd, top11)
+    }
+    rvSlli(rd, rd, 11)
+    if mid11 != 0 {
+        rvAddi(rd, rd, mid11)
+    }
+    rvSlli(rd, rd, 10)
+    if low10 != 0 {
+        rvAddi(rd, rd, low10)
+    }
+}
+
+share fn rvLeaFp(rd: RegId, disp: i64) {
+    if disp >= -2048 and disp <= 2047 {
+        rvAddi(rd, RvFp, disp)
+        return
+    }
+    rvLi64(RvT6, disp)
+    rvR(RvF7Base, RvT6, RvFp, 0, rd, RvOpReg)
+}
+
+share fn rvLoadFp(rd: RegId, disp: i64) {
+    if disp >= -2048 and disp <= 2047 {
+        rvLd(rd, RvFp, disp)
+        return
+    }
+    rvLeaFp(RvT6, disp)
+    rvLd(rd, RvT6, 0)
+}
+
+share fn rvStoreFp(disp: i64, rs: RegId) {
+    if disp >= -2048 and disp <= 2047 {
+        rvSd(rs, RvFp, disp)
+        return
+    }
+    rvLeaFp(RvT6, disp)
+    rvSd(rs, RvT6, 0)
+}
+
+share fn rvLoadRef(rd: RegId, ref: SsaRef) {
+    let tag: i64 = refTag(ref)
+    let idx: i64 = refIdx(ref)
+    if tag == RefTagNone {
+        rvAddi(rd, RvZero, 0)
+        return
+    }
+    if tag == RefTagParam {
+        if idx < 8 {
+            rvLoadFp(rd, -(16 + (idx + 1) * 8))
+            return
+        }
+        rvLoadFp(rd, (idx - 8) * 8)
+        return
+    }
+    rvLoadFp(rd, -mcSlotOffAt(idx))
+}
+
+share fn rvStoreInst(id: InstId, rs: RegId) {
+    let off: i64 = mcSlotOffAt(id)
+    if off > 0 {
+        rvStoreFp(-off, rs)
+    }
+}
+
+// Emit the Linux RISC-V 64 _start trampoline calling entryFn and exiting via exit_group.
+share fn rvEmitStart(entryFn: FnId) {
+    let startOff: i64 = mcLen
+    rvLd(RvA0, RvSp, 0)
+    rvAddi(RvA1, RvSp, 8)
+    let patchOff: i64 = mcLen
+    rvU(0, RvRa, RvOpAuipc)
+    rvI(0, RvRa, 0, RvRa, RvOpJalr)
+    mcAddRel(McRelCall, patchOff, entryFn)
+    rvAddi(RvA7, RvZero, RvSysExitGroup)
+    rvW(RvInsnEcall)
+    rvW(RvInsnEbreak)
+    mcPushW64Block(startOff, mcLen - startOff, true, W64NoSucc, W64NoSucc)
+}
+
+// Emit standard RISC-V 64 function epilogue restoring ra, fp, and sp.
+share fn rvEmitEpilogue() {
+    rvAddi(RvT4, RvFp, 0)
+    rvLd(RvRa, RvT4, -8)
+    rvLd(RvFp, RvT4, -16)
+    rvAddi(RvSp, RvT4, 0)
+    rvI(0, RvRa, 0, RvZero, RvOpJalr)
+}
+
+share fn rvLoadPair(a: SsaRef, b: SsaRef) {
+    rvLoadRef(RvT0, a)
+    rvLoadRef(RvT1, b)
+}
+
+fn rvEmitDivGuard() {
+    rvW(rvBEnc(8, RvZero, RvT1, 1))
+    rvW(RvInsnEbreak)
+}
+
+share fn rvEmitAluMem(id: InstId, op: i64, a: SsaRef, b: SsaRef, c: SsaRef, imm: i64) -> bool {
+    when op {
+        OpNop => {
+            return true
+        }
+        OpIConst | OpFConst => {
+            rvLi64(RvT0, imm)
+            rvStoreInst(id, RvT0)
+            return true
+        }
+        OpSConst | OpGAddr | OpFAddr => {
+            let patchOff: i64 = mcLen
+            rvU(0, RvT0, RvOpAuipc)
+            rvI(0, RvT0, 0, RvT0, RvOpImm)
+            mut relKind: i64 = McRelFaddr
+            if op == OpSConst {
+                relKind = McRelRodata
+            } else if op == OpGAddr {
+                relKind = McRelData
+            }
+            mcAddRel(relKind, patchOff, imm)
+            rvStoreInst(id, RvT0)
+            return true
+        }
+        OpAlloca => {
+            let ptrOff: i64 = mcSlotOffAt(id)
+            mut size: i64 = (imm + 7) & (-8)
+            if size < 8 {
+                size = 8
+            }
+            rvLeaFp(RvT0, -(ptrOff + size))
+            rvStoreInst(id, RvT0)
+            return true
+        }
+        OpCopy => {
+            rvLoadRef(RvT0, a)
+            rvStoreInst(id, RvT0)
+            return true
+        }
+        OpLoad64 | OpLoad32 | OpLoad8 => {
+            rvLoadRef(RvT1, a)
+            if op == OpLoad64 {
+                rvLd(RvT0, RvT1, 0)
+            } else if op == OpLoad32 {
+                rvLwu(RvT0, RvT1, 0)
+            } else {
+                rvLbu(RvT0, RvT1, 0)
+            }
+            rvStoreInst(id, RvT0)
+            return true
+        }
+        OpStore64 | OpStore32 | OpStore8 => {
+            rvLoadRef(RvT1, a)
+            rvLoadRef(RvT0, b)
+            if op == OpStore64 {
+                rvSd(RvT0, RvT1, 0)
+            } else if op == OpStore32 {
+                rvSw(RvT0, RvT1, 0)
+            } else {
+                rvSb(RvT0, RvT1, 0)
+            }
+            return true
+        }
+        OpAdd | OpSub | OpMul | OpAnd | OpOr | OpXor | OpShl | OpAShr | OpLShr => {
+            rvLoadPair(a, b)
+            when op {
+                OpAdd  => { rvR(RvF7Base,   RvT1, RvT0, 0, RvT0, RvOpReg) }
+                OpSub  => { rvR(RvF7Sub,    RvT1, RvT0, 0, RvT0, RvOpReg) }
+                OpMul  => { rvR(RvF7Muldiv, RvT1, RvT0, 0, RvT0, RvOpReg) }
+                OpAnd  => { rvR(RvF7Base,   RvT1, RvT0, 7, RvT0, RvOpReg) }
+                OpOr   => { rvR(RvF7Base,   RvT1, RvT0, 6, RvT0, RvOpReg) }
+                OpXor  => { rvR(RvF7Base,   RvT1, RvT0, 4, RvT0, RvOpReg) }
+                OpShl  => { rvR(RvF7Base,   RvT1, RvT0, 1, RvT0, RvOpReg) }
+                OpAShr => { rvR(RvF7Sub,    RvT1, RvT0, 5, RvT0, RvOpReg) }
+                _      => { rvR(RvF7Base,   RvT1, RvT0, 5, RvT0, RvOpReg) }
+            }
+            rvStoreInst(id, RvT0)
+            return true
+        }
+        OpSDiv | OpSRem | OpUDiv | OpURem => {
+            rvLoadPair(a, b)
+            rvEmitDivGuard()
+            mut f3: i64 = 7
+            if op == OpSDiv {
+                f3 = 4
+            } else if op == OpUDiv {
+                f3 = 5
+            } else if op == OpSRem {
+                f3 = 6
+            }
+            rvR(RvF7Muldiv, RvT1, RvT0, f3, RvT0, RvOpReg)
+            rvStoreInst(id, RvT0)
+            return true
+        }
+        OpNeg | OpBNot | OpLNot => {
+            rvLoadRef(RvT0, a)
+            if op == OpNeg {
+                rvR(RvF7Sub, RvT0, RvZero, 0, RvT0, RvOpReg)
+            } else if op == OpBNot {
+                rvI(-1, RvT0, 4, RvT0, RvOpImm)
+            } else {
+                rvI(1, RvT0, 3, RvT0, RvOpImm)
+            }
+            rvStoreInst(id, RvT0)
+            return true
+        }
+        OpEq | OpNe => {
+            rvLoadPair(a, b)
+            rvR(RvF7Base, RvT1, RvT0, 4, RvT0, RvOpReg)
+            if op == OpEq {
+                rvI(1, RvT0, 3, RvT0, RvOpImm)
+            } else {
+                rvR(RvF7Base, RvT0, RvZero, 3, RvT0, RvOpReg)
+            }
+            rvStoreInst(id, RvT0)
+            return true
+        }
+        OpSLt | OpSGt | OpSLe | OpSGe | OpULt | OpULe => {
+            rvLoadPair(a, b)
+            if op == OpSLt {
+                rvR(RvF7Base, RvT1, RvT0, 2, RvT0, RvOpReg)
+            } else if op == OpSGt {
+                rvR(RvF7Base, RvT0, RvT1, 2, RvT0, RvOpReg)
+            } else if op == OpSLe {
+                rvR(RvF7Base, RvT0, RvT1, 2, RvT0, RvOpReg)
+                rvI(1, RvT0, 4, RvT0, RvOpImm)
+            } else if op == OpSGe {
+                rvR(RvF7Base, RvT1, RvT0, 2, RvT0, RvOpReg)
+                rvI(1, RvT0, 4, RvT0, RvOpImm)
+            } else if op == OpULt {
+                rvR(RvF7Base, RvT1, RvT0, 3, RvT0, RvOpReg)
+            } else {
+                rvR(RvF7Base, RvT0, RvT1, 3, RvT0, RvOpReg)
+                rvI(1, RvT0, 4, RvT0, RvOpImm)
+            }
+            rvStoreInst(id, RvT0)
+            return true
+        }
+        OpCtSelect => {
+            rvLoadPair(a, b)
+            rvLoadRef(RvT2, c)
+            rvR(RvF7Base, RvT2, RvZero, 3, RvT2, RvOpReg)
+            rvR(RvF7Sub,  RvT2, RvZero, 0, RvT2, RvOpReg)
+            rvR(RvF7Base, RvT2, RvT0,   7, RvT0, RvOpReg)
+            rvI(-1, RvT2, 4, RvT3, RvOpImm)
+            rvR(RvF7Base, RvT3, RvT1,   7, RvT1, RvOpReg)
+            rvR(RvF7Base, RvT1, RvT0,   6, RvT0, RvOpReg)
+            rvStoreInst(id, RvT0)
+            return true
+        }
+        OpWipe => {
+            rvLoadPair(a, b)
+            rvW(rvBEnc(20, RvZero, RvT1, 0))
+            rvSb(RvZero, RvT0, 0)
+            rvAddi(RvT0, RvT0, 1)
+            rvAddi(RvT1, RvT1, -1)
+            rvW(rvBEnc(-12, RvZero, RvT1, 1))
+            return true
+        }
+        _ => {
+            return false
+        }
+    }
+}
+
+share fn rvEmitInst(id: InstId) {
+    let op: i64 = instOp(id)
+    let a: SsaRef = instA(id)
+    let b: SsaRef = instB(id)
+    let c: SsaRef = instC(id)
+    let imm: i64 = instImm(id)
+
+    if rvEmitAluMem(id, op, a, b, c, imm) {
+        return
+    }
+
+    when op {
+        OpFAdd | OpFSub | OpFMul | OpFDiv => {
+            rvLoadPair(a, b)
+            rvR(0x79, 0, RvT0, 0, 0, RvOpFp)
+            rvR(0x79, 0, RvT1, 0, 1, RvOpFp)
+            mut f7: i64 = 0x0D
+            if op == OpFAdd {
+                f7 = 0x01
+            } else if op == OpFSub {
+                f7 = 0x05
+            } else if op == OpFMul {
+                f7 = 0x09
+            }
+            rvR(f7, 1, 0, 7, 0, RvOpFp)
+            rvR(0x71, 0, 0, 0, RvT0, RvOpFp)
+            rvStoreInst(id, RvT0)
+            return
+        }
+        OpFNeg => {
+            rvLoadRef(RvT0, a)
+            rvLi64(RvT1, F64SignBitMask)
+            rvR(RvF7Base, RvT1, RvT0, 4, RvT0, RvOpReg)
+            rvStoreInst(id, RvT0)
+            return
+        }
+        OpFEq | OpFLt | OpFLe => {
+            rvLoadPair(a, b)
+            rvR(0x79, 0, RvT0, 0, 0, RvOpFp)
+            rvR(0x79, 0, RvT1, 0, 1, RvOpFp)
+            mut f3: i64 = 0
+            if op == OpFEq {
+                f3 = 2
+            } else if op == OpFLt {
+                f3 = 1
+            }
+            rvR(0x51, 1, 0, f3, RvT0, RvOpFp)
+            rvStoreInst(id, RvT0)
+            return
+        }
+        OpI64ToF64 => {
+            rvLoadRef(RvT0, a)
+            rvR(0x69, 2, RvT0, 7, 0, RvOpFp)
+            rvR(0x71, 0, 0, 0, RvT0, RvOpFp)
+            rvStoreInst(id, RvT0)
+            return
+        }
+        OpF64ToI64 => {
+            rvLoadRef(RvT0, a)
+            rvR(0x79, 0, RvT0, 0, 0, RvOpFp)
+            rvR(0x61, 2, 0, 1, RvT0, RvOpFp)
+            rvStoreInst(id, RvT0)
+            return
+        }
+        OpCall | OpICall => {
+            mut stackArgs: i64 = 0
+            if b > 8 {
+                stackArgs = b - 8
+            }
+            let spPad: i64 = ((stackArgs * 8) + 15) & (-16)
+            if spPad > 0 {
+                rvAddi(RvSp, RvSp, -spPad)
+            }
+            for stackIdx of 8..b {
+                rvLoadRef(RvT0, irArgAt(a, stackIdx))
+                rvSd(RvT0, RvSp, (stackIdx - 8) * 8)
+            }
+            mut regArgs: i64 = b
+            if regArgs > 8 {
+                regArgs = 8
+            }
+            for regIdx of 0..regArgs {
+                rvLoadRef(RvA0 + regIdx, irArgAt(a, regIdx))
+            }
+            if op == OpCall {
+                let patchOff: i64 = mcLen
+                rvU(0, RvRa, RvOpAuipc)
+                rvI(0, RvRa, 0, RvRa, RvOpJalr)
+                mcAddRel(McRelCall, patchOff, imm)
+            } else {
+                rvLoadRef(RvT6, c)
+                rvI(0, RvT6, 0, RvRa, RvOpJalr)
+            }
+            if spPad > 0 {
+                rvAddi(RvSp, RvSp, spPad)
+            }
+            rvStoreInst(id, RvA0)
+            return
+        }
+        OpSyscall => {
+            if b > 0 {
+                mut nrRef: SsaRef = irArgAt(a, 0)
+                while refTag(nrRef) == RefTagInst and instOp(refIdx(nrRef)) == OpCopy {
+                    nrRef = instA(refIdx(nrRef))
+                }
+                if refTag(nrRef) == RefTagInst and instOp(refIdx(nrRef)) == OpIConst {
+                    let mapped: i64 = linuxX64ToAsmGeneric(instImm(refIdx(nrRef)))
+                    rvAddi(RvA7, RvZero, mapped)
+                } else {
+                    rvLoadRef(RvA7, nrRef)
+                }
+            }
+            for sysIdx of 1..b {
+                if sysIdx <= 6 {
+                    rvLoadRef(RvA0 + (sysIdx - 1), irArgAt(a, sysIdx))
+                }
+            }
+            rvW(RvInsnEcall)
+            rvStoreInst(id, RvA0)
+            return
+        }
+        OpSpawnFork => {
+            rvAddi(RvA0, RvZero, 17)
+            rvAddi(RvA0 + 1, RvZero, 0)
+            rvAddi(RvA0 + 2, RvZero, 0)
+            rvAddi(RvA0 + 3, RvZero, 0)
+            rvAddi(RvA0 + 4, RvZero, 0)
+            rvAddi(RvA7, RvZero, RvSysClone)
+            rvW(RvInsnEcall)
+            rvStoreInst(id, RvA0)
+            return
+        }
+        OpSpawnExit => {
+            rvLoadRef(RvA0, a)
+            rvAddi(RvA7, RvZero, RvSysExitGroup)
+            rvW(RvInsnEcall)
+            rvW(RvInsnEbreak)
+            return
+        }
+        OpSpawnWait => {
+            rvLoadRef(RvA0, a)
+            rvAddi(RvA0 + 1, RvZero, 0)
+            rvAddi(RvA0 + 2, RvZero, 0)
+            rvAddi(RvA0 + 3, RvZero, 0)
+            rvAddi(RvA7, RvZero, RvSysWait4)
+            rvW(RvInsnEcall)
+            rvStoreInst(id, RvA0)
+            return
+        }
+        OpJmp => {
+            let patchOff: i64 = mcLen
+            rvW(RvInsnJalZero)
+            mcAddJumpPatch(patchOff, imm, 0)
+            return
+        }
+        OpBr => {
+            rvLoadRef(RvT0, a)
+            rvW(rvBEnc(8, RvZero, RvT0, 0))
+            let p1: i64 = mcLen
+            rvW(RvInsnJalZero)
+            mcAddJumpPatch(p1, b, 0)
+            let p2: i64 = mcLen
+            rvW(RvInsnJalZero)
+            mcAddJumpPatch(p2, c, 0)
+            return
+        }
+        OpRet | OpRetErr => {
+            if not isNoneRef(a) {
+                rvLoadRef(RvA0, a)
+            } else {
+                rvAddi(RvA0, RvZero, 0)
+            }
+            mut errFlag: i64 = 0
+            if op == OpRetErr {
+                errFlag = 1
+            }
+            rvAddi(RvA1, RvZero, errFlag)
+            rvEmitEpilogue()
+            return
+        }
+        OpErrFlag => {
+            rvStoreInst(id, RvA1)
+            return
+        }
+        OpTrap => {
+            rvW(RvInsnEbreak)
+            return
+        }
+        _ => {
+            return
+        }
+    }
+}
+
+fn rvAssignSlots(blockStart: BlockId, blockEnd: BlockId, regParams: i64) -> i64 {
+    mut curOff: i64 = 16 + regParams * 8
+    for blockId of blockStart..blockEnd {
+        mut id: InstId = blockHead(blockId)
+        while id != 0 {
+            let op: i64 = instOp(id)
+            if op == OpAlloca {
+                curOff += 8
+                mcSetSlotOff(id, curOff)
+                mut size: i64 = (instImm(id) + 7) & (-8)
+                if size < 8 {
+                    size = 8
+                }
+                curOff += size
+            } else if not isTermOp(op) and op != OpStore64 and op != OpStore32 and
+                      op != OpStore8 and op != OpWipe and op != OpNop {
+                curOff += 8
+                mcSetSlotOff(id, curOff)
+            } else {
+                mcSetSlotOff(id, 0)
+            }
+            id = instNext(id)
+        }
+    }
+    return (curOff + 15) & (-16)
+}
+
+fn rvEmitFrameAlloc(frameSize: i64) {
+    if frameSize < 2048 {
+        rvAddi(RvSp, RvSp, -frameSize)
+        rvAddi(RvT4, RvSp, frameSize)
+        return
+    }
+    if frameSize < 4096 {
+        rvLi64(RvT6, frameSize)
+        rvR(RvF7Sub, RvT6, RvSp, 0, RvSp, RvOpReg)
+        rvR(RvF7Base, RvT6, RvSp, 0, RvT4, RvOpReg)
+        return
+    }
+    rvLi64(RvT6, frameSize)
+    rvLi64(RvT5, 4096)
+    rvW(rvBEnc(20, RvT6, RvT5, 7))
+    rvR(RvF7Sub, RvT5, RvSp, 0, RvSp, RvOpReg)
+    rvSd(RvZero, RvSp, 0)
+    rvR(RvF7Sub, RvT5, RvT6, 0, RvT6, RvOpReg)
+    rvW(rvJEnc(-16, RvZero))
+    rvR(RvF7Sub, RvT6, RvSp, 0, RvSp, RvOpReg)
+    rvSd(RvZero, RvSp, 0)
+    rvLi64(RvT6, frameSize)
+    rvR(RvF7Base, RvT6, RvSp, 0, RvT4, RvOpReg)
+}
+
+fn rvCompileFn(fnId: FnId) {
+    let blockStart: BlockId = irFnBlockStart(fnId)
+    let blockEnd: BlockId = blockStart + irFnBlockCount(fnId)
+    let paramCount: i64 = irFnParamCount(fnId)
+    mut regParams: i64 = paramCount
+    if regParams > 8 {
+        regParams = 8
+    }
+    let frameSize: i64 = rvAssignSlots(blockStart, blockEnd, regParams)
+
+    mcSetFnOff(fnId, mcLen)
+    mcFnPatchReset()
+    let prologueOff: i64 = mcLen
+
+    rvEmitFrameAlloc(frameSize)
+    rvSd(RvRa, RvT4, -8)
+    rvSd(RvFp, RvT4, -16)
+    rvAddi(RvFp, RvT4, 0)
+    for paramIdx of 0..regParams {
+        rvStoreFp(-(16 + (paramIdx + 1) * 8), RvA0 + paramIdx)
+    }
+
+    let w64Base: i64 = mcW64Cnt
+    for blockId of blockStart..blockEnd {
+        mut blkStart: i64 = mcLen
+        if blockId == blockStart {
+            blkStart = prologueOff
+        }
+        mcSetBlkOff(blockId, mcLen)
+        mut id: InstId = blockHead(blockId)
+        while id != 0 {
+            rvEmitInst(id)
+            id = instNext(id)
+        }
+        let s0: BlockId = blockSucc0(blockId)
+        let s1: BlockId = blockSucc1(blockId)
+        mut ws0: i64 = W64NoSucc
+        if s0 >= blockStart and s0 < blockEnd {
+            ws0 = w64Base + (s0 - blockStart)
+        }
+        mut ws1: i64 = W64NoSucc
+        if s1 >= blockStart and s1 < blockEnd {
+            ws1 = w64Base + (s1 - blockStart)
+        }
+        mcPushW64Block(blkStart, mcLen - blkStart, ws0 == W64NoSucc and ws1 == W64NoSucc, ws0, ws1)
+    }
+
+    for patchIdx of 0..mcJumpCount() {
+        let patch: McJumpPatch = mcJumpAt(patchIdx)
+        let targetOff: i64 = mcBlkOffAt(patch.target)
+        mcPatch4(patch.off, rvJEnc(targetOff - patch.off, RvZero))
+    }
+}
+
+share fn compileRv64Module() -> bool {
+    mcReset()
+    mcFnPatchReset()
+    if irEntryFn < 0 {
+        return false
+    }
+    rvEmitStart(irEntryFn)
+    for fnId of 0..irFnCount {
+        rvCompileFn(fnId)
+    }
+    return true
+}

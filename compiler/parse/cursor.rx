@@ -1,0 +1,139 @@
+summon ./cst
+
+share const MaxParseDepth: i64  = 256
+share const MaxParseErrors: i64 = 64
+
+share mut parseTokens: Ptr      = 0
+share mut parseTree: Ptr        = 0
+share mut parsePos: TokenId     = 0
+share mut parseDepth: i64       = 0
+share mut allowStructLit: bool  = true
+share mut loopDepth: i64        = 0
+share mut parseErrors: i64      = 0
+
+share fn initParser(tokens: Ptr) -> Ptr {
+    mut cap: i64 = streamCount(tokens) * 3 + 256
+    if cap < 512 {
+        cap = 512
+    }
+    parseTokens    = tokens
+    parseTree      = newCstTree(tokens, cap)
+    parsePos       = 0
+    parseDepth     = 0
+    allowStructLit = true
+    loopDepth      = 0
+    parseErrors    = 0
+    return parseTree
+}
+
+share fn makeNode(kind: i64, flags: i64, tok: TokenId) -> CstNode {
+    return allocCstNode(parseTree, kind, flags, tok)
+}
+
+share fn addChild(parent: CstNode, child: CstNode) {
+    linkCstChildTail(parseTree, parent, child)
+}
+
+share fn peekKind() -> i64             { return streamKind(parseTokens, parsePos) }
+share fn peekAt(offset: i64) -> i64    { return streamKind(parseTokens, parsePos + offset) }
+share fn atKind(kind: i64) -> bool     { return streamKind(parseTokens, parsePos) == kind }
+share fn atEof() -> bool               { return streamKind(parseTokens, parsePos) == TokEof }
+share fn hasNewline() -> bool          { return streamHasNewline(parseTokens, parsePos) }
+share fn curSpan() -> Span64           { return streamSpan(parseTokens, parsePos) }
+
+share fn advance() -> TokenId {
+    let cur: TokenId = parsePos
+    if streamKind(parseTokens, parsePos) != TokEof {
+        parsePos += 1
+    }
+    return cur
+}
+
+share fn eat(kind: i64) -> bool {
+    if streamKind(parseTokens, parsePos) == kind {
+        parsePos += 1
+        return true
+    }
+    return false
+}
+
+share fn enterParse() -> bool {
+    if parseDepth >= MaxParseDepth {
+        if parseErrors < MaxParseErrors {
+            parseErrors += 1
+            emitDiag(
+                "E-CAP-001", DiagExitSyn, curSpan(), "maximum parser nesting depth exceeded",
+                "simplify deeply nested expression or block", 0, 0
+            )
+        }
+        if not atEof() {
+            advance()
+        }
+        return false
+    }
+    parseDepth += 1
+    return true
+}
+
+// Decrement parser recursion depth
+share fn leaveParse() {
+    if parseDepth > 0 {
+        parseDepth -= 1
+    }
+}
+
+share fn parseError(code: Ptr, msg: Ptr, hint: Ptr) -> CstNode {
+    if parseErrors < MaxParseErrors {
+        parseErrors += 1
+        emitDiag(code, DiagExitSyn, curSpan(), msg, hint, 0, 0)
+    }
+    return makeNode(NodeError, CstFlagNone, parsePos)
+}
+
+share fn expect(kind: i64, msg: Ptr) -> TokenId {
+    if streamKind(parseTokens, parsePos) == kind {
+        return advance()
+    }
+    parseError("E-SYN-001", msg, 0)
+    return parsePos
+}
+
+share fn isItemStart(kind: i64) -> bool {
+    return kind == TokSummon or kind == TokShare or kind == TokFn or
+           kind == TokBake or kind == TokMut or kind == TokStruct or
+           kind == TokEnum or kind == TokSpec or kind == TokAlias or kind == TokConst
+}
+
+share fn isStmtStart(kind: i64) -> bool {
+    return kind == TokLet or kind == TokMut or kind == TokReturn or
+           kind == TokFail or kind == TokPanic or kind == TokBreak or
+           kind == TokContinue or kind == TokAfter or kind == TokSpawn or
+           kind == TokWith or kind == TokUnchecked or kind == TokIf or
+           kind == TokWhen or kind == TokFor or kind == TokWhile
+}
+
+share fn syncStmt() {
+    let start: TokenId = parsePos
+    while not atEof() {
+        let kind: i64 = peekKind()
+        if kind == TokRBrace { return }
+        if kind == TokSemi {
+            advance()
+            return
+        }
+        if parsePos > start and (hasNewline() or isStmtStart(kind) or isItemStart(kind)) {
+            return
+        }
+        advance()
+    }
+}
+
+share fn syncItem() {
+    let start: TokenId = parsePos
+    while not atEof() {
+        if parsePos > start and isItemStart(peekKind()) {
+            return
+        }
+        advance()
+    }
+}

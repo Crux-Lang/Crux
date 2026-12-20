@@ -1,0 +1,142 @@
+// Verification suite for optional and experimental modules in contrib/.
+
+summon {
+    bootstrap/core/bytes
+    ../codel
+    ../plate
+    ../crdt
+    ../dfir
+    ../tarpit
+    compiler/ssa/lower/module
+    compiler/ssa/verify
+    compiler/link/elf32
+    ../mcu/msp430
+    ../mcu/avr
+}
+
+mut contribPass: i64 = 0
+mut contribFail: i64 = 0
+
+fn cCheck(label: Ptr, ok: bool) -> i64 {
+    if ok {
+        contribPass += 1
+        put_str("  [PASS] ")
+    } else {
+        contribFail += 1
+        put_str("  [FAIL] ")
+    }
+    put_str(label)
+    put_str("\n")
+    return 0
+}
+
+fn cEq(label: Ptr, got: i64, want: i64) -> i64 {
+    return cCheck(label, got == want)
+}
+
+fn testContribData() -> i64 {
+    mut cd: CoDel = codelNew(5000000, 100000000, 2)
+    cCheck("contrib.codel: admits under limit", cd.admit(0, 1000))
+    cCheck("contrib.codel: admits 2nd", cd.admit(0, 2000))
+    cCheck("contrib.codel: rejects over max limit", not cd.admit(0, 3000))
+    cd.release()
+    cCheck("contrib.codel: in flight == 1 and not dropping", cd.inFlight == 1 and not cd.dropping)
+
+    mut store: CowStore = cowNew()
+    store.beginTx()
+    store.put("balance", 500)
+    store.put("epoch", 1)
+    cCheck(
+        "contrib.plate: commit v1 succeeds",
+        store.commit() and store.version == 1 and store.plate != 0 and store.plateLen > 0
+    )
+    cEq("contrib.plate: zero-copy read == 500", store.get("balance") ?? -1, 500)
+    store.beginTx()
+    store.put("balance", 9999)
+    store.rollback()
+    cEq("contrib.plate: rollback preserves 500", store.get("balance") ?? -1, 500)
+
+    mut gc1: GCounter = gcounterNew()
+    mut gc2: GCounter = gcounterNew()
+    gc1.inc(0, 5)
+    gc2.inc(1, 7)
+    gc1.merge(gc2)
+    cEq("contrib.crdt: GCounter merge == 12", gc1.value(), 12)
+
+    mut pn1: PNCounter = pncounterNew()
+    mut pn2: PNCounter = pncounterNew()
+    pn1.inc(0, 20)
+    pn2.dec(1, 8)
+    pn1.merge(pn2)
+    cEq("contrib.crdt: PNCounter merge == 12", pn1.value(), 12)
+
+    mut regA: LWWRegister = lwwNew(10, 100, 1)
+    let regB: LWWRegister = lwwNew(20, 100, 2)
+    regA.merge(regB)
+    cEq("contrib.crdt: LWW tie-break picks node 2 (20)", regA.val, 20)
+
+    mut os1: ORSet = orsetNew()
+    mut os2: ORSet = orsetNew()
+    os1.add(42, 1)
+    os2.merge(os1)
+    os1.remove(42)
+    os2.add(42, 2)
+    os1.merge(os2)
+    cCheck("contrib.crdt: ORSet add-wins on concurrent update", os1.contains(42))
+
+    mut log: DfirLog = dfirNew()
+    log.append(100, DfirLevel.Info, "boot ok")
+    log.append(200, DfirLevel.Alert, "auth denied")
+    cCheck(
+        "contrib.dfir: count == 2 and level name INFO",
+        log.count == 2 and str_eq(dfirLevelName(DfirLevel.Info), "INFO")
+    )
+    cCheck("contrib.dfir: valid 2-event hash chain", log.verifyChain())
+    let msg0: Ptr = log.eventMsg(0) ?? 0
+    set8(msg0, get8(msg0) ^ 1)
+    cCheck("contrib.dfir: catches 1-bit tamper in historical event", not log.verifyChain())
+
+    mut tp: Tarpit = tarpitNew(2, 10, 50, 1000, 0)
+    cCheck("contrib.tarpit: allows burst 1 & 2", tp.allow(0) and tp.allow(0))
+    cCheck("contrib.tarpit: blocks 3rd + sets 50ms backoff", not tp.allow(0) and tp.delayMs() == 50)
+    tp.recordStrike()
+    cCheck("contrib.tarpit: 2nd strike doubles delay to 100ms", tp.strikes == 2 and tp.delayMs() == 100)
+    return 0
+}
+
+fn testContribMcu() -> i64 {
+    let src: Ptr = "fn main() -> i64 {{ mut s: i64 = 0\n for i of 1..=5 {{ s += i }}\n return s }}\n"
+    resetDiags()
+    registerDiagFile(0, "mcu_smoke.rx", src, str_len(src))
+    let ts: Ptr = lexSource(0, src, str_len(src), true)
+    let tree: Ptr = parseModule(ts)
+    let trees: Ptr = mem_alloc(8)
+    let fids: Ptr = mem_alloc(8)
+    set64(trees, tree)
+    set64(fids, 0)
+    let typed: bool = not hasDiagErrors() and typeCheckProgram(trees, fids, 1)
+    lowerProgram()
+    cCheck("contrib.mcu: sample IR lowered and verified", typed and verifyIrModule() == 0)
+
+    cCheck("contrib.mcu.msp430: 16-bit codegen succeeded", compileMsp430Module())
+    let mspElf: Ptr = linkElf32(Elf32ArchMsp430)
+    cEq("contrib.mcu.msp430: ELF32 e_machine == 105", get16(mspElf + 18), 105)
+
+    cCheck("contrib.mcu.avr: 8-bit codegen succeeded", compileAvrModule())
+    let avrElf: Ptr = linkElf32(Elf32ArchAvr)
+    cEq("contrib.mcu.avr: ELF32 e_machine == 83", get16(avrElf + 18), 83)
+    return 0
+}
+
+fn main() -> ExitCode {
+    extent_init(268435456)
+    put_str("[CONTRIB] Testing optional stdlib/runtime modules and experimental MCU backends\n")
+    testContribData()
+    testContribMcu()
+    put_str("==> crux-contrib: ")
+    put_int(contribPass)
+    put_str(" passed, ")
+    put_int(contribFail)
+    put_str(" failed\n")
+    return if contribFail == 0 { 0 } else { 1 }
+}

@@ -1,0 +1,139 @@
+summon ./expr
+
+fn compileLetVm(node: AstNode) -> i64 {
+    if vmLocCount >= VmLocCap or vmLocMax >= VmLocCap {
+        vmErr = 70
+        return 0
+    }
+    let ty: i64 = astGet(node, AstType)
+    vmCompileExprAs(astGet(node, AstA), ty)
+    let slot: i64 = vmLocMax
+    vmLocMax += 1
+
+    let entry: Ptr = vmLocs + vmLocCount * 40
+    set64(entry + 0, astGet(node, AstName))
+    set64(entry + 8, astGet(node, AstNameLen))
+    set64(entry + 16, slot)
+    set64(entry + 24, 0)
+    set64(entry + 32, ty)
+    vmLocCount += 1
+    vmEmit(VmOp.Store, slot)
+    return 0
+}
+
+fn compileAssignVm(node: AstNode) -> i64 {
+    let name: Ptr = astGet(node, AstName)
+    let len: ByteLen = astGet(node, AstNameLen)
+    let li: i64 = vmFindLocal(name, len)
+    if li >= 0 {
+        let entry: Ptr = vmLocs + li * 40
+        vmCompileExprAs(astGet(node, AstA), get64(entry + 32))
+        vmEmit(VmOp.Store, get64(entry + 16))
+        return 0
+    }
+    let gi: i64 = vmFindGlobal(name, len)
+    if gi >= 0 {
+        let entry: Ptr = vmGlobs + gi * 48
+        if get64(entry + 24) != 0 {
+            vmErr = 31
+            return 0
+        }
+        vmCompileExprAs(astGet(node, AstA), get64(entry + 32))
+        vmEmit(VmOp.GStore, get64(entry + 16))
+        return 0
+    }
+    vmErr = 30
+    return 0
+}
+
+fn compileIfVm(node: AstNode) -> i64 {
+    vmCompileExpr(astGet(node, AstA))
+    let jz: i64 = vmEmit(VmOp.Jz, 0)
+    vmCompileStmt(astGet(node, AstB))
+    let alt: AstNode = astGet(node, AstC)
+    if alt != 0 {
+        let je: i64 = vmEmit(VmOp.Jmp, 0)
+        vmPatch(jz, vmCodeLen)
+        vmCompileStmt(alt)
+        vmPatch(je, vmCodeLen)
+    } else {
+        vmPatch(jz, vmCodeLen)
+    }
+    return 0
+}
+
+fn compileWhileVm(node: AstNode) -> i64 {
+    if vmLoopDepth >= VmLoopCap {
+        vmErr = 70
+        return 0
+    }
+    let depth: i64 = vmLoopDepth
+    vmLoopDepth += 1
+    set64(vmLoopTop + depth * 8, vmCodeLen)
+    set64(vmLoopBrkCount + depth * 8, 0)
+
+    vmCompileExpr(astGet(node, AstA))
+    let jz: i64 = vmEmit(VmOp.Jz, 0)
+    vmCompileStmt(astGet(node, AstB))
+    vmEmit(VmOp.Jmp, get64(vmLoopTop + depth * 8))
+    vmPatch(jz, vmCodeLen)
+
+    let count: i64 = get64(vmLoopBrkCount + depth * 8)
+    for bi of 0..count {
+        vmPatch(get64(vmLoopBrk + (depth * 64 + bi) * 8), vmCodeLen)
+    }
+    vmLoopDepth -= 1
+    return 0
+}
+
+fn compileBreakVm() -> i64 {
+    if vmLoopDepth <= 0 {
+        vmErr = 20
+        return 0
+    }
+    let depth: i64 = vmLoopDepth - 1
+    let count: i64 = get64(vmLoopBrkCount + depth * 8)
+    if count >= VmBreakCap {
+        vmErr = 70
+        return 0
+    }
+    set64(vmLoopBrk + (depth * 64 + count) * 8, vmEmit(VmOp.Jmp, 0))
+    set64(vmLoopBrkCount + depth * 8, count + 1)
+    return 0
+}
+
+share fn vmCompileStmt(node: AstNode) -> i64 {
+    if vmErr != 0 or node == 0 { return 0 }
+    let kind: i64 = astGet(node, AstKind)
+    if kind == Ast.Block {
+        let saved: i64 = vmLocCount
+        mut stmt: AstNode = astGet(node, AstA)
+        while stmt != 0 {
+            vmCompileStmt(stmt)
+            stmt = astGet(stmt, AstNext)
+        }
+        vmLocCount = saved
+        return 0
+    }
+    if kind == Ast.Let    { return compileLetVm(node) }
+    if kind == Ast.Assign { return compileAssignVm(node) }
+    if kind == Ast.Ret {
+        let expr: AstNode = astGet(node, AstA)
+        if expr != 0 { vmCompileExprAs(expr, vmRetTy) } else { vmEmit2(VmOp.Push, 0, 0) }
+        vmEmit(VmOp.Ret, 0)
+        return 0
+    }
+    if kind == Ast.If    { return compileIfVm(node) }
+    if kind == Ast.While { return compileWhileVm(node) }
+    if kind == Ast.Break { return compileBreakVm() }
+    if kind == Ast.Cont {
+        if vmLoopDepth <= 0 { vmErr = 20 return 0 }
+        vmEmit(VmOp.Jmp, get64(vmLoopTop + (vmLoopDepth - 1) * 8))
+        return 0
+    }
+    if kind == Ast.ExprStmt {
+        vmCompileExpr(astGet(node, AstA))
+        vmEmit(VmOp.Pop, 0)
+    }
+    return 0
+}

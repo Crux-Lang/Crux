@@ -1,0 +1,253 @@
+// Multi-file `crux check` front-end driver and incremental query cache verifier.
+//
+// Performs BFS module discovery starting from the entry file, evaluates conditional
+// `summon when target(...)` gates, registers resolved module edges, and hands the
+// complete CST forest to `typeCheckProgram`.
+
+summon {
+    ./common
+    ./loader
+    query/db
+    query/cache
+    sema/check/program
+    diag/json
+}
+
+share const MaxCheckFiles: i64 = 512
+
+share mut checkedFiles: i64 = 0
+
+struct LoadQueue {
+    seen:  Ptr,
+    queue: Ptr,
+    tail:  i64
+}
+
+share fn readModPath(tree: Ptr, node: CstNode) -> Ptr {
+    return formatModPathNode(tree, node, 0, 0).path
+}
+
+fn enqueueResolvedTarget(
+    owner: FileId, nodeId: CstNode, pathNode: CstNode, tree: Ptr,
+    fullPath: Ptr, effFlags: i64, mut q: LoadQueue
+) {
+    let dep: FileId = resolveSummonPath(owner, fullPath, effFlags)
+    registerResolvedModEdge(owner, nodeId, dep, fullPath, effFlags, true)
+    if dep < 0 {
+        if loaderLastEscaped {
+            emitDiag(
+                "E-MOD-005", ExitSema, cstSpan(tree, pathNode),
+                "relative module path escapes above configured project root",
+                "keep '../' inside project root or use a project-root path",
+                fullPath, str_len(fullPath)
+            )
+        } else {
+            let hint: Ptr = if loaderLastAttempted != 0 {
+                concatStr("attempted path: ", loaderLastAttempted)
+            } else {
+                "verify module path"
+            }
+            emitDiag(
+                "E-RES-003", ExitSema, cstSpan(tree, pathNode),
+                "summoned module not found", hint, fullPath, str_len(fullPath)
+            )
+        }
+    } else if get8(q.seen + dep) == 0 and q.tail < MaxCheckFiles {
+        set8(q.seen + dep, 1)
+        set64(q.queue + q.tail * 8, dep)
+        q.tail += 1
+    }
+}
+
+fn enqueueSummonEntry(
+    tree: Ptr, owner: FileId, entry: CstNode,
+    prefix: Ptr, prefixFlags: i64, mut q: LoadQueue
+) {
+    mut pathNode: CstNode = 0
+    mut subGroup: CstNode = 0
+    mut child: CstNode = cstFirst(tree, entry)
+    while child != 0 {
+        let kind: i64 = cstKind(tree, child)
+        if kind == NodeModPath { pathNode = child }
+        else if kind == NodeSummonGroup { subGroup = child }
+        child = cstNext(tree, child)
+    }
+    if pathNode == 0 { return }
+
+    let formatted: FormattedPath = formatModPathNode(tree, pathNode, prefix, prefixFlags)
+    if subGroup != 0 {
+        mut sub: CstNode = cstFirst(tree, subGroup)
+        while sub != 0 {
+            if cstKind(tree, sub) == NodeSummonEntry {
+                enqueueSummonEntry(tree, owner, sub, formatted.path, formatted.flags, q)
+            }
+            sub = cstNext(tree, sub)
+        }
+        return
+    }
+
+    enqueueResolvedTarget(owner, entry, pathNode, tree, formatted.path, formatted.flags, q)
+}
+
+fn enqueueSummons(tree: Ptr, owner: FileId, mut q: LoadQueue) {
+    mut item: CstNode = cstFirst(tree, 1)
+    while item != 0 {
+        if cstKind(tree, item) == NodeSummon {
+            mut active: bool = true
+            mut child: CstNode = cstFirst(tree, item)
+            while child != 0 {
+                if cstKind(tree, child) == NodeSummonCond {
+                    active = evalSummonCond(tree, child)
+                }
+                child = cstNext(tree, child)
+            }
+            if not active {
+                item = cstNext(tree, item)
+                continue
+            }
+
+            child = cstFirst(tree, item)
+            while child != 0 {
+                let kind: i64 = cstKind(tree, child)
+                if kind == NodeSummonGroup {
+                    mut entry: CstNode = cstFirst(tree, child)
+                    while entry != 0 {
+                        if cstKind(tree, entry) == NodeSummonEntry {
+                            enqueueSummonEntry(tree, owner, entry, 0, 0, q)
+                        }
+                        entry = cstNext(tree, entry)
+                    }
+                } else if kind == NodeSummonEntry {
+                    enqueueSummonEntry(tree, owner, child, 0, 0, q)
+                } else if kind == NodeModPath {
+                    let formatted: FormattedPath = formatModPathNode(tree, child, 0, 0)
+                    enqueueResolvedTarget(owner, item, child, tree, formatted.path, formatted.flags, q)
+                }
+                child = cstNext(tree, child)
+            }
+        }
+        item = cstNext(tree, item)
+    }
+}
+
+share fn checkProgram(entry: Ptr, json: bool) -> ExitCode {
+    resetDiags()
+    queryReset()
+    resetResolvedEdges()
+    resetLoader(dirOf(entry))
+    checkedFiles = 0
+
+    let root: FileId = loadSource(entry)
+    if root < 0 {
+        put_err("FAIL: cannot read source file: ")
+        put_err(entry)
+        put_err("\n")
+        return ExitIo
+    }
+
+    let trees: Ptr = mem_alloc(MaxCheckFiles * 8)
+    let files: Ptr = mem_alloc(MaxCheckFiles * 8)
+    mut q: LoadQueue = LoadQueue {
+        seen:  mem_alloc(MaxCheckFiles),
+        queue: mem_alloc(MaxCheckFiles * 8),
+        tail:  1
+    }
+    mem_zero(q.seen, MaxCheckFiles)
+    set64(q.queue + 0, root)
+    set8(q.seen + root, 1)
+
+    mut head: i64 = 0
+    mut count: i64 = 0
+    while head < q.tail and count < MaxCheckFiles {
+        let cur: FileId = get64(q.queue + head * 8)
+        head += 1
+
+        registerModuleName(cur, sourcePath(cur))
+        querySetFile(cur, sourcePath(cur), sourceBuf(cur), sourceLen(cur), true)
+        let tree: Ptr = queryParse(cur)
+        set64(trees + count * 8, tree)
+        set64(files + count * 8, cur)
+        count += 1
+
+        enqueueSummons(tree, cur, q)
+    }
+    checkedFiles = count
+
+    if not hasDiagErrors() {
+        typeCheckProgram(trees, files, count)
+    }
+    if hasDiagErrors() {
+        let report: Ptr = formatDiags(json)
+        os_write(2, report, diagOutLen)
+        return ExitSema
+    }
+    return ExitOk
+}
+
+share fn cmdCheck(entry: Ptr, json: bool) -> ExitCode {
+    let status: ExitCode = checkProgram(entry, json)
+    if status != ExitOk {
+        return status
+    }
+    if not json {
+        put_str("check ok: ")
+        put_str(entry)
+        put_str(" files=")
+        put_int(checkedFiles)
+        put_str(" structs=")
+        put_int(skelStructCount)
+        put_str(" enums=")
+        put_int(skelEnumCount)
+        put_str(" fns=")
+        put_int(skelFnCount)
+        put_str("\n")
+    }
+    return ExitOk
+}
+
+share fn cmdCheckSaveCache(entry: Ptr, outPath: Ptr) -> ExitCode {
+    let status: ExitCode = checkProgram(entry, false)
+    if status != ExitOk {
+        return status
+    }
+    let plate: RxdPlate = exportCachePlate()
+    if plate == 0 or rxdOutLen <= 0 {
+        put_err("FAIL: unable to build query cache plate\n")
+        return ExitInternal
+    }
+    if not write_whole_file(outPath, plate, rxdOutLen, FileModeData) {
+        put_err("FAIL: cannot write cache plate: ")
+        put_err(outPath)
+        put_err("\n")
+        return ExitIo
+    }
+    put_str("cache saved: ")
+    put_str(outPath)
+    put_str(" files=")
+    put_int(checkedFiles)
+    put_str(" bytes=")
+    put_int(rxdOutLen)
+    put_str("\n")
+    return ExitOk
+}
+
+share fn cmdCheckVerifyCache(inPath: Ptr) -> ExitCode {
+    let buf: Ptr = read_whole_file(inPath)
+    if buf == 0 {
+        put_err("FAIL: cannot read cache plate: ")
+        put_err(inPath)
+        put_err("\n")
+        return ExitIo
+    }
+    let files: i64 = verifyCachePlate(buf, io_last_len)
+    if files < 0 {
+        put_err("FAIL: invalid or tampered query cache plate\n")
+        return ExitFail
+    }
+    put_str("cache ok: ")
+    put_str(inPath)
+    put_str(" files=")
+    put_int(files)
+    put_str("\n")
+    return ExitOk
+}

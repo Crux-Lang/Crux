@@ -1,0 +1,184 @@
+summon ./body
+summon eia/contract
+
+const WasiLinearPages: i64 = 16
+const WasiFnProcExit: i64  = 1
+const WasiFnStart: i64     = 2
+const WasiUserBase: i64    = 3
+const WmBodyScratch: i64   = 65536
+
+mut fn WasmEmitter.emitFuncSig(paramCount: i64, paramType: i64, retCount: i64, retType: i64) {
+    .sb(WasmTypeFunc)
+    .suleb(paramCount)
+    for idx of 0..paramCount { .sb(paramType) }
+    .suleb(retCount)
+    for idx of 0..retCount { .sb(retType) }
+}
+
+// Emit Wasm magic/version plus Type, Import, Function, Memory, Global, and Export sections.
+mut fn WasmEmitter.emitHeaderAndMetadata() {
+    .b(0x00)
+    .b('a')
+    .b('s')
+    .b('m')
+    .b(0x01)
+    for idx of 0..3 { .b(0x00) }
+
+    .spos = 0
+    .suleb(3 + irFnCount + WasmMaxIcallArity + 1)
+    .emitFuncSig(4, WasmTypeI32, 1, WasmTypeI32)
+    .emitFuncSig(1, WasmTypeI32, 0, 0)
+    .emitFuncSig(0, 0, 0, 0)
+    for fnId of 0..irFnCount {
+        .emitFuncSig(irFnParamCount(fnId), WasmTypeI64, 1, WasmTypeI64)
+    }
+    for arity of 0..(WasmMaxIcallArity + 1) {
+        .emitFuncSig(arity, WasmTypeI64, 1, WasmTypeI64)
+    }
+    .flushSection(WasmSecType)
+
+    .spos = 0
+    .suleb(2)
+    .sname("wasi_snapshot_preview1")
+    .sname("fd_write")
+    .emitOpU(0x00, 0)
+    .sname("wasi_snapshot_preview1")
+    .sname("proc_exit")
+    .emitOpU(0x00, 1)
+    .flushSection(WasmSecImport)
+
+    .spos = 0
+    .suleb(1 + irFnCount)
+    .suleb(2)
+    for fnId of 0..irFnCount {
+        .suleb(WasiUserBase + fnId)
+    }
+    .flushSection(WasmSecFunc)
+
+    .spos = 0
+    .suleb(1)
+    .sb(WasmTypeFuncref)
+    .sb(0x00)
+    .suleb(irFnCount)
+    .flushSection(WasmSecTable)
+
+    .spos = 0
+    .suleb(1)
+    .sb(0x00)
+    .suleb(WasiLinearPages)
+    .flushSection(WasmSecMemory)
+
+    .spos = 0
+    .suleb(2)
+    .sb(WasmTypeI32)
+    .sb(0x01)
+    .emitI32Const(WmStackTop)
+    .sb(WasmEnd)
+    .sb(WasmTypeI64)
+    .sb(0x01)
+    .emitI64Const(0)
+    .sb(WasmEnd)
+    .flushSection(WasmSecGlobal)
+
+    .spos = 0
+    .suleb(2)
+    .sname("memory")
+    .emitOpU(0x02, 0)
+    .sname("_start")
+    .emitOpU(0x00, WasiFnStart)
+    .flushSection(WasmSecExport)
+
+    .spos = 0
+    .suleb(1)
+    .sb(0x00)
+    .emitI32Const(0)
+    .sb(WasmEnd)
+    .suleb(irFnCount)
+    for fnId of 0..irFnCount {
+        .suleb(WasiUserBase + fnId)
+    }
+    .flushSection(WasmSecElem)
+}
+
+mut fn WasmEmitter.emitCodeAndDataSections() {
+    let totalBodies: i64 = 1 + irFnCount
+    let bodyPtrs: Ptr = mem_alloc(totalBodies * 8)
+    let bodyLens: Ptr = mem_alloc(totalBodies * 8)
+
+    let entryParams: i64 = irFnParamCount(irEntryFn)
+    .spos = 0
+    .suleb(0)
+    for idx of 0..entryParams { .emitI64Const(0) }
+    .emitOpU(WasmCall, WasiUserBase + irEntryFn)
+    .sb(WasmI32WrapI64)
+    .emitOpU(WasmCall, WasiFnProcExit)
+    .sb(WasmEnd)
+
+    let startBuf: Ptr = mem_alloc(.spos)
+    mem_copy(startBuf, .sec, .spos)
+    set64(bodyPtrs + 0, startBuf)
+    set64(bodyLens + 0, .spos)
+
+    for fnId of 0..irFnCount {
+        let tmpBody: Ptr = mem_alloc(WmBodyScratch)
+        let bodyLen: i64 = .emitFnBody(fnId, tmpBody)
+        let exactBody: Ptr = mem_alloc(bodyLen)
+        mem_copy(exactBody, tmpBody, bodyLen)
+        set64(bodyPtrs + (1 + fnId) * 8, exactBody)
+        set64(bodyLens + (1 + fnId) * 8, bodyLen)
+    }
+
+    .spos = 0
+    .suleb(totalBodies)
+    for idx of 0..totalBodies {
+        let bodyLen: i64 = get64(bodyLens + idx * 8)
+        .suleb(bodyLen)
+        .sbytes(get64(bodyPtrs + idx * 8), bodyLen)
+    }
+    .flushSection(WasmSecCode)
+
+    .spos = 0
+    .suleb(2)
+    let roLen: i64 = if irRodataLen > 0 { irRodataLen } else { 8 }
+    .sb(0x00)
+    .emitI32Const(WmRodataBase)
+    .sb(WasmEnd)
+    .suleb(roLen)
+    if irRodataLen > 0 {
+        .sbytes(irRodataBuf, irRodataLen)
+    } else {
+        for idx of 0..8 { .sb(0) }
+    }
+
+    .sb(0x00)
+    .emitI32Const(WmDataBase)
+    .sb(WasmEnd)
+    .suleb(irGlobCount * 8)
+    for globIdx of 0..irGlobCount {
+        mut val: i64 = irGlobInitVal(globIdx)
+        if irGlobIsString(globIdx) {
+            val = WmRodataBase + val
+        }
+        for byteIdx of 0..8 {
+            .sb(ushr64(val, byteIdx * 8) & 255)
+        }
+    }
+    .flushSection(WasmSecData)
+}
+
+share fn emitWasmModule() -> WasmOutput {
+    if irEntryFn < 0 {
+        return WasmOutput { data: 0, len: 0, savedLocals: 0 }
+    }
+    mut em: WasmEmitter = wasmEmitterNew(irInstCount + 16)
+    em.emitHeaderAndMetadata()
+    em.emitCodeAndDataSections()
+
+    let eiaBlob: Ptr = emitIrContract(EIA_ISA_WASM32, 1, 0)
+    em.spos = 0
+    em.sname("eia")
+    em.sbytes(eiaBlob, eiaOutLen)
+    em.flushSection(WasmSecCustom)
+    eiaSealContainer(em.buf, em.pos)
+    return WasmOutput { data: em.buf, len: em.pos, savedLocals: em.coal.saved }
+}

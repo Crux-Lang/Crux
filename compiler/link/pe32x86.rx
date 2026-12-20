@@ -1,0 +1,219 @@
+// 32-bit Windows PE32 (`i386-windows-none`) executable linker with KERNEL32.dll IAT.
+
+summon ./pehdr
+
+const Pe32MachI386: i64  = 0x014C
+const Pe32Magic32: i64   = 0x010B
+const Pe32Base: i64      = 0x00400000
+const Pe32ExecFlag: i64  = 0x0102
+const Pe32DllChars: i64  = 0x0140
+
+share mut pe32OutLen: ByteLen = 0
+
+fn buildPe32Idata(buf: Ptr, idataRva: i64) -> i64 {
+    let iatOff: i64 = 0
+    let iltOff: i64 = 24
+    let idtOff: i64 = 48
+    let dllOff: i64 = 88
+    let hn0: i64    = 104
+    let hn1: i64    = 120
+    let hn2: i64    = 136
+    let hn3: i64    = 152
+
+    set32(buf + iatOff + 0,  idataRva + hn0)
+    set32(buf + iatOff + 4,  idataRva + hn1)
+    set32(buf + iatOff + 8,  idataRva + hn2)
+    set32(buf + iatOff + 12, idataRva + hn3)
+    mem_copy(buf + iltOff, buf + iatOff, 24)
+
+    set32(buf + idtOff + 0,  idataRva + iltOff)
+    set32(buf + idtOff + 12, idataRva + dllOff)
+    set32(buf + idtOff + 16, idataRva + iatOff)
+
+    mem_copy(buf + dllOff,  "KERNEL32.dll", 12)
+    mem_copy(buf + hn0 + 2, "ExitProcess", 11)
+    mem_copy(buf + hn1 + 2, "GetStdHandle", 12)
+    mem_copy(buf + hn2 + 2, "WriteFile", 9)
+    mem_copy(buf + hn3 + 2, "VirtualAlloc", 12)
+    return 176
+}
+
+// Emit 16-byte Win32 PE32 entry stub: call main; push eax; call [ExitProcess]; ud2.
+fn emitPe32WinStub(buf: Ptr, off: i64, mainOff: i64, iatExitVa: i64) -> i64 {
+    set8(buf + off + 0, 0xE8)
+    set32(buf + off + 1, mainOff - (off + 5))
+    set8(buf + off + 5, 0x50)
+    set16(buf + off + 6, 0x15FF)
+    set32(buf + off + 8, iatExitVa)
+    set16(buf + off + 12, 0x0B0F)
+    return 16
+}
+
+fn buildPe32Reloc(rvas: Ptr, count: i64, out: Ptr, textRva: i64) -> i64 {
+    if count <= 0 {
+        set32(out + 0, textRva)
+        set32(out + 4, 12)
+        return 12
+    }
+    for i of 1..count {
+        let key: i64 = get64(rvas + i * 8)
+        mut j: i64 = i - 1
+        while j >= 0 and get64(rvas + j * 8) > key {
+            set64(rvas + (j + 1) * 8, get64(rvas + j * 8))
+            j -= 1
+        }
+        set64(rvas + (j + 1) * 8, key)
+    }
+    mut pos: i64 = 0
+    mut idx: i64 = 0
+    while idx < count {
+        let pageRva: i64 = get64(rvas + idx * 8) & (-4096)
+        let blkStart: i64 = pos
+        set32(out + pos, pageRva)
+        pos += 8
+        mut entries: i64 = 0
+        while idx < count and (get64(rvas + idx * 8) & (-4096)) == pageRva {
+            set16(out + pos, (3 << 12) | (get64(rvas + idx * 8) & 4095))
+            pos += 2
+            entries += 1
+            idx += 1
+        }
+        if (entries & 1) != 0 {
+            set16(out + pos, 0)
+            pos += 2
+        }
+        set32(out + blkStart + 4, pos - blkStart)
+    }
+    return pos
+}
+
+// Link the current i386 machine-code buffers into a 32-bit Windows PE32 executable.
+share fn linkPe32I386() -> Ptr {
+    let eiaBlob: Ptr = emitIrContract(EIA_ISA_X64, 1, 0)
+    let eiaLen: i64  = eiaOutLen
+    let roLen: i64   = if irRodataLen > 0 { irRodataLen } else { 8 }
+    let rawText: i64 = if mcLen > 0 { mcLen } else { 16 }
+    let stubOff: i64 = (rawText + 15) & (-16)
+    let textLen: i64 = stubOff + 16
+    let dataLen: i64 = if irGlobCount > 0 { irGlobCount * 8 } else { 16 }
+
+    let hdrRaw: i64      = 1024
+    let roRva: i64       = 0x1000
+    let roRawOff: i64    = hdrRaw
+    let roRawSz: i64     = peAlign(roLen, PeFileAlign)
+
+    let textRva: i64     = peAlign(roRva + roLen, PeSectAlign)
+    let textRawOff: i64  = roRawOff + roRawSz
+    let textRawSz: i64   = peAlign(textLen, PeFileAlign)
+
+    let dataRva: i64     = peAlign(textRva + textLen, PeSectAlign)
+    let dataRawOff: i64  = textRawOff + textRawSz
+    let dataRawSz: i64   = peAlign(dataLen, PeFileAlign)
+
+    let idataRva: i64    = peAlign(dataRva + dataLen, PeSectAlign)
+    let idataBuf: Ptr    = mem_alloc(512)
+    mem_zero(idataBuf, 512)
+    let idataLen: i64    = buildPe32Idata(idataBuf, idataRva)
+    let idataRawOff: i64 = dataRawOff + dataRawSz
+    let idataRawSz: i64  = peAlign(idataLen, PeFileAlign)
+
+    let rvaList: Ptr = mem_alloc((mcRelCnt + irGlobCount + 4) * 8)
+    mut rvaCnt: i64 = 0
+    for i of 0..mcRelCnt {
+        let rec: Ptr  = mcRels + i * 24
+        let kind: i64 = get64(rec + McRlKind)
+        let off: i64  = get64(rec + McRlOff)
+        let tgt: i64  = get64(rec + McRlTgt)
+        if kind == McRelCall {
+            mcPatch4(off, (textRva + get64(mcFnOffs + tgt * 8)) - (textRva + off + 4))
+        } else {
+            let dstVa: i64 = if kind == McRelRodata { Pe32Base + roRva + tgt }
+                             else if kind == McRelData { Pe32Base + dataRva + tgt * 8 }
+                             else { Pe32Base + textRva + get64(mcFnOffs + tgt * 8) }
+            mcPatch4(off, dstVa)
+            set64(rvaList + rvaCnt * 8, textRva + off)
+            rvaCnt += 1
+        }
+    }
+    set64(rvaList + rvaCnt * 8, textRva + stubOff + 8)
+    rvaCnt += 1
+    for i of 0..irGlobCount {
+        if irGlobIsString(i) {
+            set64(rvaList + rvaCnt * 8, dataRva + i * 8)
+            rvaCnt += 1
+        }
+    }
+
+    let relocBuf: Ptr    = mem_alloc(rvaCnt * 12 + 64)
+    mem_zero(relocBuf, rvaCnt * 12 + 64)
+    let relocLen: i64    = buildPe32Reloc(rvaList, rvaCnt, relocBuf, textRva)
+    let relocRva: i64    = peAlign(idataRva + idataLen, PeSectAlign)
+    let relocRawOff: i64 = idataRawOff + idataRawSz
+    let relocRawSz: i64  = peAlign(relocLen, PeFileAlign)
+
+    let eiaRva: i64      = peAlign(relocRva + relocLen, PeSectAlign)
+    let eiaRawOff: i64   = relocRawOff + relocRawSz
+    let eiaRawSz: i64    = peAlign(eiaLen, PeFileAlign)
+    let imgSz: i64       = peAlign(eiaRva + eiaLen, PeSectAlign)
+    let total: i64       = eiaRawOff + eiaRawSz
+
+    let img: Ptr = mem_alloc(total)
+    mem_zero(img, total)
+    set16(img + 0, 0x5A4D)
+    set32(img + 0x3C, PeHdrOff)
+    set16(img + PeHdrOff + 0, 0x4550)
+    set16(img + PeHdrOff + 4, Pe32MachI386)
+    set16(img + PeHdrOff + 6, 6)
+    set16(img + PeHdrOff + 20, 224)
+    set16(img + PeHdrOff + 22, Pe32ExecFlag)
+
+    let opt: i64 = PeHdrOff + 24
+    set16(img + opt + 0, Pe32Magic32)
+    set32(img + opt + 4, textRawSz)
+    set32(img + opt + 16, textRva + stubOff)
+    set32(img + opt + 20, textRva)
+    set32(img + opt + 24, roRva)
+    set32(img + opt + 28, Pe32Base)
+    set32(img + opt + 32, PeSectAlign)
+    set32(img + opt + 36, PeFileAlign)
+    set16(img + opt + 48, 6)
+    set32(img + opt + 56, imgSz)
+    set32(img + opt + 60, hdrRaw)
+    set16(img + opt + 68, PeSubsysCon)
+    set16(img + opt + 70, Pe32DllChars)
+    set32(img + opt + 72, 0x100000)
+    set32(img + opt + 76, 0x10000)
+    set32(img + opt + 80, 0x100000)
+    set32(img + opt + 84, 0x1000)
+    set32(img + opt + 92, 16)
+
+    let dd: i64 = opt + 96
+    writeDataDir(img, dd, 1, idataRva + 48, 40)
+    writeDataDir(img, dd, 5, relocRva, relocLen)
+    writeDataDir(img, dd, 12, idataRva, 24)
+
+    let sh: i64 = opt + 224
+    writePeSection(img, sh + 0,   ".rdata", 6, roLen,    roRva,    roRawSz,    roRawOff,    PeScnRdata)
+    writePeSection(img, sh + 40,  ".text",  5, textLen,  textRva,  textRawSz,  textRawOff,  PeScnText)
+    writePeSection(img, sh + 80,  ".data",  5, dataLen,  dataRva,  dataRawSz,  dataRawOff,  PeScnData)
+    writePeSection(img, sh + 120, ".idata", 6, idataLen, idataRva, idataRawSz, idataRawOff, PeScnRdata)
+    writePeSection(img, sh + 160, ".reloc", 6, relocLen, relocRva, relocRawSz, relocRawOff, PeScnDiscard)
+    writePeSection(img, sh + 200, ".eia",   4, eiaLen,   eiaRva,   eiaRawSz,   eiaRawOff,   PeScnRdata)
+
+    if irRodataLen > 0 { mem_copy(img + roRawOff, irRodataBuf, irRodataLen) }
+    if mcLen > 0       { mem_copy(img + textRawOff, mcText, mcLen) }
+    let mainOff: i64 = if irEntryFn >= 0 { get64(mcFnOffs + irEntryFn * 8) } else { 0 }
+    emitPe32WinStub(img + textRawOff, stubOff, mainOff, Pe32Base + idataRva)
+    for i of 0..irGlobCount {
+        mut val: i64 = irGlobInitVal(i)
+        if irGlobIsString(i) { val = Pe32Base + roRva + val }
+        set64(img + dataRawOff + i * 8, val)
+    }
+    mem_copy(img + idataRawOff, idataBuf, idataLen)
+    mem_copy(img + relocRawOff, relocBuf, relocLen)
+    mem_copy(img + eiaRawOff, eiaBlob, eiaLen)
+    eiaSealContainer(img, total)
+
+    pe32OutLen = total
+    return img
+}

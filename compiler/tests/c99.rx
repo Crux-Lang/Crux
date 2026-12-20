@@ -1,0 +1,112 @@
+summon {
+    ./harness
+    opt/pipeline
+    codegen/release/driver
+    codegen/targets/c99
+    link/elf64
+    query/cache
+}
+
+fn c99LowerAndOpt(tmpl: Ptr) -> OptStats? {
+    resetDiags()
+    let src: Ptr = makeCode(tmpl)
+    registerDiagFile(0, "c99_test.rx", src, str_len(src))
+    let ts: Ptr = lexSource(0, src, str_len(src), true)
+    let tree: Ptr = parseModule(ts)
+    if hasDiagErrors() {
+        return none
+    }
+    let trees: Ptr = mem_alloc(8)
+    let fids: Ptr = mem_alloc(8)
+    set64(trees, tree)
+    set64(fids, 0)
+    if not typeCheckProgram(trees, fids, 1) {
+        return none
+    }
+    lowerProgram()
+    if verifyIrModule() != 0 {
+        return none
+    }
+    return runReleaseOptPipeline()
+}
+
+fn testOptAndC99Parity() -> i64 {
+    put_str("[C99] Inliner, TCO, ICF, and native-vs-C99 parity\n")
+
+    let buf: Ptr = mem_alloc(2048)
+    mut pos: i64 = 0
+    pos = appendText(buf, pos, "fn const_five() -> i64 $ return 5 `\n")
+    pos = appendText(buf, pos, "fn id_val(x: i64) -> i64 $ return x `\n")
+    pos = appendText(buf, pos, "fn dup_a(x: i64) -> i64 $ return x + 7 `\n")
+    pos = appendText(buf, pos, "fn dup_b(x: i64) -> i64 $ return x + 7 `\n")
+    pos = appendText(buf, pos, "fn dead_unused() -> i64 $ return 999 `\n")
+    pos = appendText(
+        buf, pos,
+        "fn tail_sum(n: i64, acc: i64) -> i64 $ if n <= 0 $ return acc `\n return tail_sum(n - 1, acc + n) `\n"
+    )
+    pos = appendText(buf, pos,
+        str_join(
+            "fn main() -> i64 $ mut acc: i64 = const_five() + id_val(3)\n mut i: i64 = 0\n",
+            str_join(
+                " while i < 4 $ acc = acc + 1\n i = i + 1 `\n let m: u64 = 11.to_u64() % 2.to_u64()\n",
+                " return acc + dup_a(1) + dup_b(1) + tail_sum(5, 0) + m.to_i64() `\n"
+            )
+        ))
+
+    let maybeStats: OptStats? = c99LowerAndOpt(buf)
+    checkTrue("release opt pipeline runs cleanly",         maybeStats != none)
+    let stats: OptStats = maybeStats ?? optStatsNew()
+    checkTrue("leaf inliner inlined >= 2 functions",       stats.inlined >= 2)
+    checkTrue("TCO detected self-tail call (>= 1)",        stats.tcoRewritten >= 1)
+    checkTrue("dead-fn GC detected dead function (>= 1)",  stats.gcFns >= 1)
+    checkTrue("ICF merged identical dup_a/dup_b (>= 1)",   stats.icfMerged >= 1)
+
+    checkTrue("native x64 release compiles", compileReleaseX64Module())
+    let x64Img: Ptr = linkElf64X64()
+    checkTrue("native x64 ELF64 writes", x64Img != 0 and write_whole_file("/tmp/c99_ddc_x64", x64Img, elfOutLen, 493))
+    let rcX64: i64 = runBinary("/tmp/c99_ddc_x64")
+    os_unlink("/tmp/c99_ddc_x64")
+    checkEq("native x64 release live result == 44", rcX64, 44)
+
+    let csrc: C99Output = emitC99Module()
+    checkTrue(
+        "C99 backend emits valid ISO C99",
+        csrc.data != 0 and bufContains(csrc.data, csrc.len, "static _Thread_local int64_t crx_err_flag")
+    )
+    checkTrue("C99 source writes cleanly", write_whole_file("/tmp/c99_ddc.c", csrc.data, csrc.len, 420))
+    let ccArgv: Ptr = mem_alloc(72)
+    set64(ccArgv + 0,  "/usr/bin/cc")
+    set64(ccArgv + 8,  "-B/usr/bin")
+    set64(ccArgv + 16, "-std=c99")
+    set64(ccArgv + 24, "-O2")
+    set64(ccArgv + 32, "/tmp/c99_ddc.c")
+    set64(ccArgv + 40, "-o")
+    set64(ccArgv + 48, "/tmp/c99_ddc_bin")
+    set64(ccArgv + 56, 0)
+    let ccRc: i64 = os_spawn_wait("/usr/bin/cc", ccArgv)
+    checkEq("host cc compiles emitted C99 cleanly", ccRc, 0)
+    let rcC99: i64 = runBinary("/tmp/c99_ddc_bin")
+    os_unlink("/tmp/c99_ddc.c")
+    os_unlink("/tmp/c99_ddc_bin")
+    checkEq("native x64 == host-cc C99 == 44", rcC99, rcX64)
+    return 0
+}
+
+fn testRxdAndEiaContract() -> i64 {
+    put_str("[EIA] Live EIA type graph contract\n")
+
+    let eiaSrc: Ptr = str_join(
+        "struct Pair $ a: i64, b: i64 `\nfn main() -> i64 $ let p = Pair $ a: 3, b: 4 `\n",
+        " return p.a + p.b `\n"
+    )
+    checkTrue("compile struct module for EIA type graph", c99LowerAndOpt(eiaSrc) != none)
+    let blob: Ptr = emitIrContract(EIA_ISA_X64, 1, 0)
+    checkTrue("EIA contract emits 2 struct fields", blob != 0 and get32(blob + 36) == 2)
+    return 0
+}
+
+share fn runC99Tests() -> i64 {
+    testOptAndC99Parity()
+    testRxdAndEiaContract()
+    return 0
+}

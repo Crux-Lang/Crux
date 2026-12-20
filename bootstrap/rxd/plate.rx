@@ -1,0 +1,319 @@
+summon ./format
+
+// Traversal stack frame layout
+const FrameTab: i64   = 0
+const FrameIdx: i64   = 8
+const FrameEnd: i64   = 16
+const FrameShape: i64 = 24
+const FrameSize: i64  = 32
+
+// Flat input record layout
+const FlatKey: i64  = 0
+const FlatKind: i64 = 8
+const FlatVal: i64  = 16
+const FlatLen: i64  = 24
+const FlatSize: i64 = 32
+
+// Monotonic arena verification cursor layout
+const CursorPos: i64    = 0
+const CursorUsed: i64   = 8
+const CursorBudget: i64 = 16
+const CursorEnd: i64    = 24
+const CursorSize: i64   = 32
+
+fn checkZeroRange(buf: Ptr, lo: i64, hi: i64) -> bool {
+    for z of lo..hi {
+        if get8(buf + z) != 0 { return false }
+    }
+    return true
+}
+
+// Validate 64-byte header fields, bounds, and padding
+fn verifyHeader(buf: RxdPlate, len: ByteLen) -> i64 {
+    if buf == 0 or len < (RxdHeaderSize + RxdTrailerSize) or (len & 63) != 0 {
+        return RxdErrHeader
+    }
+    if (buf & 7) != 0 { return RxdErrAlign }
+    if get32(buf + RxdHeadMagic) != RxdMagic { return RxdErrMagic }
+    if get16(buf + RxdHeadVersion) != RxdVersion { return RxdErrHeader }
+
+    let flags: i64 = get16(buf + RxdHeadFlags)
+    if flags != (RxdFlagLe | RxdFlagSealed | RxdFlagBlake3) { return RxdErrHeader }
+    if get64(buf + RxdHeadSize) != len { return RxdErrBounds }
+
+    let kind: i64 = get16(buf + RxdHeadRootKind)
+    let slots: i64 = get16(buf + RxdHeadRootSlots)
+    let depth: i64 = get32(buf + RxdHeadMaxDepth)
+    if depth < 1 or depth > RxdMaxDepth { return RxdErrDepth }
+    if kind != RxdKind.Shape and kind != RxdKind.Array { return RxdErrHeader }
+    if kind == RxdKind.Shape and (slots & 1) != 0 { return RxdErrHeader }
+
+    let arena: i64 = get64(buf + RxdHeadArena)
+    let trailer: i64 = get64(buf + RxdHeadTrailer)
+    let rootEnd: i64 = RxdHeaderSize + slots * RxdSlotSize
+    if arena != rxdAlign(rootEnd, 64) or trailer != len - RxdTrailerSize or arena > trailer {
+        return RxdErrBounds
+    }
+    if not checkZeroRange(buf, RxdHeadReserved, RxdHeaderSize) { return RxdErrHeader }
+    if not checkZeroRange(buf, rootEnd, arena) { return RxdErrHeader }
+    return RxdOk
+}
+
+// Verify BLAKE3 trailer digest over plate body
+fn verifySeal(buf: RxdPlate, trailer: i64) -> bool {
+    let digest: Ptr = mem_alloc(32)
+    blake3_hash(buf, trailer, digest)
+    return mem_eq(digest, buf + trailer, 32)
+}
+
+fn pushFrame(stack: Ptr, sp: i64, tab: i64, slots: i64, shape: bool) -> i64 {
+    let frame: Ptr = stack + sp * FrameSize
+    set64(frame + FrameTab, tab)
+    set64(frame + FrameIdx, 0)
+    set64(frame + FrameEnd, slots)
+    if shape { set64(frame + FrameShape, 1) } else { set64(frame + FrameShape, 0) }
+    return sp + 1
+}
+
+// Advance monotonic arena cursor and verify alignment and zero gaps
+fn advanceSpan(buf: RxdPlate, state: Ptr, off: i64, bytes: i64, align: i64) -> i64 {
+    if align > 1 and (off & (align - 1)) != 0 { return RxdErrAlign }
+    let pos: i64 = get64(state + CursorPos)
+    let end: i64 = get64(state + CursorEnd)
+    if off < pos or off > end or bytes > end - off { return RxdErrOrder }
+    if not checkZeroRange(buf, pos, off) { return RxdErrHeader }
+    let used: i64 = get64(state + CursorUsed) + bytes
+    if used > get64(state + CursorBudget) { return RxdErrBounds }
+    set64(state + CursorPos, off + bytes)
+    set64(state + CursorUsed, used)
+    return RxdOk
+}
+
+fn verifyScalar(kind: i64, off: i64, word: i64) -> i64 {
+    if off != 0 { return RxdErrHeader }
+    if kind == RxdKind.None and word != 0 { return RxdErrHeader }
+    if kind == RxdKind.Bool and word != 0 and word != 1 { return RxdErrHeader }
+    return RxdOk
+}
+
+fn verifyBytes(buf: RxdPlate, state: Ptr, kind: i64, off: i64, bytes: i64) -> i64 {
+    if bytes < 0 { return RxdErrOrder }
+    let rc: i64 = advanceSpan(buf, state, off, bytes, 1)
+    if rc != RxdOk { return rc }
+    if kind == RxdKind.Str and not rxdValidUtf8(buf + off, bytes) { return RxdErrUtf8 }
+    return RxdOk
+}
+
+fn verifyVec(buf: RxdPlate, state: Ptr, off: i64, count: i64) -> i64 {
+    if count < 0 { return RxdErrAlign }
+    return advanceSpan(buf, state, off, count * 8, 8)
+}
+
+fn verifyContainer(buf: RxdPlate, state: Ptr, stack: Ptr, spBox: Ptr, peakBox: Ptr, kind: i64, off: i64, count: i64) -> i64 {
+    let shape: bool = kind == RxdKind.Shape
+    let slots: i64 = if shape { count * 2 } else { count }
+    if count < 0 or slots > 65536 { return RxdErrBounds }
+    let rc: i64 = advanceSpan(buf, state, off, slots * RxdSlotSize, 8)
+    if rc != RxdOk { return rc }
+
+    let sp: i64 = get64(spBox)
+    if sp >= RxdMaxDepth { return RxdErrDepth }
+    let next: i64 = pushFrame(stack, sp, off, slots, shape)
+    set64(spBox, next)
+    if next > get64(peakBox) { set64(peakBox, next) }
+    return RxdOk
+}
+
+fn verifySlot(buf: RxdPlate, state: Ptr, stack: Ptr, spBox: Ptr, peakBox: Ptr, slot: Ptr, needKey: bool) -> i64 {
+    let w0: i64 = get64(slot + 0)
+    let w1: i64 = get64(slot + 8)
+    let kind: i64 = w0 & 255
+    let flags: i64 = (w0 >> 8) & 255
+    let off: i64 = ushr64(w0, 16)
+    if needKey and kind != RxdKind.Str { return RxdErrHeader }
+
+    if flags == RxdSlotFlagInline {
+        if kind != RxdKind.Str or off != 0 { return RxdErrHeader }
+        let ilen: i64 = get8(slot + 8)
+        if ilen > RxdInlineMaxLen { return RxdErrHeader }
+        if not checkZeroRange(slot, 9 + ilen, RxdSlotSize) { return RxdErrHeader }
+        if not rxdValidUtf8(slot + 9, ilen) { return RxdErrUtf8 }
+        return RxdOk
+    }
+    if flags != 0 { return RxdErrHeader }
+
+    when kind {
+        RxdKind.None | RxdKind.Bool | RxdKind.I64 | RxdKind.U64 | RxdKind.F64 => {
+            return verifyScalar(kind, off, w1)
+        }
+        RxdKind.VecI64 => {
+            return verifyVec(buf, state, off, w1)
+        }
+        RxdKind.Str | RxdKind.Blob => {
+            return verifyBytes(buf, state, kind, off, w1)
+        }
+        RxdKind.Array | RxdKind.Shape => {
+            return verifyContainer(buf, state, stack, spBox, peakBox, kind, off, w1)
+        }
+        _ => { return RxdErrHeader }
+    }
+}
+
+fn verifyTree(buf: RxdPlate, arena: i64, trailer: i64) -> i64 {
+    let stack: Ptr = mem_alloc((RxdMaxDepth + 2) * FrameSize)
+    let state: Ptr = mem_alloc(CursorSize)
+    let spBox: Ptr = mem_alloc(8)
+    let peakBox: Ptr = mem_alloc(8)
+
+    set64(state + CursorPos, arena)
+    set64(state + CursorUsed, 0)
+    set64(state + CursorBudget, trailer - arena)
+    set64(state + CursorEnd, trailer)
+
+    let rootShape: bool = get16(buf + RxdHeadRootKind) == RxdKind.Shape
+    let sp0: i64 = pushFrame(stack, 0, RxdHeaderSize, get16(buf + RxdHeadRootSlots), rootShape)
+    set64(spBox, sp0)
+    set64(peakBox, 1)
+
+    while get64(spBox) > 0 {
+        let sp: i64 = get64(spBox)
+        let frame: Ptr = stack + (sp - 1) * FrameSize
+        let idx: i64 = get64(frame + FrameIdx)
+        if idx >= get64(frame + FrameEnd) {
+            set64(spBox, sp - 1)
+            continue
+        }
+        set64(frame + FrameIdx, idx + 1)
+
+        let slot: Ptr = buf + get64(frame + FrameTab) + idx * RxdSlotSize
+        let needKey: bool = get64(frame + FrameShape) != 0 and (idx & 1) == 0
+        let rc: i64 = verifySlot(buf, state, stack, spBox, peakBox, slot, needKey)
+        if rc != RxdOk { return rc }
+    }
+
+    if get64(peakBox) > get32(buf + RxdHeadMaxDepth) { return RxdErrDepth }
+    if not checkZeroRange(buf, get64(state + CursorPos), trailer) { return RxdErrHeader }
+    return RxdOk
+}
+
+// Verify plate header, BLAKE3 seal, and full slot tree
+share fn verifyPlate(buf: RxdPlate, len: ByteLen) -> i64 {
+    let hrc: i64 = verifyHeader(buf, len)
+    if hrc != RxdOk { return hrc }
+
+    let arena: i64 = get64(buf + RxdHeadArena)
+    let trailer: i64 = get64(buf + RxdHeadTrailer)
+    with extent scratch(cap: 8192) {
+        let prev: Extent = extent_push_active(scratch)
+        after { extent_pop_active(prev) }
+
+        if not verifySeal(buf, trailer) { return RxdErrHash }
+        return verifyTree(buf, arena, trailer)
+    }
+    return RxdOk
+}
+
+share fn writePlateHeader(plate: RxdPlate, size: ByteLen, slots: i64, depth: i64, schema: Ptr, arena: i64, trailer: i64) -> i64 {
+    set32(plate + RxdHeadMagic, RxdMagic)
+    set16(plate + RxdHeadVersion, RxdVersion)
+    set16(plate + RxdHeadFlags, RxdFlagLe | RxdFlagSealed | RxdFlagBlake3)
+    set64(plate + RxdHeadSize, size)
+    set16(plate + RxdHeadRootKind, RxdKind.Shape)
+    set16(plate + RxdHeadRootSlots, slots)
+    set32(plate + RxdHeadMaxDepth, depth)
+    if schema != 0 { set64(plate + RxdHeadSchema, get64(schema)) }
+    set64(plate + RxdHeadArena, arena)
+    set64(plate + RxdHeadTrailer, trailer)
+    return 0
+}
+
+fn measureFlatArena(recs: Ptr, count: i64, start: i64) -> i64 {
+    mut end: i64 = start
+    for i of 0..count {
+        let rec: Ptr = recs + i * FlatSize
+        let key: Ptr = get64(rec + FlatKey)
+        let klen: ByteLen = str_len(key)
+        if not rxdValidUtf8(key, klen) { return -1 }
+        if klen > RxdInlineMaxLen { end += klen }
+
+        let kind: i64 = get64(rec + FlatKind)
+        if kind == RxdKind.Array or kind == RxdKind.Shape { return -1 }
+        if kind == RxdKind.Str {
+            let len: ByteLen = get64(rec + FlatLen)
+            if len < 0 or not rxdValidUtf8(get64(rec + FlatVal), len) { return -1 }
+            if len > RxdInlineMaxLen { end += len }
+        } else if kind == RxdKind.Blob {
+            let len: ByteLen = get64(rec + FlatLen)
+            if len < 0 { return -1 }
+            end += len
+        } else if kind == RxdKind.VecI64 {
+            let cnt: i64 = get64(rec + FlatLen)
+            if cnt < 0 { return -1 }
+            end = rxdAlign(end, 8) + cnt * 8
+        }
+    }
+    return end
+}
+
+fn emitFlatRecord(plate: RxdPlate, pos: i64, rec: Ptr, idx: i64) -> i64 {
+    let key: Ptr = get64(rec + FlatKey)
+    let klen: ByteLen = str_len(key)
+    let kind: i64 = get64(rec + FlatKind)
+    let val: i64 = get64(rec + FlatVal)
+    let len: ByteLen = get64(rec + FlatLen)
+    let pair: Ptr = plate + RxdHeaderSize + idx * RxdPairSize
+
+    mut cur: i64 = pos
+    if klen <= RxdInlineMaxLen {
+        storeInlineStr(pair, key, klen)
+    } else {
+        mem_copy(plate + cur, key, klen)
+        storeSlot(pair, RxdKind.Str, 0, cur, klen)
+        cur += klen
+    }
+
+    if kind == RxdKind.Str and len <= RxdInlineMaxLen {
+        storeInlineStr(pair + RxdSlotSize, val, len)
+        return cur
+    }
+    if kind == RxdKind.Str or kind == RxdKind.Blob {
+        if len > 0 { mem_copy(plate + cur, val, len) }
+        storeSlot(pair + RxdSlotSize, kind, 0, cur, len)
+        return cur + len
+    }
+    if kind == RxdKind.VecI64 {
+        cur = rxdAlign(cur, 8)
+        if len > 0 { mem_copy(plate + cur, val, len * 8) }
+        storeSlot(pair + RxdSlotSize, kind, 0, cur, len)
+        return cur + len * 8
+    }
+    storeSlot(pair + RxdSlotSize, kind, 0, 0, val)
+    return cur
+}
+
+// Build and BLAKE3-seal a flat key-value plate
+share fn buildFlatPlate(recs: Ptr, count: i64, schema: Ptr) -> RxdPlate {
+    rxdOutLen = 0
+    if count <= 0 or count > 32767 { return 0 }
+
+    let slots: i64 = count * 2
+    let arena: i64 = rxdAlign(RxdHeaderSize + slots * RxdSlotSize, 64)
+    let end: i64 = measureFlatArena(recs, count, arena)
+    if end < 0 { return 0 }
+
+    let trailer: i64 = rxdAlign(end, 64)
+    let size: ByteLen = trailer + RxdTrailerSize
+    let plate: RxdPlate = mem_alloc(size)
+    mem_zero(plate, size)
+
+    writePlateHeader(plate, size, slots, 1, schema, arena, trailer)
+    mut pos: i64 = arena
+    for i of 0..count {
+        pos = emitFlatRecord(plate, pos, recs + i * FlatSize, i)
+    }
+
+    blake3_hash(plate, trailer, plate + trailer)
+    if schema != 0 { mem_copy(plate + trailer + 32, schema, 32) }
+    rxdOutLen = size
+    return plate
+}

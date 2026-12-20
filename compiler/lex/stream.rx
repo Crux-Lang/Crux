@@ -1,0 +1,216 @@
+// Token stream storage using 1-based SoA handle pools and geometric per-stream growth.
+//
+// Invariant: Handle metadata columns live in `root_ext_desc` so LSP scratch-extent resets
+// never leave dangling table pointers, while each stream's token arrays allocate in the
+// caller's active extent and double on overflow without silently dropping tokens.
+
+summon {
+    ./tables
+    ./intern
+    ./scan
+    core/softfloat
+    diag/text
+}
+
+share const MaxInterpDepth: i64 = 16
+share const WideLitBytes: i64   = 128
+
+const InitStreamPoolCap: i64 = 64
+const InitWideLitCap: i64    = 256
+
+mut stFiles: Ptr       = 0
+mut stCounts: Ptr      = 0
+mut stCaps: Ptr        = 0
+mut stKinds: Ptr       = 0
+mut stFlags: Ptr       = 0
+mut stOffs: Ptr        = 0
+mut stLens: Ptr        = 0
+mut stVals: Ptr        = 0
+mut stUnits: Ptr       = 0
+mut streamPoolCap: i64 = 0
+mut streamPoolCount: i64 = 1
+
+share mut lexWidePool: Ptr  = 0
+mut lexWideCap: i64         = 0
+share mut lexWideCount: i64 = 0
+
+share mut lexFile: i64         = 0
+share mut lexSrc: Ptr          = 0
+share mut lexLen: ByteLen      = 0
+share mut lexPos: i64          = 0
+share mut lexNlBefore: bool    = false
+share mut lexAllowInterp: bool = true
+
+share mut lexStream: Ptr       = 0
+share mut lexInterpSp: i64     = 0
+share mut lexInterpBraces: Ptr = 0
+
+fn growStreamCol(oldBuf: Ptr, count: i64, nextCap: i64) -> Ptr {
+    let nextBuf: Ptr = mem_alloc(nextCap * 8)
+    if oldBuf != 0 and count > 0 { mem_copy(nextBuf, oldBuf, count * 8) }
+    return nextBuf
+}
+
+fn ensureStreamPoolCap(needed: i64) {
+    if stFiles != 0 and needed < streamPoolCap { return }
+    let prevExt: Extent = if root_ext_desc != 0 { extent_push_active(root_ext_desc) } else { 0 }
+    mut nextCap: i64 = if streamPoolCap > 0 { streamPoolCap } else { InitStreamPoolCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    stFiles  = growStreamCol(stFiles, streamPoolCount, nextCap)
+    stCounts = growStreamCol(stCounts, streamPoolCount, nextCap)
+    stCaps   = growStreamCol(stCaps, streamPoolCount, nextCap)
+    stKinds  = growStreamCol(stKinds, streamPoolCount, nextCap)
+    stFlags  = growStreamCol(stFlags, streamPoolCount, nextCap)
+    stOffs   = growStreamCol(stOffs, streamPoolCount, nextCap)
+    stLens   = growStreamCol(stLens, streamPoolCount, nextCap)
+    stVals   = growStreamCol(stVals, streamPoolCount, nextCap)
+    stUnits  = growStreamCol(stUnits, streamPoolCount, nextCap)
+    streamPoolCap = nextCap
+    if prevExt != 0 { extent_pop_active(prevExt) }
+}
+
+// Reuse permanent handle slots after an LSP scratch-extent reset.
+share fn resetStreamPool() {
+    ensureStreamPoolCap(1)
+    streamPoolCount = 1
+}
+
+// Stream header and per-token field accessors
+share fn streamCount(ts: Ptr) -> i64 {
+    if ts <= 0 or ts >= streamPoolCount { return 0 }
+    return get64(stCounts + ts * 8)
+}
+
+share fn streamFile(ts: Ptr) -> i64 {
+    if ts <= 0 or ts >= streamPoolCount { return 0 }
+    return get64(stFiles + ts * 8)
+}
+
+share fn streamKind(ts: Ptr, idx: TokenId) -> i64 {
+    if ts <= 0 or ts >= streamPoolCount or idx < 0 or idx >= get64(stCounts + ts * 8) { return TokEof }
+    return get8(get64(stKinds + ts * 8) + idx)
+}
+
+share fn streamFlags(ts: Ptr, idx: TokenId) -> i64 {
+    if ts <= 0 or ts >= streamPoolCount or idx < 0 or idx >= get64(stCounts + ts * 8) { return 0 }
+    return get8(get64(stFlags + ts * 8) + idx)
+}
+
+share fn streamHasNewline(ts: Ptr, idx: TokenId) -> bool {
+    return (streamFlags(ts, idx) & TokFlagNewline) != 0
+}
+
+share fn streamOffset(ts: Ptr, idx: TokenId) -> i64 {
+    if ts <= 0 or ts >= streamPoolCount or idx < 0 or idx >= get64(stCounts + ts * 8) { return 0 }
+    return get32(get64(stOffs + ts * 8) + idx * 4)
+}
+
+share fn streamLen(ts: Ptr, idx: TokenId) -> i64 {
+    if ts <= 0 or ts >= streamPoolCount or idx < 0 or idx >= get64(stCounts + ts * 8) { return 1 }
+    return get32(get64(stLens + ts * 8) + idx * 4)
+}
+
+share fn streamVal(ts: Ptr, idx: TokenId) -> i64 {
+    if ts <= 0 or ts >= streamPoolCount or idx < 0 or idx >= get64(stCounts + ts * 8) { return 0 }
+    return get64(get64(stVals + ts * 8) + idx * 8)
+}
+
+share fn streamUnit(ts: Ptr, idx: TokenId) -> i64 {
+    if ts <= 0 or ts >= streamPoolCount or idx < 0 or idx >= get64(stCounts + ts * 8) { return UnitNone }
+    return get8(get64(stUnits + ts * 8) + idx)
+}
+
+share fn streamSpan(ts: Ptr, idx: TokenId) -> Span64 {
+    return packSpan(streamFile(ts), streamOffset(ts, idx), streamLen(ts, idx))
+}
+
+share fn lexWidePtr(idx: i64) -> Ptr {
+    if lexWidePool == 0 or idx < 0 or idx >= lexWideCount { return 0 }
+    return lexWidePool + idx * WideLitBytes
+}
+
+share fn pushWideLit(limbs: Ptr) -> i64 {
+    if lexWidePool == 0 or lexWideCount >= lexWideCap {
+        let prevExt: Extent = if root_ext_desc != 0 { extent_push_active(root_ext_desc) } else { 0 }
+        mut nextCap: i64 = if lexWideCap > 0 { lexWideCap * 2 } else { InitWideLitCap }
+        while nextCap <= lexWideCount { nextCap = nextCap * 2 }
+        let nextPool: Ptr = mem_alloc(nextCap * WideLitBytes)
+        if lexWidePool != 0 and lexWideCount > 0 {
+            mem_copy(nextPool, lexWidePool, lexWideCount * WideLitBytes)
+        }
+        lexWidePool = nextPool
+        lexWideCap  = nextCap
+        if prevExt != 0 { extent_pop_active(prevExt) }
+    }
+    let idx: i64 = lexWideCount
+    lexWideCount += 1
+    mem_copy(lexWidePool + idx * WideLitBytes, limbs, WideLitBytes)
+    return idx
+}
+
+fn growStreamTokens(ts: Ptr, needed: i64) {
+    let count: i64 = get64(stCounts + ts * 8)
+    mut nextCap: i64 = get64(stCaps + ts * 8)
+    if nextCap < 256 { nextCap = 256 }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+
+    let nextKinds: Ptr = mem_alloc(nextCap)
+    let nextFlags: Ptr = mem_alloc(nextCap)
+    let nextOffs: Ptr  = mem_alloc(nextCap * 4)
+    let nextLens: Ptr  = mem_alloc(nextCap * 4)
+    let nextVals: Ptr  = mem_alloc(nextCap * 8)
+    let nextUnits: Ptr = mem_alloc(nextCap)
+    if count > 0 {
+        mem_copy(nextKinds, get64(stKinds + ts * 8), count)
+        mem_copy(nextFlags, get64(stFlags + ts * 8), count)
+        mem_copy(nextOffs, get64(stOffs + ts * 8), count * 4)
+        mem_copy(nextLens, get64(stLens + ts * 8), count * 4)
+        mem_copy(nextVals, get64(stVals + ts * 8), count * 8)
+        mem_copy(nextUnits, get64(stUnits + ts * 8), count)
+    }
+    set64(stCaps + ts * 8, nextCap)
+    set64(stKinds + ts * 8, nextKinds)
+    set64(stFlags + ts * 8, nextFlags)
+    set64(stOffs + ts * 8, nextOffs)
+    set64(stLens + ts * 8, nextLens)
+    set64(stVals + ts * 8, nextVals)
+    set64(stUnits + ts * 8, nextUnits)
+}
+
+share fn pushTok(kind: i64, flags: i64, off: i64, len: i64, val: i64, unit: i64) -> i64 {
+    let ts: Ptr = lexStream
+    let idx: i64 = get64(stCounts + ts * 8)
+    if idx >= get64(stCaps + ts * 8) { growStreamTokens(ts, idx) }
+    mut tokFlags: i64 = flags
+    if lexNlBefore {
+        tokFlags |= TokFlagNewline
+        lexNlBefore = false
+    }
+    set8(get64(stKinds + ts * 8) + idx, kind)
+    set8(get64(stFlags + ts * 8) + idx, tokFlags)
+    set32(get64(stOffs + ts * 8) + idx * 4, off)
+    set32(get64(stLens + ts * 8) + idx * 4, len)
+    set64(get64(stVals + ts * 8) + idx * 8, val)
+    set8(get64(stUnits + ts * 8) + idx, unit)
+    set64(stCounts + ts * 8, idx + 1)
+    return idx
+}
+
+share fn allocTokenStream(file: FileId, sourceLen: ByteLen) -> Ptr {
+    ensureStreamPoolCap(streamPoolCount)
+    let ts: Ptr = streamPoolCount
+    streamPoolCount += 1
+
+    mut cap: i64 = sourceLen + 64
+    if cap < 256 { cap = 256 }
+    set64(stFiles + ts * 8, file)
+    set64(stCounts + ts * 8, 0)
+    set64(stCaps + ts * 8, cap)
+    set64(stKinds + ts * 8, mem_alloc(cap))
+    set64(stFlags + ts * 8, mem_alloc(cap))
+    set64(stOffs + ts * 8, mem_alloc(cap * 4))
+    set64(stLens + ts * 8, mem_alloc(cap * 4))
+    set64(stVals + ts * 8, mem_alloc(cap * 8))
+    set64(stUnits + ts * 8, mem_alloc(cap))
+    return ts
+}

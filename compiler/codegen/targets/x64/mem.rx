@@ -1,0 +1,113 @@
+summon ./buf
+
+share fn x64Push(reg: RegId) {
+    if reg >= 8 {
+        mcEmit1(0x41)
+    }
+    mcEmit1(0x50 + (reg & 7))
+}
+
+share fn x64Pop(reg: RegId) {
+    if reg >= 8 {
+        mcEmit1(0x41)
+    }
+    mcEmit1(0x58 + (reg & 7))
+}
+
+share fn x64MovRr(dst: RegId, src: RegId) {
+    x64Rex(1, src, 0, dst)
+    mcEmit1(0x89)
+    x64Modrm(3, src, dst)
+}
+
+share fn x64MovRi64(dst: RegId, imm: i64) {
+    if imm == 0 {
+        if dst >= 8 {
+            x64Rex(0, dst, 0, dst)
+        }
+        mcEmit1(0x31)
+        x64Modrm(3, dst, dst)
+        return
+    }
+    x64Rex(1, 0, 0, dst)
+    mcEmit1(0xB8 + (dst & 7))
+    mcEmit8(imm)
+}
+
+fn x64EmitRbpDisp(reg: RegId, disp: i64) {
+    if disp >= -128 and disp <= 127 {
+        x64Modrm(1, reg, X64Rbp)
+        mcEmit1(disp & 255)
+        return
+    }
+    x64Modrm(2, reg, X64Rbp)
+    mcEmit4(disp)
+}
+
+share fn x64Load64Rbp(dst: RegId, disp: i64) {
+    x64Rex(1, dst, 0, X64Rbp)
+    mcEmit1(0x8B)
+    x64EmitRbpDisp(dst, disp)
+}
+
+share fn x64Store64Rbp(disp: i64, src: RegId) {
+    x64Rex(1, src, 0, X64Rbp)
+    mcEmit1(0x89)
+    x64EmitRbpDisp(src, disp)
+}
+
+share fn x64LeaRbp(dst: RegId, disp: i64) {
+    x64Rex(1, dst, 0, X64Rbp)
+    mcEmit1(0x8D)
+    x64EmitRbpDisp(dst, disp)
+}
+
+share fn x64LeaRip(dst: RegId) -> i64 {
+    x64Rex(1, dst, 0, 0)
+    mcEmit1(0x8D)
+    x64Modrm(0, dst, 5)
+    let patchOff: i64 = mcLen
+    mcEmit4(0)
+    return patchOff
+}
+
+share fn x64Load64Mem(dst: RegId, base: RegId) {
+    x64Rex(1, dst, 0, base)
+    mcEmit1(0x8B)
+    x64EmitRmIndirect(dst, base)
+}
+
+share fn x64Store64Mem(base: RegId, src: RegId) {
+    x64Rex(1, src, 0, base)
+    mcEmit1(0x89)
+    x64EmitRmIndirect(src, base)
+}
+
+share fn x64Load32Mem(dst: RegId, base: RegId) {
+    if dst >= 8 or base >= 8 {
+        x64Rex(0, dst, 0, base)
+    }
+    mcEmit1(0x8B)
+    x64EmitRmIndirect(dst, base)
+}
+
+share fn x64Store32Mem(base: RegId, src: RegId) {
+    if src >= 8 or base >= 8 {
+        x64Rex(0, src, 0, base)
+    }
+    mcEmit1(0x89)
+    x64EmitRmIndirect(src, base)
+}
+
+share fn x64Load8zMem(dst: RegId, base: RegId) {
+    x64Rex(1, dst, 0, base)
+    mcEmit1(0x0F)
+    mcEmit1(0xB6)
+    x64EmitRmIndirect(dst, base)
+}
+
+share fn x64Store8Mem(base: RegId, src: RegId) {
+    x64Rex(0, src, 0, base)
+    mcEmit1(0x88)
+    x64EmitRmIndirect(src, base)
+}

@@ -1,0 +1,119 @@
+summon {
+    ./harness
+    ssa/lower/module
+    ssa/verify
+    link/elf64
+}
+
+// Compile a test template with the dev x86-64 backend, verify ELF64, run it, and return exit code.
+fn devCompileAndRun(tmpl: Ptr, binPath: Ptr) -> i64 {
+    resetDiags()
+    let src: Ptr = makeCode(tmpl)
+    registerDiagFile(0, "dev_test.rx", src, str_len(src))
+    let ts: Ptr = lexSource(0, src, str_len(src), true)
+    let tree: Ptr = parseModule(ts)
+    if hasDiagErrors() {
+        return -1001
+    }
+    let trees: Ptr = mem_alloc(8)
+    let fids: Ptr = mem_alloc(8)
+    set64(trees, tree)
+    set64(fids, 0)
+    if not typeCheckProgram(trees, fids, 1) {
+        return -1002
+    }
+    lowerProgram()
+    if verifyIrModule() != 0 {
+        return -1003
+    }
+    if not compileDevX64Module() {
+        return -1004
+    }
+    let img: Ptr = linkElf64X64()
+    if img == 0 {
+        return -1005
+    }
+    if w128VerifyElfBuf(img, elfOutLen) != W128_OK {
+        return -1006
+    }
+    if eiaVerifyContainer(img, elfOutLen) != EIA_OK {
+        return -1007
+    }
+    if not write_whole_file(binPath, img, elfOutLen, 493) {
+        return -1008
+    }
+    let rc: i64 = runBinary(binPath)
+    os_unlink(binPath)
+    return rc
+}
+
+share fn runDevTests() -> i64 {
+    put_str("[Dev] Native x86-64 ELF64 execution and W128/EIA verification\n")
+
+    let b1: Ptr = mem_alloc(1024)
+    mut l1: i64 = 0
+    l1 = appendText(b1, l1, "struct Acc $ val: i64, step: i64 `\n")
+    l1 = appendText(b1, l1, "mut fn Acc.bump(val: i64) $ .val = .val + val + step `\n")
+    l1 = appendText(b1, l1, "fn Acc.get() -> i64 $ return val `\n")
+    l1 = appendText(
+        b1, l1,
+        "fn sum8(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64 $ return a+b+c+d+e+f+g+h `\n"
+    )
+    l1 = appendText(b1, l1, "bake fn fib(n: i64) -> i64 $ if n <= 1 $ return n `\n return fib(n - 1) + fib(n - 2) `\n")
+    l1 = appendText(b1, l1, "const F10: i64 = fib(10)\n")
+    l1 = appendText(b1, l1,
+        str_join(
+            "fn main() -> i64 $ mut a = Acc $ val: 10, step: 3 `\n a.bump(7)\n",
+            " let s: i64 = sum8(1, 2, 3, 4, 5, 6, 7, 8)\n return a.get() + s + F10 `\n"
+        ))
+    checkEq("dev x64 struct+method+8arg+bake == 111", devCompileAndRun(b1, "/tmp/dev_t1_x64"), 111)
+
+    let b2: Ptr = mem_alloc(1024)
+    mut l2: i64 = 0
+    l2 = appendText(b2, l2, "enum Op $ Add, Sub, Mul `\n")
+    l2 = appendText(
+        b2, l2,
+        "fn apply(op: Op, x: i64) -> i64 $ return when op $ Op.Add => x + 5, Op.Sub => x - 2, Op.Mul => x * 3 ` `\n"
+    )
+    l2 = appendText(
+        b2, l2, "fn bucket(n: i64) -> i64 $ return when n $ 1 | 2 => 10, 10..=20 => 20, k if k > 50 => 30, _ => 1 ` `\n"
+    )
+    l2 = appendText(b2, l2,
+        str_join(
+            "fn main() -> i64 $ let arr = [10, 20, 30]\n mut sum: i64 = 0\n",
+            str_join(
+                " for v of arr $ sum += v `\n",
+                " return sum + arr[1] + apply(Op.Mul, 4) + bucket(15) + bucket(2) `\n"
+            )
+        ))
+    checkEq("dev x64 enum+when+slice+for == 122", devCompileAndRun(b2, "/tmp/dev_t2_x64"), 122)
+
+    let b3: Ptr = mem_alloc(1024)
+    mut l3: i64 = 0
+    l3 = appendText(b3, l3, "mut log_cnt: i64 = 0\n")
+    l3 = appendText(b3, l3,
+        str_join(
+            "fn checked_div(a: i64, b: i64) -> i64 ! i64 $ after $ log_cnt += 1 `\n",
+            " after fail $ log_cnt += 10 `\n ensure b != 0 else $ fail 7 `\n return a / b `\n"
+        ))
+    l3 = appendText(b3, l3, "fn prop(x: i64) -> i64 ! i64 $ let q: i64 = checked_div(40, x)?\n return q + 1 `\n")
+    l3 = appendText(b3, l3,
+        str_join(
+            "fn main() -> i64 $ let o1: i64? = some(12)\n let o2: i64? = none\n",
+            " let v1: i64 = o1 ?? 99\n let v2: i64 = o2 ?? 8\n"
+        ))
+    l3 = appendText(b3, l3, "  let ok1: i64 = prop(4) catch 0\n  let bad1: i64 = prop(0) catch err $ err + 3 `\n")
+    l3 = appendText(
+        b3, l3,
+        "  let s: secret i64 = ct_select(true, 15, 99)\n  return v1 + v2 + ok1 + bad1 + log_cnt + release_secret(s) `\n"
+    )
+    checkEq("dev x64 opt+fallible+after_fail+ct_select == 68", devCompileAndRun(b3, "/tmp/dev_t3_x64"), 68)
+
+    let floatSrc: Ptr =
+        str_join(
+            "fn main() -> i64 $ let a: f64 = 1.5\n let b: f64 = 2.5\n",
+            " let c: f64 = (a + b) * 10.0 + 3.0\n if c == 43.0 $ return c.to_i64() `\n return 0 `\n"
+        )
+    checkEq("dev x64 SSE2 f64 arithmetic == 43", devCompileAndRun(floatSrc, "/tmp/dev_t4_x64"), 43)
+    return 0
+}

@@ -1,0 +1,27 @@
+// Crux Zero-Libc Runtime Manifest (RXD v1)
+
+pkg: {
+    name: "@crux/rt"
+    version: "0.1.0"
+    edition: "2026"
+    license: "MIT"
+}
+
+limits: {
+    foreign_files: 0
+}
+
+modules: [
+    "os/csl.rx"
+    "os/linux.rx"
+    "mem/arena.rx"
+    "mem/slab.rx"
+    "mem/slots.rx"
+    "fault/guard.rx"
+    "channel.rx"
+    "sched/steal.rx"
+    "sched/pool.rx"
+    "timer.rx"
+    "ring.rx"
+    "sim.rx"
+]

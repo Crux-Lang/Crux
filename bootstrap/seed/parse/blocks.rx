@@ -1,0 +1,161 @@
+summon ./sugar
+
+share fn compoundOp(kind: i64) -> i64 {
+    when kind {
+        Tok.PlusEq    => { return Tok.Plus }
+        Tok.MinusEq   => { return Tok.Minus }
+        Tok.StarEq    => { return Tok.Star }
+        Tok.SlashEq   => { return Tok.Slash }
+        Tok.PercentEq => { return Tok.Percent }
+        Tok.AmpEq     => { return Tok.Amp }
+        Tok.PipeEq    => { return Tok.Pipe }
+        Tok.CaretEq   => { return Tok.Caret }
+        Tok.ShlEq     => { return Tok.Shl }
+        Tok.ShrEq     => { return Tok.Shr }
+        _             => { return 0 }
+    }
+}
+
+share fn wrapAfterDownTo(baseCount: i64, finalStmt: AstNode) -> AstNode {
+    if parseAfterCount <= baseCount { return finalStmt }
+    mut head: AstNode = 0
+    mut tail: AstNode = 0
+    mut idx: i64 = parseAfterCount - 1
+    while idx >= baseCount {
+        let copy: AstNode = cloneNode(get64(parseAfterBuf + idx * 8))
+        if head == 0 { head = copy } else { astSet(tail, AstNext, copy) }
+        tail = copy
+        idx -= 1
+    }
+    if finalStmt != 0 {
+        if head == 0 { head = finalStmt } else { astSet(tail, AstNext, finalStmt) }
+    }
+    return makeBlock(head)
+}
+
+share fn parseReturnStmt() -> AstNode {
+    mut expr: AstNode = 0
+    let next: i64 = peekTok()
+    if next != Tok.RBrace and next != Tok.Semi and next != Tok.Eof {
+        expr = parseExpr()
+    }
+    matchTok(Tok.Semi)
+
+    if parseAfterCount > 0 {
+        mut head: AstNode = 0
+        mut tail: AstNode = 0
+        mut retVal: AstNode = 0
+        if expr != 0 {
+            let rname: Ptr = freshTempName()
+            let rlen: ByteLen = freshLen
+            head = makeLet(rname, rlen, parseRetType, expr)
+            tail = head
+            retVal = makeVar(rname, rlen)
+        }
+        mut idx: i64 = parseAfterCount - 1
+        while idx >= 0 {
+            let copy: AstNode = cloneNode(get64(parseAfterBuf + idx * 8))
+            if head == 0 { head = copy } else { astSet(tail, AstNext, copy) }
+            tail = copy
+            idx -= 1
+        }
+        let ret: AstNode = astNew(Ast.Ret)
+        astSet(ret, AstA, retVal)
+        if head == 0 { head = ret } else { astSet(tail, AstNext, ret) }
+        return makeBlock(head)
+    }
+
+    let ret: AstNode = astNew(Ast.Ret)
+    astSet(ret, AstA, expr)
+    return ret
+}
+
+share fn parseIfStmt() -> AstNode {
+    let cond: AstNode = parseExpr()
+    let pre: AstNode = wrapPre(0)
+    let yes: AstNode = parseBlock()
+    mut alt: AstNode = 0
+    if matchTok(Tok.Else) {
+        if peekTok() == Tok.If { alt = wrapStmtBlock(parseStmt()) }
+        else { alt = parseBlock() }
+    }
+    return appendStmt(pre, makeIf(cond, yes, alt))
+}
+
+share fn parseWhileStmt() -> AstNode {
+    let cond: AstNode = parseExpr()
+    let pre: AstNode = wrapPre(0)
+    if parseLoopDepth >= 64 {
+        parseFail("E-CAP-001", 70, curSpan(), 1, "loop nesting exceeds 64 levels", 0, 0, 0)
+        return 0
+    }
+    set64(parseLoopAfter + parseLoopDepth * 8, parseAfterCount)
+    parseLoopDepth += 1
+    let body: AstNode = parseBlock()
+    parseLoopDepth -= 1
+
+    let node: AstNode = astNew(Ast.While)
+    if pre != 0 {
+        let ifBrk: AstNode = makeIf(makeUnary(Tok.Not, cond), makeBlock(astNew(Ast.Break)), 0)
+        astSet(ifBrk, AstNext, body)
+        astSet(node, AstA, makeInt(1))
+        astSet(node, AstB, makeBlock(appendStmt(pre, ifBrk)))
+    } else {
+        astSet(node, AstA, cond)
+        astSet(node, AstB, body)
+    }
+    return node
+}
+
+// Build syscall(write, stderr, strNode, len) statement
+fn makeWriteStderr(strNode: AstNode, len: i64) -> AstNode {
+    let a0: AstNode = makeInt(1)
+    let a1: AstNode = makeInt(2)
+    let a3: AstNode = makeInt(len)
+    astSet(a0, AstNext, a1)
+    astSet(a1, AstNext, strNode)
+    astSet(strNode, AstNext, a3)
+    return makeExprStmt(makeCall("syscall", a0, 4))
+}
+
+share fn parsePanicStmt() -> AstNode {
+    mut arg: AstNode = 0
+    if matchTok(Tok.LParen) {
+        arg = parseExpr()
+        expectTok(Tok.RParen)
+    } else {
+        arg = parseExpr()
+    }
+    matchTok(Tok.Semi)
+
+    mut msgHead: AstNode = 0
+    mut msgTail: AstNode = 0
+    if arg != 0 and astGet(arg, AstKind) == Ast.Str {
+        let w1: AstNode = makeWriteStderr(arg, astGet(arg, AstNameLen))
+        let nl: AstNode = astNew(Ast.Str)
+        astSet(nl, AstName, "\n")
+        astSet(nl, AstNameLen, 1)
+        let w2: AstNode = makeWriteStderr(nl, 1)
+        astSet(w1, AstNext, w2)
+        msgHead = w1
+        msgTail = w2
+    } else {
+        msgHead = makeExprStmt(makeCall("say", arg, 1))
+        msgTail = msgHead
+    }
+
+    let e0: AstNode = makeInt(231)
+    astSet(e0, AstNext, makeInt(101))
+    let sExit: AstNode = makeExprStmt(makeCall("syscall", e0, 2))
+    let zn: Ptr = freshTempName()
+    let zl: ByteLen = freshLen
+    let sZero: AstNode = makeLet(zn, zl, TyI64, makeInt(0))
+    let divTrap: AstNode = makeExprStmt(makeBin(Tok.Slash, makeInt(1), makeVar(zn, zl)))
+    let nullTrap: AstNode = makeExprStmt(makeCall("load64", makeVar(zn, zl), 1))
+
+    astSet(msgTail, AstNext, sExit)
+    astSet(sExit, AstNext, sZero)
+    astSet(sZero, AstNext, divTrap)
+    astSet(divTrap, AstNext, nullTrap)
+    return makeBlock(msgHead)
+}

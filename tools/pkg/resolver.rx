@@ -1,0 +1,402 @@
+// Dependency graph solver supporting Minimal Version Selection (MVS) and Upgrade modes.
+
+summon ./semver
+
+share enum ResMode { Mvs, Upgrade }
+share enum ResStatus { Ok, Cycle, Conflict }
+
+const ResInitCap: i64 = 64
+
+share struct Resolver {
+    relPkg:     Ptr,
+    relVer:     Ptr,
+    relMaj:     Ptr,
+    relMin:     Ptr,
+    relPat:     Ptr,
+    relHasPre:  Ptr,
+    relPrePtr:  Ptr,
+    relPreLen:  Ptr,
+    relAuth:    Ptr,
+    relFlags:   Ptr,
+    relHead:    Ptr,
+    relCount:   i64,
+    relCap:     i64,
+
+    edgePkg:    Ptr,
+    edgeReq:    Ptr,
+    edgeAuth:   Ptr,
+    edgeNext:   Ptr,
+    edgeCount:  i64,
+    edgeCap:    i64,
+
+    rootPkg:    Ptr,
+    rootReq:    Ptr,
+    rootAuth:   Ptr,
+    rootCount:  i64,
+    rootCap:    i64,
+
+    selRids:    Ptr,
+    selCount:   i64,
+    selCap:     i64,
+    diag:       Ptr
+}
+
+struct ActiveConstraints {
+    pkg:   Ptr,
+    req:   Ptr,
+    owner: Ptr,
+    count: i64,
+    cap:   i64
+}
+
+fn growPtrArray(oldBuf: Ptr, count: i64, nextCap: i64) -> Ptr {
+    let nextBuf: Ptr = mem_alloc(nextCap * 8)
+    if oldBuf != 0 and count > 0 {
+        mem_copy(nextBuf, oldBuf, count * 8)
+    }
+    return nextBuf
+}
+
+fn acNew(initCap: i64) -> ActiveConstraints {
+    return ActiveConstraints {
+        pkg:   mem_alloc(initCap * 8),
+        req:   mem_alloc(initCap * 8),
+        owner: mem_alloc(initCap * 8),
+        count: 0,
+        cap:   initCap
+    }
+}
+
+mut fn ActiveConstraints.push(depPkg: Ptr, reqStr: Ptr, ownerLabel: Ptr) {
+    if .count >= .cap {
+        let nextCap: i64 = .cap * 2
+        .pkg   = growPtrArray(.pkg, .count, nextCap)
+        .req   = growPtrArray(.req, .count, nextCap)
+        .owner = growPtrArray(.owner, .count, nextCap)
+        .cap   = nextCap
+    }
+    let idx: i64 = .count
+    set64(.pkg + idx * 8, depPkg)
+    set64(.req + idx * 8, reqStr)
+    set64(.owner + idx * 8, ownerLabel)
+    .count = idx + 1
+}
+
+share fn resNew() -> Resolver {
+    let c: i64 = ResInitCap
+    return Resolver {
+        relPkg:    mem_alloc(c * 8),
+        relVer:    mem_alloc(c * 8),
+        relMaj:    mem_alloc(c * 8),
+        relMin:    mem_alloc(c * 8),
+        relPat:    mem_alloc(c * 8),
+        relHasPre: mem_alloc(c * 8),
+        relPrePtr: mem_alloc(c * 8),
+        relPreLen: mem_alloc(c * 8),
+        relAuth:   mem_alloc(c * 8),
+        relFlags:  mem_alloc(c * 8),
+        relHead:   mem_alloc(c * 8),
+        relCount:  0,
+        relCap:    c,
+
+        edgePkg:   mem_alloc(c * 8),
+        edgeReq:   mem_alloc(c * 8),
+        edgeAuth:  mem_alloc(c * 8),
+        edgeNext:  mem_alloc(c * 8),
+        edgeCount: 0,
+        edgeCap:   c,
+
+        rootPkg:   mem_alloc(c * 8),
+        rootReq:   mem_alloc(c * 8),
+        rootAuth:  mem_alloc(c * 8),
+        rootCount: 0,
+        rootCap:   c,
+
+        selRids:   mem_alloc(c * 8),
+        selCount:  0,
+        selCap:    c,
+        diag:      sbNew(512)
+    }
+}
+
+mut fn Resolver.ensureRelCap(needed: i64) {
+    if needed < .relCap { return }
+    mut nextCap: i64 = .relCap * 2
+    while nextCap <= needed { nextCap *= 2 }
+    .relPkg    = growPtrArray(.relPkg, .relCount, nextCap)
+    .relVer    = growPtrArray(.relVer, .relCount, nextCap)
+    .relMaj    = growPtrArray(.relMaj, .relCount, nextCap)
+    .relMin    = growPtrArray(.relMin, .relCount, nextCap)
+    .relPat    = growPtrArray(.relPat, .relCount, nextCap)
+    .relHasPre = growPtrArray(.relHasPre, .relCount, nextCap)
+    .relPrePtr = growPtrArray(.relPrePtr, .relCount, nextCap)
+    .relPreLen = growPtrArray(.relPreLen, .relCount, nextCap)
+    .relAuth   = growPtrArray(.relAuth, .relCount, nextCap)
+    .relFlags  = growPtrArray(.relFlags, .relCount, nextCap)
+    .relHead   = growPtrArray(.relHead, .relCount, nextCap)
+    .relCap    = nextCap
+}
+
+mut fn Resolver.ensureEdgeCap(needed: i64) {
+    if needed < .edgeCap { return }
+    mut nextCap: i64 = .edgeCap * 2
+    while nextCap <= needed { nextCap *= 2 }
+    .edgePkg  = growPtrArray(.edgePkg, .edgeCount, nextCap)
+    .edgeReq  = growPtrArray(.edgeReq, .edgeCount, nextCap)
+    .edgeAuth = growPtrArray(.edgeAuth, .edgeCount, nextCap)
+    .edgeNext = growPtrArray(.edgeNext, .edgeCount, nextCap)
+    .edgeCap  = nextCap
+}
+
+mut fn Resolver.ensureRootCap(needed: i64) {
+    if needed < .rootCap { return }
+    mut nextCap: i64 = .rootCap * 2
+    while nextCap <= needed { nextCap *= 2 }
+    .rootPkg  = growPtrArray(.rootPkg, .rootCount, nextCap)
+    .rootReq  = growPtrArray(.rootReq, .rootCount, nextCap)
+    .rootAuth = growPtrArray(.rootAuth, .rootCount, nextCap)
+    .rootCap  = nextCap
+}
+
+mut fn Resolver.ensureSelCap(needed: i64) {
+    if needed < .selCap { return }
+    mut nextCap: i64 = .selCap * 2
+    while nextCap <= needed { nextCap *= 2 }
+    .selRids = growPtrArray(.selRids, .selCount, nextCap)
+    .selCap  = nextCap
+}
+
+share mut fn Resolver.addRelease(pkg: Ptr, ver: Ptr, authMask: i64, yanked: bool, cveBlocked: bool) -> i64 {
+    mut okSv: bool = true
+    let sv: SemVer = semverTryParse(ver) catch {
+        okSv = false
+        SemVer { major: 0, minor: 0, patch: 0, hasPre: false, prePtr: 0, preLen: 0 }
+    }
+    if not okSv {
+        return -1
+    }
+    .ensureRelCap(.relCount)
+    let rid: i64 = .relCount
+    .relCount += 1
+    mut flags: i64 = 0
+    if yanked { flags |= 1 }
+    if cveBlocked { flags |= 2 }
+    set64(.relPkg + rid * 8, pkg)
+    set64(.relVer + rid * 8, ver)
+    set64(.relMaj + rid * 8, sv.major)
+    set64(.relMin + rid * 8, sv.minor)
+    set64(.relPat + rid * 8, sv.patch)
+    set64(.relHasPre + rid * 8, if sv.hasPre { 1 } else { 0 })
+    set64(.relPrePtr + rid * 8, sv.prePtr)
+    set64(.relPreLen + rid * 8, sv.preLen)
+    set64(.relAuth + rid * 8, authMask)
+    set64(.relFlags + rid * 8, flags)
+    set64(.relHead + rid * 8, -1)
+    return rid
+}
+
+// Attach a versioned dependency requirement edge to release rid.
+share mut fn Resolver.addDep(rid: i64, depPkg: Ptr, reqStr: Ptr, grantedAuth: i64) -> i64 {
+    if rid < 0 or rid >= .relCount {
+        return -1
+    }
+    .ensureEdgeCap(.edgeCount)
+    let eid: i64 = .edgeCount
+    .edgeCount += 1
+    set64(.edgePkg + eid * 8, depPkg)
+    set64(.edgeReq + eid * 8, reqStr)
+    set64(.edgeAuth + eid * 8, grantedAuth)
+    set64(.edgeNext + eid * 8, get64(.relHead + rid * 8))
+    set64(.relHead + rid * 8, eid)
+    return eid
+}
+
+share mut fn Resolver.addRootReq(depPkg: Ptr, reqStr: Ptr, grantedAuth: i64) {
+    .ensureRootCap(.rootCount)
+    let idx: i64 = .rootCount
+    set64(.rootPkg + idx * 8, depPkg)
+    set64(.rootReq + idx * 8, reqStr)
+    set64(.rootAuth + idx * 8, grantedAuth)
+    .rootCount = idx + 1
+}
+
+share fn Resolver.findRelease(pkg: Ptr, ver: Ptr) -> i64? {
+    for rid of 0..(.relCount) {
+        if str_eq(get64(.relPkg + rid * 8), pkg) and str_eq(get64(.relVer + rid * 8), ver) {
+            return rid
+        }
+    }
+    return none
+}
+
+share fn Resolver.selectedPkg(idx: i64) -> Ptr {
+    let rid: i64 = get64(.selRids + idx * 8)
+    return get64(.relPkg + rid * 8)
+}
+
+share fn Resolver.selectedVer(idx: i64) -> Ptr {
+    let rid: i64 = get64(.selRids + idx * 8)
+    return get64(.relVer + rid * 8)
+}
+
+share fn Resolver.report() -> Ptr {
+    return sbPtr(.diag)
+}
+
+share fn Resolver.getVersion(pkg: Ptr) -> Ptr? {
+    for i of 0..(.selCount) {
+        if str_eq(.selectedPkg(i), pkg) {
+            return .selectedVer(i)
+        }
+    }
+    return none
+}
+
+fn Resolver.semverAt(rid: i64) -> SemVer {
+    return SemVer {
+        major:  get64(.relMaj + rid * 8),
+        minor:  get64(.relMin + rid * 8),
+        patch:  get64(.relPat + rid * 8),
+        hasPre: get64(.relHasPre + rid * 8) != 0,
+        prePtr: get64(.relPrePtr + rid * 8),
+        preLen: get64(.relPreLen + rid * 8)
+    }
+}
+
+fn resPkgInList(pkgs: Ptr, pkgCnt: i64, name: Ptr) -> i64 {
+    for i of 0..pkgCnt {
+        if str_eq(get64(pkgs + i * 8), name) {
+            return i
+        }
+    }
+    return -1
+}
+
+mut fn Resolver.formatConflict(pkg: Ptr, acs: ActiveConstraints) {
+    sbClear(.diag)
+    sbPushCstr(.diag, "E-PKG-004: unsatisfiable version constraints for ")
+    sbPushCstr(.diag, pkg)
+    sbPushCstr(.diag, ":\n")
+    for i of 0..acs.count {
+        if str_eq(get64(acs.pkg + i * 8), pkg) {
+            sbPushCstr(.diag, "  - ")
+            sbPushCstr(.diag, get64(acs.owner + i * 8))
+            sbPushCstr(.diag, " requires ")
+            sbPushCstr(.diag, get64(acs.req + i * 8))
+            sbPushByte(.diag, '\n')
+        }
+    }
+}
+
+fn Resolver.pickCandidate(pkg: Ptr, acs: ActiveConstraints, mode: ResMode) -> i64 {
+    mut best: i64 = -1
+    let pickLowest: bool = when mode { ResMode.Mvs => true, ResMode.Upgrade => false }
+    for rid of 0..(.relCount) {
+        if not str_eq(get64(.relPkg + rid * 8), pkg) { continue }
+        if get64(.relFlags + rid * 8) != 0 { continue }
+        let ver: Ptr = get64(.relVer + rid * 8)
+        mut ok: bool = true
+        for ci of 0..acs.count {
+            if str_eq(get64(acs.pkg + ci * 8), pkg) {
+                if not semverSatisfies(ver, get64(acs.req + ci * 8)) {
+                    ok = false
+                    break
+                }
+            }
+        }
+        if not ok { continue }
+        if best < 0 {
+            best = rid
+        } else {
+            let cmp: i64 = .semverAt(rid).cmp(.semverAt(best))
+            if pickLowest and cmp < 0 { best = rid }
+            if not pickLowest and cmp > 0 { best = rid }
+        }
+    }
+    return best
+}
+
+share mut fn Resolver.solve(mode: ResMode) -> ResStatus {
+    .selCount = 0
+    sbClear(.diag)
+
+    mut acs: ActiveConstraints = acNew(ResInitCap)
+    mut pkgCap: i64 = ResInitCap
+    mut pkgs: Ptr = mem_alloc(pkgCap * 8)
+    mut chosen: Ptr = mem_alloc(pkgCap * 8)
+    mut expanded: Ptr = mem_alloc(pkgCap * 8)
+    mut pkgCnt: i64 = 0
+
+    for i of 0..(.rootCount) {
+        let depPkg: Ptr = get64(.rootPkg + i * 8)
+        acs.push(depPkg, get64(.rootReq + i * 8), "root")
+        if resPkgInList(pkgs, pkgCnt, depPkg) < 0 {
+            if pkgCnt >= pkgCap {
+                pkgCap *= 2
+                pkgs     = growPtrArray(pkgs, pkgCnt, pkgCap)
+                chosen   = growPtrArray(chosen, pkgCnt, pkgCap)
+                expanded = growPtrArray(expanded, pkgCnt, pkgCap)
+            }
+            set64(pkgs + pkgCnt * 8, depPkg)
+            set64(chosen + pkgCnt * 8, -1)
+            set64(expanded + pkgCnt * 8, -1)
+            pkgCnt += 1
+        }
+    }
+
+    for round of 0..32 {
+        mut changed: bool = false
+        for pi of 0..pkgCnt {
+            let pkgName: Ptr = get64(pkgs + pi * 8)
+            let cand: i64 = .pickCandidate(pkgName, acs, mode)
+            if cand < 0 {
+                .formatConflict(pkgName, acs)
+                return ResStatus.Conflict
+            }
+            if get64(chosen + pi * 8) != cand {
+                set64(chosen + pi * 8, cand)
+                changed = true
+            }
+            if get64(expanded + pi * 8) != cand {
+                set64(expanded + pi * 8, cand)
+                let lbl: Ptr = sbNew(64)
+                sbPushCstr(lbl, get64(.relPkg + cand * 8))
+                sbPushByte(lbl, ' ')
+                sbPushCstr(lbl, get64(.relVer + cand * 8))
+                let srcLabel: Ptr = sbFinish(lbl)
+
+                mut eid: i64 = get64(.relHead + cand * 8)
+                while eid >= 0 {
+                    let depPkg: Ptr = get64(.edgePkg + eid * 8)
+                    if str_eq(depPkg, pkgName) {
+                        sbPushCstr(.diag, "E-PKG-003: cyclic self-dependency\n")
+                        return ResStatus.Cycle
+                    }
+                    acs.push(depPkg, get64(.edgeReq + eid * 8), srcLabel)
+                    if resPkgInList(pkgs, pkgCnt, depPkg) < 0 {
+                        if pkgCnt >= pkgCap {
+                            pkgCap *= 2
+                            pkgs     = growPtrArray(pkgs, pkgCnt, pkgCap)
+                            chosen   = growPtrArray(chosen, pkgCnt, pkgCap)
+                            expanded = growPtrArray(expanded, pkgCnt, pkgCap)
+                        }
+                        set64(pkgs + pkgCnt * 8, depPkg)
+                        set64(chosen + pkgCnt * 8, -1)
+                        set64(expanded + pkgCnt * 8, -1)
+                        pkgCnt += 1
+                    }
+                    changed = true
+                    eid = get64(.edgeNext + eid * 8)
+                }
+            }
+        }
+        if not changed { break }
+    }
+
+    .ensureSelCap(pkgCnt)
+    for pi of 0..pkgCnt {
+        set64(.selRids + pi * 8, get64(chosen + pi * 8))
+    }
+    .selCount = pkgCnt
+    return ResStatus.Ok
+}

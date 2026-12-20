@@ -1,0 +1,203 @@
+summon ./reverse
+
+share struct RxdCodegenOut {
+    data:    Ptr,
+    len:     ByteLen,
+    fnCount: i64
+}
+
+struct RxdCodegen {
+    sb:      Ptr,
+    fnCount: i64
+}
+
+fn cgPushIdent(sb: Ptr, ptr: Ptr, len: ByteLen) {
+    for i of 0..len {
+        let ch: i64 = get8(ptr + i)
+        if chIsIdent(ch) {
+            sbPushByte(sb, ch)
+        } else {
+            sbPushByte(sb, '_')
+        }
+    }
+}
+
+fn cgEmitLookupChain(sb: Ptr, segPtrs: Ptr, segLens: Ptr, depth: i64) {
+    for d of 0..depth {
+        let keyPtr: Ptr = get64(segPtrs + d * 8)
+        let keyLen: ByteLen = get64(segLens + d * 8)
+        sbPushCstr(sb, "    let s")
+        sbPushInt(sb, d)
+        sbPushCstr(sb, ": Ptr = ")
+        if d == 0 {
+            sbPushCstr(sb, "plateFindRoot(plate, \"")
+            sbPushBytes(sb, keyPtr, keyLen)
+            sbPushCstr(sb, "\")\n")
+        } else {
+            sbPushCstr(sb, "plateFindField(plate, s")
+            sbPushInt(sb, d - 1)
+            sbPushCstr(sb, ", \"")
+            sbPushBytes(sb, keyPtr, keyLen)
+            sbPushCstr(sb, "\")\n")
+        }
+    }
+}
+
+fn cgEmitFnPrefix(sb: Ptr, prefix: Ptr, segPtrs: Ptr, segLens: Ptr, depth: i64, suffix: Ptr) {
+    sbPushCstr(sb, "share fn ")
+    sbPushCstr(sb, prefix)
+    for d of 0..depth {
+        sbPushByte(sb, '_')
+        cgPushIdent(sb, get64(segPtrs + d * 8), get64(segLens + d * 8))
+    }
+    if suffix != 0 {
+        sbPushCstr(sb, suffix)
+    }
+}
+
+mut fn RxdCodegen.emitLeaf(prefix: Ptr, segPtrs: Ptr, segLens: Ptr, depth: i64, kind: i64) {
+    let sb: Ptr = .sb
+    let lastIdx: i64 = depth - 1
+    if kind == RxdKind.I64 or kind == RxdKind.U64 {
+        cgEmitFnPrefix(sb, prefix, segPtrs, segLens, depth, 0)
+        sbPushCstr(sb, "(plate: RxdPlate) -> i64 ")
+        sbPushLbrace(sb)
+        sbPushByte(sb, '\n')
+        cgEmitLookupChain(sb, segPtrs, segLens, depth)
+        sbPushCstr(sb, "    return slotInt(s")
+        sbPushInt(sb, lastIdx)
+        sbPushCstr(sb, ")\n")
+        sbPushRbrace(sb)
+        sbPushCstr(sb, "\n\n")
+        .fnCount += 1
+        return
+    }
+    if kind == RxdKind.Bool {
+        cgEmitFnPrefix(sb, prefix, segPtrs, segLens, depth, 0)
+        sbPushCstr(sb, "(plate: RxdPlate) -> bool ")
+        sbPushLbrace(sb)
+        sbPushByte(sb, '\n')
+        cgEmitLookupChain(sb, segPtrs, segLens, depth)
+        sbPushCstr(sb, "    return slotInt(s")
+        sbPushInt(sb, lastIdx)
+        sbPushCstr(sb, ") != 0\n")
+        sbPushRbrace(sb)
+        sbPushCstr(sb, "\n\n")
+        .fnCount += 1
+        return
+    }
+    if kind == RxdKind.Str or kind == RxdKind.Blob {
+        cgEmitFnPrefix(sb, prefix, segPtrs, segLens, depth, "_ptr")
+        sbPushCstr(sb, "(plate: RxdPlate) -> Ptr ")
+        sbPushLbrace(sb)
+        sbPushByte(sb, '\n')
+        cgEmitLookupChain(sb, segPtrs, segLens, depth)
+        sbPushCstr(sb, "    return slotPtr(plate, s")
+        sbPushInt(sb, lastIdx)
+        sbPushCstr(sb, ")\n")
+        sbPushRbrace(sb)
+        sbPushCstr(sb, "\n\n")
+
+        cgEmitFnPrefix(sb, prefix, segPtrs, segLens, depth, "_len")
+        sbPushCstr(sb, "(plate: RxdPlate) -> ByteLen ")
+        sbPushLbrace(sb)
+        sbPushByte(sb, '\n')
+        cgEmitLookupChain(sb, segPtrs, segLens, depth)
+        sbPushCstr(sb, "    return slotLen(s")
+        sbPushInt(sb, lastIdx)
+        sbPushCstr(sb, ")\n")
+        sbPushRbrace(sb)
+        sbPushCstr(sb, "\n\n")
+        .fnCount += 2
+        return
+    }
+    if kind == RxdKind.Array {
+        cgEmitFnPrefix(sb, prefix, segPtrs, segLens, depth, "_count")
+        sbPushCstr(sb, "(plate: RxdPlate) -> i64 ")
+        sbPushLbrace(sb)
+        sbPushByte(sb, '\n')
+        cgEmitLookupChain(sb, segPtrs, segLens, depth)
+        sbPushCstr(sb, "    return slotCount(s")
+        sbPushInt(sb, lastIdx)
+        sbPushCstr(sb, ")\n")
+        sbPushRbrace(sb)
+        sbPushCstr(sb, "\n\n")
+
+        cgEmitFnPrefix(sb, prefix, segPtrs, segLens, depth, "_slot")
+        sbPushCstr(sb, "(plate: RxdPlate, idx: i64) -> Ptr ")
+        sbPushLbrace(sb)
+        sbPushByte(sb, '\n')
+        cgEmitLookupChain(sb, segPtrs, segLens, depth)
+        sbPushCstr(sb, "    if s")
+        sbPushInt(sb, lastIdx)
+        sbPushCstr(sb, " == 0 or idx < 0 or idx >= slotCount(s")
+        sbPushInt(sb, lastIdx)
+        sbPushCstr(sb, ") ")
+        sbPushLbrace(sb)
+        sbPushCstr(sb, " return 0 ")
+        sbPushRbrace(sb)
+        sbPushCstr(sb, "\n    return plate + slotOff(s")
+        sbPushInt(sb, lastIdx)
+        sbPushCstr(sb, ") + idx * RxdSlotSize\n")
+        sbPushRbrace(sb)
+        sbPushCstr(sb, "\n\n")
+        .fnCount += 2
+    }
+}
+
+// Recursively traverse an RXD shape table and emit leaf accessors.
+mut fn RxdCodegen.walkShape(
+    prefix: Ptr, plate: RxdPlate, tabOff: i64, fieldCount: i64, segPtrs: Ptr, segLens: Ptr, depth: i64
+) {
+    if depth >= 16 { return }
+    for i of 0..fieldCount {
+        let keySlot: Ptr = plate + tabOff + i * RxdPairSize
+        let valSlot: Ptr = keySlot + RxdSlotSize
+        set64(segPtrs + depth * 8, slotPtr(plate, keySlot))
+        set64(segLens + depth * 8, slotLen(keySlot))
+
+        let kind: i64 = slotKind(valSlot)
+        if kind == RxdKind.Shape {
+            .walkShape(prefix, plate, slotOff(valSlot), slotCount(valSlot), segPtrs, segLens, depth + 1)
+        } else {
+            .emitLeaf(prefix, segPtrs, segLens, depth + 1, kind)
+        }
+    }
+}
+
+share fn rxdCodegenFromPlate(prefix: Ptr, plate: RxdPlate, plateLen: ByteLen) -> RxdCodegenOut {
+    if verifyPlate(plate, plateLen) != RxdOk {
+        return RxdCodegenOut { data: 0, len: 0, fnCount: 0 }
+    }
+    if get16(plate + RxdHeadRootKind) != RxdKind.Shape {
+        return RxdCodegenOut { data: 0, len: 0, fnCount: 0 }
+    }
+
+    mut cg: RxdCodegen = RxdCodegen { sb: sbNew(4096), fnCount: 0 }
+    sbPushCstr(cg.sb, "// Auto-generated zero-copy RXD v1 typed accessors\n\n")
+    sbPushCstr(cg.sb, "summon bootstrap.rxd.plate\n\n")
+
+    sbPushCstr(cg.sb, "share fn ")
+    sbPushCstr(cg.sb, prefix)
+    sbPushCstr(cg.sb, "_verify(plate: RxdPlate, len: ByteLen) -> bool ")
+    sbPushLbrace(cg.sb)
+    sbPushCstr(cg.sb, "\n    return verifyPlate(plate, len) == RxdOk\n")
+    sbPushRbrace(cg.sb)
+    sbPushCstr(cg.sb, "\n\n")
+    cg.fnCount += 1
+
+    let segPtrs: Ptr = mem_alloc(16 * 8)
+    let segLens: Ptr = mem_alloc(16 * 8)
+    let rootFields: i64 = get16(plate + RxdHeadRootSlots) / 2
+    cg.walkShape(prefix, plate, RxdHeaderSize, rootFields, segPtrs, segLens, 0)
+
+    return RxdCodegenOut { data: sbFinish(cg.sb), len: sbLen(cg.sb), fnCount: cg.fnCount }
+}
+
+share fn rxdCodegenFromText(prefix: Ptr, schemaSrc: Ptr, schemaLen: ByteLen) -> RxdCodegenOut {
+    let plate: RxdPlate = compileRxdText(schemaSrc, schemaLen)
+    if plate == 0 {
+        return RxdCodegenOut { data: 0, len: 0, fnCount: 0 }
+    }
+    return rxdCodegenFromPlate(prefix, plate, rxdOutLen)
+}

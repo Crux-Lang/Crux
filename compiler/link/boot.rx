@@ -1,0 +1,87 @@
+summon ./elfhdr
+
+share mut bootOutLen: ByteLen = 0
+
+fn sealBootImg(img: Ptr, total: i64, eiaBlob: Ptr, eiaLen: i64, eiaOff: i64, hdrSize: i64, textLen: i64) {
+    if eiaBlob != 0 and eiaLen > 0 { mem_copy(img + eiaOff, eiaBlob, eiaLen) }
+    let tr: Ptr = img + total - 32
+    mem_copy(tr + 0, "CRUXBOOT", 8)
+    set64(tr + 8, eiaOff)
+    set64(tr + 16, hdrSize)
+    set64(tr + 24, textLen)
+    eiaSealContainer(img, total)
+}
+
+share fn linkArm64Image() -> Ptr {
+    let hdrSize: i64 = 64
+    let baseVa: i64  = 0x40080000
+    let textVa: i64  = baseVa + hdrSize
+    let textLen: i64 = if mcLen > 0 { mcLen } else { 16 }
+    let textPad: i64 = elfAlign(textLen, 16)
+    let roOff: i64   = hdrSize + textPad
+    let roLen: i64   = if irRodataLen > 0 { irRodataLen } else { 8 }
+    let dataOff: i64 = elfAlign(roOff + roLen, 16)
+    let dataLen: i64 = if irGlobCount > 0 { irGlobCount * 8 } else { 16 }
+    let eiaBlob: Ptr = emitIrContract(EIA_ISA_ARM64, 1, 0)
+    let eiaLen: i64  = eiaOutLen
+    let eiaOff: i64  = elfAlign(dataOff + dataLen, 16)
+    let total: i64   = eiaOff + eiaLen + 32
+
+    patchRelocs(ElfArchArm64, baseVa + roOff, textVa, baseVa + dataOff)
+
+    let img: Ptr = mem_alloc(total)
+    mem_zero(img, total)
+    set32(img + 0, 0x14000000 | ((hdrSize >> 2) & 0x03FFFFFF))
+    set64(img + 8, 0x80000)
+    set64(img + 16, total)
+    set64(img + 24, 2)
+    set32(img + 56, 0x644D5241)
+
+    if mcLen > 0       { mem_copy(img + hdrSize, mcText, mcLen) }
+    if irRodataLen > 0 { mem_copy(img + roOff, irRodataBuf, irRodataLen) }
+    for i of 0..irGlobCount {
+        mut val: i64 = irGlobInitVal(i)
+        if irGlobIsString(i) { val = baseVa + roOff + val }
+        set64(img + dataOff + i * 8, val)
+    }
+    sealBootImg(img, total, eiaBlob, eiaLen, eiaOff, hdrSize, textLen)
+    bootOutLen = total
+    return img
+}
+
+share fn linkRv64Opensbi() -> Ptr {
+    let hdrSize: i64 = 16
+    let baseVa: i64  = 0x80200000
+    let textVa: i64  = baseVa + hdrSize
+    let textLen: i64 = if mcLen > 0 { mcLen } else { 16 }
+    let textPad: i64 = elfAlign(textLen, 16)
+    let roOff: i64   = hdrSize + textPad
+    let roLen: i64   = if irRodataLen > 0 { irRodataLen } else { 8 }
+    let dataOff: i64 = elfAlign(roOff + roLen, 16)
+    let dataLen: i64 = if irGlobCount > 0 { irGlobCount * 8 } else { 16 }
+    let eiaBlob: Ptr = emitIrContract(EIA_ISA_RV64, 1, 0)
+    let eiaLen: i64  = eiaOutLen
+    let eiaOff: i64  = elfAlign(dataOff + dataLen, 16)
+    let total: i64   = eiaOff + eiaLen + 32
+
+    patchRelocs(ElfArchRv64, baseVa + roOff, textVa, baseVa + dataOff)
+
+    let img: Ptr = mem_alloc(total)
+    mem_zero(img, total)
+    let disp: i64 = hdrSize
+    let jal: i64 =
+        (((disp >> 20) & 1) << 31) | (((disp >> 1) & 1023) << 21) | (((disp >> 11) & 1) << 20) |
+            (((disp >> 12) & 255) << 12) | 0x6F
+    set32(img + 0, jal)
+
+    if mcLen > 0       { mem_copy(img + hdrSize, mcText, mcLen) }
+    if irRodataLen > 0 { mem_copy(img + roOff, irRodataBuf, irRodataLen) }
+    for i of 0..irGlobCount {
+        mut val: i64 = irGlobInitVal(i)
+        if irGlobIsString(i) { val = baseVa + roOff + val }
+        set64(img + dataOff + i * 8, val)
+    }
+    sealBootImg(img, total, eiaBlob, eiaLen, eiaOff, hdrSize, textLen)
+    bootOutLen = total
+    return img
+}

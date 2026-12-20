@@ -1,0 +1,120 @@
+summon bootstrap/core/bytes
+
+share const TokEof: i64       = 0
+share const TokError: i64     = 1
+share const TokIdent: i64     = 2
+share const TokInt: i64       = 3
+share const TokFloat: i64     = 4
+share const TokChar: i64      = 5
+share const TokStr: i64       = 6
+share const TokStrHead: i64  = 7
+share const TokStrMid: i64   = 8
+share const TokStrTail: i64  = 9
+
+share const TokLet: i64       = 10
+share const TokMut: i64       = 11
+share const TokConst: i64     = 12
+share const TokPass: i64      = 13
+
+share const TokStruct: i64    = 14
+share const TokEnum: i64      = 15
+share const TokSpec: i64      = 16
+share const TokAlias: i64     = 17
+share const TokExtent: i64    = 18
+
+share const TokFn: i64        = 19
+share const TokReturn: i64    = 20
+share const TokShare: i64     = 21
+share const TokSummon: i64    = 22
+share const TokFrom: i64      = 23
+share const TokAs: i64        = 24
+
+share const TokIf: i64        = 25
+share const TokElse: i64      = 26
+share const TokWhen: i64      = 27
+share const TokFor: i64       = 28
+share const TokOf: i64        = 29
+share const TokWhile: i64     = 30
+share const TokBreak: i64     = 31
+share const TokContinue: i64  = 32
+
+share const TokWith: i64      = 33
+share const TokAfter: i64     = 34
+share const TokSpawn: i64     = 35
+share const TokBake: i64      = 36
+
+share const TokFail: i64      = 37
+share const TokCatch: i64     = 38
+share const TokPanic: i64     = 39
+share const TokUnchecked: i64 = 40
+share const TokSecret: i64    = 41
+share const TokTaint: i64     = 42
+
+share const TokTrue: i64      = 43
+share const TokFalse: i64     = 44
+share const TokNone: i64      = 45
+share const TokAnd: i64       = 46
+share const TokOr: i64        = 47
+share const TokNot: i64       = 48
+
+share const TokLParen: i64    = 50
+share const TokRParen: i64    = 51
+share const TokLBrace: i64    = 52
+share const TokRBrace: i64    = 53
+share const TokLBrack: i64    = 54
+share const TokRBrack: i64    = 55
+share const TokComma: i64     = 56
+share const TokColon: i64     = 57
+share const TokSemi: i64      = 58
+share const TokDot: i64       = 59
+share const TokDotDot: i64    = 60
+share const TokDotDotEq: i64  = 61
+share const TokArrow: i64     = 62
+share const TokFatArrow: i64  = 63
+share const TokPipeFwd: i64  = 64
+share const TokQMark: i64     = 65
+share const TokQMark2: i64    = 66
+share const TokBang: i64      = 67
+share const TokAt: i64        = 68
+share const TokHash: i64      = 69
+share const TokTilde: i64     = 70
+
+share const TokPlus: i64      = 71
+share const TokMinus: i64     = 72
+share const TokStar: i64      = 73
+share const TokSlash: i64     = 74
+share const TokPercent: i64   = 75
+share const TokAmp: i64       = 76
+share const TokPipe: i64      = 77
+share const TokCaret: i64     = 78
+share const TokShl: i64       = 79
+share const TokShr: i64       = 80
+share const TokEq: i64        = 81
+share const TokEqEq: i64      = 82
+share const TokBangEq: i64    = 83
+share const TokLt: i64        = 84
+share const TokLe: i64        = 85
+share const TokGt: i64        = 86
+share const TokGe: i64        = 87
+
+share const TokPlusEq: i64    = 88
+share const TokMinusEq: i64   = 89
+share const TokStarEq: i64    = 90
+share const TokSlashEq: i64   = 91
+share const TokModEq: i64     = 92
+share const TokAmpEq: i64     = 93
+share const TokPipeEq: i64    = 94
+share const TokCaretEq: i64   = 95
+share const TokShlEq: i64     = 96
+share const TokShrEq: i64     = 97
+
+share const TokFlagNone: i64           = 0
+share const TokFlagNewline: i64 = 1
+share const TokFlagUnit: i64       = 2
+share const TokFlagHex: i64         = 4
+share const TokFlagWide: i64       = 8
+share const TokFlagRawStr: i64        = 16
+
+share const UnitNone: i64    = 0
+share const UnitBytes: i64   = 1
+share const UnitTimeNs: i64 = 2

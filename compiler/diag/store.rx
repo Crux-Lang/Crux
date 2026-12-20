@@ -1,0 +1,363 @@
+// Diagnostic storage, source-location resolution, and dynamic output formatting buffer.
+//
+// Records and source-file tables grow geometrically in the active extent so a large
+// translation unit never silently drops diagnostics or truncates formatted output.
+// LSP callers call `detachDiags()` before resetting their temporary analysis extent.
+
+summon ./span
+
+share enum DiagSeverity {
+    Error,
+    Warning
+}
+
+share struct DiagRecord {
+    code:      Ptr,
+    exitCode:  ExitCode,
+    span:      Span64,
+    message:   Ptr,
+    hint:      Ptr,
+    symbol:    Ptr,
+    symbolLen: ByteLen,
+    severity:  DiagSeverity
+}
+
+share struct DiagLoc {
+    line:      i64,
+    col:       i64,
+    lineStart: i64,
+    lineEnd:   i64
+}
+
+const InitDiagRecCap: i64  = 128
+const InitDiagFileCap: i64 = 512
+
+mut diagFileNames: Ptr = 0
+mut diagFileBufs: Ptr  = 0
+mut diagFileLens: Ptr  = 0
+mut diagFileCap: i64   = 0
+
+mut diagCodes: Ptr     = 0
+mut diagExits: Ptr     = 0
+mut diagSpans: Ptr     = 0
+mut diagMsgs: Ptr      = 0
+mut diagHints: Ptr     = 0
+mut diagSyms: Ptr      = 0
+mut diagSymLens: Ptr   = 0
+mut diagSevs: Ptr      = 0
+mut diagRecCap: i64    = 0
+mut diagTotal: i64     = 0
+mut diagErrTotal: i64  = 0
+
+share mut diagOutLen: ByteLen   = 0
+share mut diagSavedBuf: Ptr     = 0
+share mut diagSavedLen: ByteLen = 0
+
+mut diagBuf: Ptr        = 0
+mut diagPos: i64        = 0
+mut diagCap: ByteLen    = 0
+mut diagNumScratch: Ptr = 0
+
+fn growDiagCol(oldBuf: Ptr, count: i64, nextCap: i64) -> Ptr {
+    let nextBuf: Ptr = mem_alloc(nextCap * 8)
+    mem_zero(nextBuf, nextCap * 8)
+    if oldBuf != 0 and count > 0 { mem_copy(nextBuf, oldBuf, count * 8) }
+    return nextBuf
+}
+
+fn ensureDiagFileCap(needed: i64) {
+    if needed < diagFileCap and diagFileNames != 0 {
+        return
+    }
+    mut newCap: i64 = if diagFileCap > 0 { diagFileCap } else { InitDiagFileCap }
+    while newCap <= needed {
+        newCap = newCap * 2
+    }
+    diagFileNames = growDiagCol(diagFileNames, diagFileCap, newCap)
+    diagFileBufs  = growDiagCol(diagFileBufs, diagFileCap, newCap)
+    diagFileLens  = growDiagCol(diagFileLens, diagFileCap, newCap)
+    diagFileCap   = newCap
+}
+
+fn ensureDiagRecCap(needed: i64) {
+    if needed < diagRecCap and diagCodes != 0 {
+        return
+    }
+    mut newCap: i64 = if diagRecCap > 0 { diagRecCap } else { InitDiagRecCap }
+    while newCap <= needed {
+        newCap = newCap * 2
+    }
+    diagCodes   = growDiagCol(diagCodes, diagTotal, newCap)
+    diagExits   = growDiagCol(diagExits, diagTotal, newCap)
+    diagSpans   = growDiagCol(diagSpans, diagTotal, newCap)
+    diagMsgs    = growDiagCol(diagMsgs, diagTotal, newCap)
+    diagHints   = growDiagCol(diagHints, diagTotal, newCap)
+    diagSyms    = growDiagCol(diagSyms, diagTotal, newCap)
+    diagSymLens = growDiagCol(diagSymLens, diagTotal, newCap)
+    diagSevs    = growDiagCol(diagSevs, diagTotal, newCap)
+    diagRecCap  = newCap
+}
+
+share fn resetDiags() {
+    diagCodes = 0
+    diagRecCap = 0
+    diagTotal = 0
+    diagErrTotal = 0
+    ensureDiagRecCap(0)
+
+    diagFileNames = 0
+    diagFileCap = 0
+    ensureDiagFileCap(0)
+    diagOutLen = 0
+}
+
+share fn detachDiags() {
+    diagCodes = 0
+    diagExits = 0
+    diagSpans = 0
+    diagMsgs = 0
+    diagHints = 0
+    diagSyms = 0
+    diagSymLens = 0
+    diagSevs = 0
+    diagRecCap = 0
+    diagFileNames = 0
+    diagFileBufs = 0
+    diagFileLens = 0
+    diagFileCap = 0
+    diagTotal = 0
+    diagErrTotal = 0
+    diagOutLen = 0
+}
+
+share fn registerDiagFile(id: i64, name: Ptr, buf: Ptr, len: ByteLen) {
+    if id < 0 { return }
+    if diagFileNames == 0 { resetDiags() }
+    ensureDiagFileCap(id)
+    set64(diagFileNames + id * 8, name)
+    set64(diagFileBufs + id * 8, buf)
+    set64(diagFileLens + id * 8, len)
+}
+
+share fn diagCount() -> i64        { return diagTotal }
+share fn diagErrCount() -> i64    { return diagErrTotal }
+share fn hasDiagErrors() -> bool  { return diagErrTotal > 0 }
+
+share fn diagAt(idx: i64) -> DiagRecord {
+    if diagCodes == 0 or idx < 0 or idx >= diagTotal {
+        return DiagRecord {
+            code: 0, exitCode: 0, span: 0, message: 0, hint: 0,
+            symbol: 0, symbolLen: 0, severity: DiagSeverity.Error
+        }
+    }
+    let sev: DiagSeverity = if get64(diagSevs + idx * 8) == 1 {
+        DiagSeverity.Warning
+    } else {
+        DiagSeverity.Error
+    }
+    return DiagRecord {
+        code:      get64(diagCodes + idx * 8),
+        exitCode:  get64(diagExits + idx * 8),
+        span:      get64(diagSpans + idx * 8),
+        message:   get64(diagMsgs + idx * 8),
+        hint:      get64(diagHints + idx * 8),
+        symbol:    get64(diagSyms + idx * 8),
+        symbolLen: get64(diagSymLens + idx * 8),
+        severity:  sev
+    }
+}
+
+share fn diagCopySlot(dst: i64, src: i64) {
+    if diagCodes == 0 or dst < 0 or src < 0 or dst >= diagTotal or src >= diagTotal {
+        return
+    }
+    if dst != src {
+        set64(diagCodes + dst * 8, get64(diagCodes + src * 8))
+        set64(diagExits + dst * 8, get64(diagExits + src * 8))
+        set64(diagSpans + dst * 8, get64(diagSpans + src * 8))
+        set64(diagMsgs + dst * 8, get64(diagMsgs + src * 8))
+        set64(diagHints + dst * 8, get64(diagHints + src * 8))
+        set64(diagSyms + dst * 8, get64(diagSyms + src * 8))
+        set64(diagSymLens + dst * 8, get64(diagSymLens + src * 8))
+        set64(diagSevs + dst * 8, get64(diagSevs + src * 8))
+    }
+}
+
+share fn diagTruncate(count: i64) -> i64 {
+    if count < 0 or count >= diagTotal {
+        return diagTotal
+    }
+    diagTotal = count
+    mut errs: i64 = 0
+    for i of 0..diagTotal {
+        if get64(diagSevs + i * 8) == 0 {
+            errs += 1
+        }
+    }
+    diagErrTotal = errs
+    return diagTotal
+}
+
+share fn diagHasCode(code: Ptr) -> bool {
+    if diagCodes == 0 or code == 0 { return false }
+    for i of 0..diagTotal {
+        let recCode: Ptr = get64(diagCodes + i * 8)
+        if recCode != 0 and str_eq(recCode, code) {
+            return true
+        }
+    }
+    return false
+}
+
+fn pushDiagRecord(
+    sev: DiagSeverity, code: Ptr, exitCode: ExitCode, span: Span64,
+    msg: Ptr, hint: Ptr, sym: Ptr, symLen: ByteLen
+) -> i64 {
+    if diagCodes == 0 { resetDiags() }
+    ensureDiagRecCap(diagTotal)
+    let idx: i64 = diagTotal
+    let sevTag: i64 = when sev {
+        DiagSeverity.Warning => { 1 }
+        _                    => { 0 }
+    }
+    set64(diagCodes + idx * 8, code)
+    set64(diagExits + idx * 8, exitCode)
+    set64(diagSpans + idx * 8, span)
+    set64(diagMsgs + idx * 8, msg)
+    set64(diagHints + idx * 8, hint)
+    set64(diagSyms + idx * 8, sym)
+    set64(diagSymLens + idx * 8, symLen)
+    set64(diagSevs + idx * 8, sevTag)
+    diagTotal += 1
+    if sevTag == 0 { diagErrTotal += 1 }
+    return 0
+}
+
+share fn emitDiag(
+    code: Ptr, exitCode: ExitCode, span: Span64,
+    msg: Ptr, hint: Ptr, sym: Ptr, symLen: ByteLen
+) -> i64 {
+    return pushDiagRecord(DiagSeverity.Error, code, exitCode, span, msg, hint, sym, symLen)
+}
+
+share fn emitWarn(
+    code: Ptr, span: Span64, msg: Ptr, hint: Ptr, sym: Ptr, symLen: ByteLen
+) -> i64 {
+    return pushDiagRecord(DiagSeverity.Warning, code, 0, span, msg, hint, sym, symLen)
+}
+
+fn ensureDiagBufCap(extra: ByteLen) {
+    if diagBuf != 0 and diagPos + extra + 1 < diagCap {
+        return
+    }
+    mut newCap: ByteLen = if diagCap > 0 { diagCap } else { 65536 }
+    while diagPos + extra + 1 >= newCap {
+        newCap = newCap * 2
+    }
+    let nextBuf: Ptr = mem_alloc(newCap)
+    if diagBuf != 0 and diagPos > 0 {
+        mem_copy(nextBuf, diagBuf, diagPos)
+    }
+    diagBuf = nextBuf
+    diagCap = newCap
+}
+
+share fn diagBeginBuf(cap: ByteLen) {
+    diagBuf = mem_alloc(cap)
+    diagPos = 0
+    diagCap = cap
+}
+
+share fn diagFinishBuf() -> Ptr {
+    if diagBuf == 0 {
+        diagOutLen = 0
+        return 0
+    }
+    set8(diagBuf + diagPos, 0)
+    diagOutLen = diagPos
+    return diagBuf
+}
+
+share fn diagPutChar(ch: i64) {
+    if diagBuf == 0 { return }
+    ensureDiagBufCap(1)
+    set8(diagBuf + diagPos, ch)
+    diagPos += 1
+}
+
+share fn diagPutSlice(ptr: Ptr, len: ByteLen) {
+    if diagBuf == 0 or ptr == 0 or len <= 0 { return }
+    ensureDiagBufCap(len)
+    mem_copy(diagBuf + diagPos, ptr, len)
+    diagPos += len
+}
+
+share fn diagPutStr(text: Ptr) {
+    if text == 0 { return }
+    diagPutSlice(text, str_len(text))
+}
+
+share fn diagPutInt(val: i64) {
+    if diagNumScratch == 0 {
+        diagNumScratch = mem_alloc(32)
+    }
+    let n: i64 = fmt_i64_dec(diagNumScratch, val)
+    diagPutSlice(diagNumScratch, n)
+}
+
+share fn diagFileName(id: i64) -> Ptr {
+    if id >= 0 and id < diagFileCap and diagFileNames != 0 {
+        let name: Ptr = get64(diagFileNames + id * 8)
+        if name != 0 { return name }
+    }
+    return "<source>"
+}
+
+share fn diagFileBuf(id: i64) -> Ptr {
+    if id >= 0 and id < diagFileCap and diagFileBufs != 0 {
+        return get64(diagFileBufs + id * 8)
+    }
+    return 0
+}
+
+share fn diagFileLen(id: i64) -> ByteLen {
+    if id >= 0 and id < diagFileCap and diagFileLens != 0 {
+        return get64(diagFileLens + id * 8)
+    }
+    return 0
+}
+
+share fn resolveDiagLoc(id: i64, off: i64) -> DiagLoc {
+    mut line: i64 = 1
+    mut col: i64 = 1
+    if id < 0 or id >= diagFileCap or diagFileBufs == 0 {
+        return DiagLoc { line: 1, col: 1, lineStart: 0, lineEnd: 0 }
+    }
+    let buf: Ptr = get64(diagFileBufs + id * 8)
+    let len: ByteLen = get64(diagFileLens + id * 8)
+    if buf == 0 or len <= 0 {
+        return DiagLoc { line: 1, col: 1, lineStart: 0, lineEnd: 0 }
+    }
+
+    mut target: i64 = off
+    if target < 0   { target = 0 }
+    if target > len { target = len }
+
+    mut i: i64 = 0
+    mut start: i64 = 0
+    while i < target {
+        if get8(buf + i) == '\n' {
+            line += 1
+            col = 1
+            start = i + 1
+        } else {
+            col += 1
+        }
+        i += 1
+    }
+    mut end: i64 = start
+    while end < len and get8(buf + end) != '\n' and get8(buf + end) != '\r' {
+        end += 1
+    }
+    return DiagLoc { line: line, col: col, lineStart: start, lineEnd: end }
+}

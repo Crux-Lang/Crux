@@ -1,0 +1,153 @@
+summon {
+    ./harness
+    ssa/lower/module
+    ssa/verify
+    opt/pipeline
+    codegen {
+        release/driver
+    }
+    codegen/targets {
+        aarch64
+        riscv64
+        wasm32/emit => wasm32
+    }
+    link/elf64
+}
+
+fn wideLowerSnippet(tmpl: Ptr) -> bool {
+    resetDiags()
+    let src: Ptr = makeCode(tmpl)
+    registerDiagFile(0, "wide_test.rx", src, str_len(src))
+    let ts: Ptr = lexSource(0, src, str_len(src), true)
+    let tree: Ptr = parseModule(ts)
+    if hasDiagErrors() { return false }
+    let trees: Ptr = mem_alloc(8)
+    let fids: Ptr = mem_alloc(8)
+    set64(trees, tree)
+    set64(fids, 0)
+    if not typeCheckProgram(trees, fids, 1) { return false }
+    lowerProgram()
+    return verifyIrModule() == 0
+}
+
+fn buildWideProg(buf: Ptr) -> Ptr {
+    mut p: i64 = 0
+    p = appendText(buf, p, "const Max128: u128 = 340282366920938463463374607431768211455\n")
+    p = appendText(buf, p,
+        str_join(
+            str_join(
+                "const Max1024: u1024 = 1797693134862315907729305190789024733617976978942306572734300811577",
+                "326758055009631327084773224075360211201138798713933576587897688144166224928474306394741243"
+            ),
+            str_join(
+                "777678934248654852763022196012460941194530829520850057688381506823424628814739131105408272",
+                "37163350510684586298239947245938479716304835356329624224137215\n"
+            )
+        ))
+    p = appendText(buf, p, "const MaskU8: u8 = 300\n")
+    p = appendText(buf, p, "mut gAcc128: u128 = 0xFFFFFFFFFFFFFFFF\n")
+    p = appendText(buf, p, "fn fact1024(n: u1024) -> u1024 $ if n <= 1 $ return 1 `\n return n * fact1024(n - 1) `\n")
+    p = appendText(buf, p, "fn testSmall() -> i64 $\n")
+    p = appendText(
+        buf, p, "  mut z: u0 = 123\n  if z != 0 $ return 1 `\n  mut s1: i1 = 1\n  if s1 != -1 $ return 2 `\n"
+    )
+    p = appendText(buf, p, "  let a3: u3 = 6\n  let b3: u3 = 5\n  if (a3 + b3) != 3 or (b3 - a3) != 7 $ return 3 `\n")
+    p = appendText(buf, p, "  let a4: i4 = 7\n  if (a4 + 1) != -8 or MaskU8 != 44 $ return 4 `\n")
+    p = appendText(
+        buf, p,
+        "  let one65: u65 = 1\n  let bit64: u65 = one65 << 64\n  if bit64 == 0 or (bit64 + bit64) != 0 $ return 5 `\n"
+    )
+    p = appendText(buf, p, "  if not (bit64.to_i65() < 0) $ return 6 `\n")
+    p = appendText(buf, p,
+        str_join(
+            "  let s521: i521 = 1\n  let m521: i521 = s521 << 520\n",
+            "  if not (m521 < 0) or (m521 >> 520) != -1 $ return 7 `\n"
+        ))
+    p = appendText(buf, p, "  return 0 `\n")
+    p = appendText(buf, p, "fn main() -> i64 $\n")
+    p = appendText(buf, p, "  let rs: i64 = testSmall()\n  if rs != 0 $ return rs `\n")
+    p = appendText(buf, p, "  gAcc128 += 1\n  if gAcc128 != 0x10000000000000000 $ return 10 `\n")
+    p = appendText(buf, p, "  if (Max128 + 1) != 0 or (Max128 % 10) != 5 $ return 11 `\n")
+    p = appendText(
+        buf, p, "  let neg: i128 = -1000000000000000000000000\n  let q1: i128 = neg / 7\n  let r1: i128 = neg % 7\n"
+    )
+    p = appendText(buf, p, "  if (q1 * 7 + r1) != neg or not (q1 < 0 and r1 < 0) $ return 12 `\n")
+    p = appendText(buf, p, "  if (Max1024 + 1) != 0 or (Max1024 % 10) != 5 $ return 13 `\n")
+    p = appendText(buf, p,
+        str_join(
+            "  let one: u1024 = 1\n  let big: u1024 = (one << 1023) + 12345\n",
+            "  let bq: u1024 = big / 3\n  let br: u1024 = big % 3\n"
+        ))
+    p = appendText(buf, p, "  if (bq * 3 + br) != big or (big >> 1023) != 1 $ return 14 `\n")
+    p = appendText(buf, p, "  let f170: u1024 = fact1024(170)\n")
+    p = appendText(buf, p,
+        str_join(
+            str_join(
+                "  if f170 != 72574156153079989673967282111292631147169916812964513765435777989005618434017",
+                "061578523507492426174595114909912378385207766660225654427530253289007732075109024004302800"
+            ),
+            str_join(
+                "582956039666125996582571043985582942575689663134396122625710949468067112055688804571933402",
+                "12661452800000000000000000000000000000000000000000 $ return 15 `\n"
+            )
+        ))
+    p = appendText(buf, p, "  let ct: secret u256 = ct_select(true, one.to_u256() << 200, 0)\n")
+    p = appendText(buf, p, "  if (release_secret(ct) >> 200).to_i64() != 1 $ return 16 `\n")
+    p = appendText(buf, p, "  return ((big & 0xFF).to_i64() + br.to_i64()) `\n")
+    return buf
+}
+
+share fn runWideTests() -> i64 {
+    put_str("[Wide] Full u0..u1024 & i1..i1024 arithmetic across 5 backends\n")
+    let buf: Ptr = mem_alloc(8192)
+    buildWideProg(buf)
+    // 12345 & 0xFF == 57; (2^1023 + 12345) % 3 == (2 + 0) % 3 == 2 => 57 + 2 = 59
+    checkTrue("wide u0..u1024 IR lowered and verified", wideLowerSnippet(buf))
+
+    compileDevX64Module()
+    let devImg: Ptr = linkElf64(ElfArchX64)
+    write_whole_file("/tmp/wide_dev", devImg, elfOutLen, 493)
+    let rcDev: i64 = runBinary("/tmp/wide_dev")
+    os_unlink("/tmp/wide_dev")
+    checkEq("u0..u1024 + fact1024(170) x86-64 --dev == 59", rcDev, 59)
+
+    checkTrue("u0..u1024 AArch64 codegen OK", compileA64Module())
+    let a64Img: Ptr = linkElf64(ElfArchArm64)
+    write_whole_file("/tmp/wide_a64", a64Img, elfOutLen, 493)
+    let rcA64: i64 = runWithTool("/usr/bin/qemu-aarch64", "/tmp/wide_a64")
+    os_unlink("/tmp/wide_a64")
+    checkEq("u0..u1024 + fact1024(170) qemu-aarch64 == 59", rcA64, 59)
+
+    checkTrue("u0..u1024 RV64 codegen OK", compileRv64Module())
+    let rvImg: Ptr = linkElf64(ElfArchRv64)
+    write_whole_file("/tmp/wide_rv64", rvImg, elfOutLen, 493)
+    let rcRv64: i64 = runWithTool("/usr/bin/qemu-riscv64", "/tmp/wide_rv64")
+    os_unlink("/tmp/wide_rv64")
+    checkEq("u0..u1024 + fact1024(170) qemu-riscv64 == 59", rcRv64, 59)
+
+    let wasmImg: WasmOutput = emitWasmModule()
+    write_whole_file("/tmp/wide_wasi.wasm", wasmImg.data, wasmImg.len, 420)
+    let rcWasm: i64 = runWithTool("/usr/bin/wasmtime", "/tmp/wide_wasi.wasm")
+    os_unlink("/tmp/wide_wasi.wasm")
+    checkEq("u0..u1024 + fact1024(170) wasmtime == 59", rcWasm, 59)
+
+    runReleaseOptPipeline()
+    compileReleaseX64Module()
+    let relImg: Ptr = linkElf64(ElfArchX64)
+    write_whole_file("/tmp/wide_rel", relImg, elfOutLen, 493)
+    let rcRel: i64 = runBinary("/tmp/wide_rel")
+    os_unlink("/tmp/wide_rel")
+    checkEq("u0..u1024 + fact1024(170) x86-64 --release == 59", rcRel, 59)
+
+    checkTrue(
+        "u1024 div-by-zero IR lowered",
+        wideLowerSnippet("fn main() -> i64 $ mut z: u1024 = 0\n let x: u1024 = 100 / z\n return x.to_i64() `\n")
+    )
+    compileDevX64Module()
+    let dzImg: Ptr = linkElf64(ElfArchX64)
+    write_whole_file("/tmp/wide_div0", dzImg, elfOutLen, 493)
+    let rcDz: i64 = runBinary("/tmp/wide_div0")
+    os_unlink("/tmp/wide_div0")
+    checkTrue("u1024 division by zero traps (rc != 0)", rcDz != 0)
+    return 0
+}

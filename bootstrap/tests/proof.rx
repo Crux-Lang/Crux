@@ -1,0 +1,94 @@
+fn testTargetsAndWireCaps() -> i64 {
+    let lin: i64 = parseTarget("x86_64-linux-none")
+    let andr: i64 = parseTarget("aarch64-android-none")
+    let mac: i64 = parseTarget("aarch64-macos-none")
+    let win: i64 = parseTarget("x86_64-windows-none")
+    let obsd: i64 = parseTarget("x86_64-openbsd-none")
+    let wasi: i64 = parseTarget("wasm32-wasi-none")
+
+    btCheckEq("linux x64 page size", targetPage(lin), 4096)
+    btCheckEq("android 15+ page size", targetPage(andr), 16384)
+    btCheckEq("macos arm64 page size", targetPage(mac), 16384)
+    btCheckEq("macos arm64 cacheline", targetLine(mac), 128)
+    btCheckEq("linux x64 cacheline", targetLine(lin), 64)
+    btCheckTrue("macos needs codesign", needsCodesign(mac))
+    btCheckTrue("win64 needs chkstk", needsStackProbe(win))
+    btCheckTrue("openbsd needs pinsyscalls", needsPinSyscalls(obsd))
+    btCheckTrue("arm64 needs bti", needsBti(andr))
+    btCheckEq("wasi uses wasm container", targetFormat(wasi), FormatId.Wasm)
+    btCheckEq("unknown target rejected", parseTarget("fake-os-abi"), TargetId.Unknown)
+
+    let i386l: i64 = parseTarget("i386-linux-none")
+    let i386w: i64 = parseTarget("i386-windows-none")
+    let arm32: i64 = parseTarget("armv7-linux-none")
+    let rv32: i64 = parseTarget("riscv32-linux-none")
+    let thm: i64 = parseTarget("thumbv7m-none-eabi")
+    let msp: i64 = parseTarget("msp430-none-elf")
+    let avr: i64 = parseTarget("avr-none-elf")
+    btCheckEq("x64 word bits == 64", targetBits(lin), 64)
+    btCheckEq("i386 linux word bits == 32", targetBits(i386l), 32)
+    btCheckEq("i386 win32 container == PE32", targetFormat(i386w), FormatId.Pe32)
+    btCheckEq("armv7 linux container == ELF32", targetFormat(arm32), FormatId.Elf32)
+    btCheckEq("riscv32 word bits == 32", targetBits(rv32), 32)
+    btCheckEq("thumbv7m word bits == 32", targetBits(thm), 32)
+    btCheckEq("msp430 word bits == 16", targetBits(msp), 16)
+    btCheckEq("avr word bits == 8", targetBits(avr), 8)
+
+    let allowed: i64 = CapAlloc | CapFs
+    let reachOk: i64 = symbolCap("os_mem_alloc_rw") | symbolCap("os_read")
+    let reachBad: i64 = reachOk | symbolCap("os_net_connect")
+    btCheckEq("allowed caps pass", checkCaps(reachOk, allowed), 0)
+    btCheckEq("disallowed net cap blocked", checkCaps(reachBad, allowed), CapNet)
+    return 0
+}
+
+fn testProofAndFaultChecks() -> i64 {
+    let c2Cert: i64 = mem_alloc(32)
+    let c3Cert: i64 = mem_alloc(32)
+    let diffCert: i64 = mem_alloc(32)
+    vcertInit(c2Cert)
+    vcertChainRule(c2Cert, 101)
+    vcertChainRule(c2Cert, 205)
+    vcertInit(c3Cert)
+    vcertChainRule(c3Cert, 101)
+    vcertChainRule(c3Cert, 205)
+    vcertInit(diffCert)
+    vcertChainRule(diffCert, 101)
+    vcertChainRule(diffCert, 206)
+    btCheckTrue("opt chain matches", mem_eq(c2Cert, c3Cert, 32))
+    btCheckTrue("opt chain detects rule diff", not mem_eq(c2Cert, diffCert, 32))
+
+    let h1: i64 = mem_alloc(65)
+    let h2: i64 = mem_alloc(65)
+    let h3: i64 = mem_alloc(65)
+    let h4: i64 = mem_alloc(65)
+    let h5: i64 = mem_alloc(65)
+    let h6: i64 = mem_alloc(65)
+    let root: i64 = mem_alloc(65)
+    blake3_hex("src", 3, h1)
+    blake3_hex("ddc", 3, h2)
+    bytes_to_hex(c2Cert, 32, h3)
+    blake3_hex("bslu", 4, h4)
+    blake3_hex("lbes", 4, h5)
+    blake3_hex("w128", 4, h6)
+    npwcComputeRoot(h1, h2, h3, h4, h5, h6, root)
+    btCheckTrue("proof envelope verifies", npwcVerifyRoot(h1, h2, h3, h4, h5, h6, root))
+    set8(h4, 'f')
+    btCheckTrue("proof envelope catches tamper", not npwcVerifyRoot(h1, h2, h3, h4, h5, h6, root))
+
+    btCheckEq("baseline passes", lbesCheck(0, 0, 20000000, 1050, 1000, 50, 10200, 10000, 500, 5), LBES_OK)
+    btCheckEq("dynamic sym blocked", lbesCheck(0, 1, 20000000, 1000, 1000, 50, 10000, 10000, 500, 5), LBES_ERR_FORBIDDEN_SYM)
+    btCheckEq("unauth syscall blocked", lbesCheck(1, 0, 20000000, 1000, 1000, 50, 10000, 10000, 500, 5), LBES_ERR_FORBIDDEN_SYM)
+    btCheckEq("lsp rss >= 32MB blocked", lbesCheck(0, 0, 34000000, 1000, 1000, 50, 10000, 10000, 500, 5), LBES_ERR_LSP_RSS)
+    btCheckEq("latency spike blocked", lbesCheck(0, 0, 20000000, 501000, 1000, 50, 10000, 10000, 500, 5), LBES_ERR_ENERGY)
+
+    btCheckEq("bisect locates 6/6 diffs", runFaultInjections(), 6)
+    return 0
+}
+
+fn runTestProofTarget() -> i64 {
+    put_str("\n[4/7] test_proof_target\n")
+    testTargetsAndWireCaps()
+    testProofAndFaultChecks()
+    return 0
+}

@@ -1,0 +1,39 @@
+summon {
+    ./core
+    ./query
+    ./types
+    ./dev
+    ./release
+    ./targets
+    ./frontend
+    ./backend
+    ./features
+    ./c99
+    ./opt
+    ./tasks
+    ./keywords
+    ./wide
+    ./chips
+    ./imports
+}
+
+fn main(argc: i64, argv: Ptr) -> ExitCode {
+    extent_init(268435456)
+    runCoreTests()
+    runQueryTests()
+    runTypeTests()
+    runDevTests()
+    runReleaseTests()
+    runTargetTests()
+    runFrontendTests()
+    runBackendTests()
+    runFeatureTests()
+    runC99Tests()
+    runOptTests()
+    runTaskTests()
+    runKeywordTests()
+    runWideTests()
+    runChipTests()
+    runSummonSystemTests()
+    return testSummary("crux-compiler-stage1")
+}

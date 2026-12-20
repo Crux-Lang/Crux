@@ -1,0 +1,342 @@
+// Flat SSA IR arenas for functions, blocks, instructions, call/phi args, globals, and rodata.
+
+summon ./ops
+
+const InitIrFnCap: i64     = 4096
+const InitIrBlkCap: i64    = 32768
+const InitIrInstCap: i64   = 131072
+const InitIrArgCap: i64    = 131072
+const InitIrGlobCap: i64   = 4096
+const InitRodataCap: i64   = 1048576
+const InitRodataHtCap: i64 = 16384
+
+// Function table columns
+share mut irFnNames: Ptr       = 0
+share mut irFnSkelIds: Ptr     = 0
+share mut irFnBlkStarts: Ptr   = 0
+share mut irFnBlkCounts: Ptr   = 0
+share mut irFnInstStarts: Ptr  = 0
+share mut irFnInstCounts: Ptr  = 0
+share mut irFnParamCounts: Ptr = 0
+share mut irFnFrames: Ptr      = 0
+share mut irFnFlagArr: Ptr     = 0
+share mut irFnRetF64Arr: Ptr   = 0
+mut irFnCap: i64               = 0
+share mut irFnCount: i64       = 0
+share mut irEntryFn: i64       = -1
+
+// Basic block table columns
+share mut irBlkInstStarts: Ptr = 0
+share mut irBlkInstCounts: Ptr = 0
+share mut irBlkSucc0Arr: Ptr   = 0
+share mut irBlkSucc1Arr: Ptr   = 0
+share mut irBlkHeadArr: Ptr    = 0
+share mut irBlkTailArr: Ptr    = 0
+mut irBlkCap: i64              = 0
+share mut irBlkCount: i64      = 0
+
+// Instruction table columns
+share mut irOpArr: Ptr        = 0
+share mut irSecArr: Ptr       = 0
+share mut irTyArr: Ptr        = 0
+share mut irArgAArr: Ptr      = 0
+share mut irArgBArr: Ptr      = 0
+share mut irArgCArr: Ptr      = 0
+share mut irImmArr: Ptr       = 0
+share mut irBlkOfArr: Ptr     = 0
+share mut irNextInBlkArr: Ptr = 0
+mut irInstCap: i64            = 0
+share mut irInstCount: i64    = 0
+
+share mut irArgsArr: Ptr      = 0
+mut irArgCap: i64             = 0
+share mut irArgCount: i64     = 0
+
+share mut irGlobInitArr: Ptr  = 0
+share mut irGlobIsStrArr: Ptr = 0
+mut irGlobCap: i64            = 0
+share mut irGlobCount: i64    = 0
+
+share mut irRodataBuf: Ptr    = 0
+mut irRodataCap: i64          = 0
+share mut irRodataLen: i64    = 0
+mut rodataTable: Ptr          = 0
+mut rodataHtCap: i64          = 0
+mut rodataTableCount: i64     = 0
+
+share mut irCurFn: i64        = -1
+share mut irCurBlk: BlkId     = -1
+
+fn growIrCol(oldBuf: Ptr, count: i64, nextCap: i64, elemBytes: i64) -> Ptr {
+    let nextBuf: Ptr = mem_alloc(nextCap * elemBytes)
+    if oldBuf != 0 and count > 0 { mem_copy(nextBuf, oldBuf, count * elemBytes) }
+    return nextBuf
+}
+
+fn ensureIrFnCap(needed: i64) {
+    if irFnNames != 0 and needed < irFnCap { return }
+    mut nextCap: i64 = if irFnCap > 0 { irFnCap } else { InitIrFnCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    irFnNames       = growIrCol(irFnNames, irFnCount, nextCap, 8)
+    irFnSkelIds     = growIrCol(irFnSkelIds, irFnCount, nextCap, 8)
+    irFnBlkStarts   = growIrCol(irFnBlkStarts, irFnCount, nextCap, 8)
+    irFnBlkCounts   = growIrCol(irFnBlkCounts, irFnCount, nextCap, 8)
+    irFnInstStarts  = growIrCol(irFnInstStarts, irFnCount, nextCap, 8)
+    irFnInstCounts  = growIrCol(irFnInstCounts, irFnCount, nextCap, 8)
+    irFnParamCounts = growIrCol(irFnParamCounts, irFnCount, nextCap, 8)
+    irFnFrames      = growIrCol(irFnFrames, irFnCount, nextCap, 8)
+    irFnFlagArr     = growIrCol(irFnFlagArr, irFnCount, nextCap, 8)
+    irFnRetF64Arr   = growIrCol(irFnRetF64Arr, irFnCount, nextCap, 8)
+    irFnCap = nextCap
+}
+
+fn ensureIrBlkCap(needed: i64) {
+    if irBlkHeadArr != 0 and needed < irBlkCap { return }
+    mut nextCap: i64 = if irBlkCap > 0 { irBlkCap } else { InitIrBlkCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    irBlkInstStarts = growIrCol(irBlkInstStarts, irBlkCount, nextCap, 8)
+    irBlkInstCounts = growIrCol(irBlkInstCounts, irBlkCount, nextCap, 8)
+    irBlkSucc0Arr   = growIrCol(irBlkSucc0Arr, irBlkCount, nextCap, 8)
+    irBlkSucc1Arr   = growIrCol(irBlkSucc1Arr, irBlkCount, nextCap, 8)
+    irBlkHeadArr    = growIrCol(irBlkHeadArr, irBlkCount, nextCap, 4)
+    irBlkTailArr    = growIrCol(irBlkTailArr, irBlkCount, nextCap, 4)
+    irBlkCap = nextCap
+}
+
+fn ensureIrInstCap(needed: i64) {
+    if irOpArr != 0 and needed < irInstCap { return }
+    mut nextCap: i64 = if irInstCap > 0 { irInstCap } else { InitIrInstCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    irOpArr        = growIrCol(irOpArr, irInstCount, nextCap, 1)
+    irSecArr       = growIrCol(irSecArr, irInstCount, nextCap, 1)
+    irTyArr        = growIrCol(irTyArr, irInstCount, nextCap, 2)
+    irArgAArr      = growIrCol(irArgAArr, irInstCount, nextCap, 4)
+    irArgBArr      = growIrCol(irArgBArr, irInstCount, nextCap, 4)
+    irArgCArr      = growIrCol(irArgCArr, irInstCount, nextCap, 4)
+    irImmArr       = growIrCol(irImmArr, irInstCount, nextCap, 8)
+    irBlkOfArr     = growIrCol(irBlkOfArr, irInstCount, nextCap, 4)
+    irNextInBlkArr = growIrCol(irNextInBlkArr, irInstCount, nextCap, 4)
+    irInstCap = nextCap
+}
+
+fn ensureIrArgCap(needed: i64) {
+    if irArgsArr != 0 and needed <= irArgCap { return }
+    mut nextCap: i64 = if irArgCap > 0 { irArgCap } else { InitIrArgCap }
+    while nextCap < needed { nextCap = nextCap * 2 }
+    irArgsArr = growIrCol(irArgsArr, irArgCount, nextCap, 4)
+    irArgCap  = nextCap
+}
+
+fn ensureIrGlobCap(needed: i64) {
+    if irGlobInitArr != 0 and needed < irGlobCap { return }
+    mut nextCap: i64 = if irGlobCap > 0 { irGlobCap } else { InitIrGlobCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    irGlobInitArr  = growIrCol(irGlobInitArr, irGlobCount, nextCap, 8)
+    irGlobIsStrArr = growIrCol(irGlobIsStrArr, irGlobCount, nextCap, 1)
+    irGlobCap      = nextCap
+}
+
+fn ensureRodataCap(needed: i64) {
+    if irRodataBuf != 0 and needed <= irRodataCap { return }
+    mut nextCap: i64 = if irRodataCap > 0 { irRodataCap } else { InitRodataCap }
+    while nextCap < needed { nextCap = nextCap * 2 }
+    irRodataBuf = growIrCol(irRodataBuf, irRodataLen, nextCap, 1)
+    irRodataCap = nextCap
+}
+
+fn hashRodataSlice(ptr: Ptr, len: ByteLen) -> i64 {
+    mut hash: i64 = 2166136261
+    if len > 0 and ptr != 0 {
+        for i of 0..len { hash = (hash ^ get8(ptr + i)) * 16777619 }
+    }
+    return hash
+}
+
+fn growRodataTable() {
+    let nextCap: i64 = rodataHtCap * 2
+    let nextTab: Ptr = mem_alloc(nextCap * 4)
+    mem_zero(nextTab, nextCap * 4)
+    let mask: i64 = nextCap - 1
+    for i of 0..rodataHtCap {
+        let slot: i64 = get32(rodataTable + i * 4)
+        if slot == 0 { continue }
+        let len: ByteLen = get64(irRodataBuf + slot - 8)
+        mut bucket: i64 = hashRodataSlice(irRodataBuf + slot, len) & mask
+        while get32(nextTab + bucket * 4) != 0 {
+            bucket = (bucket + 1) & mask
+        }
+        set32(nextTab + bucket * 4, slot)
+    }
+    rodataTable = nextTab
+    rodataHtCap = nextCap
+}
+
+share fn resetIr() {
+    if irFnNames == 0 {
+        ensureIrFnCap(0)
+        ensureIrBlkCap(0)
+        ensureIrInstCap(0)
+        ensureIrArgCap(1)
+        ensureIrGlobCap(IrGlobUserBase)
+        ensureRodataCap(1)
+        rodataHtCap = InitRodataHtCap
+        rodataTable = mem_alloc(rodataHtCap * 4)
+    }
+    irFnCount = 0
+    irEntryFn = -1
+    irBlkCount = 0
+    irInstCount = 1
+    irArgCount = 0
+    irGlobCount = IrGlobUserBase
+    set64(irGlobInitArr + IrGlobErrFlag * 8, 0)
+    set64(irGlobInitArr + IrGlobErrVal * 8, 0)
+    set8(irGlobIsStrArr + IrGlobErrFlag, 0)
+    set8(irGlobIsStrArr + IrGlobErrVal, 0)
+    irRodataLen = 0
+    mem_zero(rodataTable, rodataHtCap * 4)
+    rodataTableCount = 0
+    irCurFn = -1
+    irCurBlk = -1
+}
+
+share fn addRodataStr(ptr: Ptr, len: ByteLen) -> i64 {
+    if rodataTableCount * 2 >= rodataHtCap { growRodataTable() }
+    let mask: i64 = rodataHtCap - 1
+    mut bucket: i64 = hashRodataSlice(ptr, len) & mask
+    mut probes: i64 = 0
+    while probes < rodataHtCap {
+        let slot: i64 = get32(rodataTable + bucket * 4)
+        if slot == 0 { break }
+        if get64(irRodataBuf + slot - 8) == len and (len == 0 or (ptr != 0 and mem_eq(irRodataBuf + slot, ptr, len))) {
+            return slot
+        }
+        bucket = (bucket + 1) & mask
+        probes += 1
+    }
+    let aligned: i64 = (irRodataLen + 7) & (-8)
+    let payloadOff: i64 = aligned + 8
+    ensureRodataCap(payloadOff + len + 1)
+    set64(irRodataBuf + aligned, len)
+    if len > 0 and ptr != 0 { mem_copy(irRodataBuf + payloadOff, ptr, len) }
+    set8(irRodataBuf + payloadOff + len, 0)
+    irRodataLen = payloadOff + len + 1
+    if get32(rodataTable + bucket * 4) == 0 {
+        set32(rodataTable + bucket * 4, payloadOff)
+        rodataTableCount += 1
+    }
+    return payloadOff
+}
+
+share fn addIrGlobal(initVal: i64, isStr: bool) -> i64 {
+    ensureIrGlobCap(irGlobCount)
+    let idx: i64 = irGlobCount
+    irGlobCount += 1
+    set64(irGlobInitArr + idx * 8, initVal)
+    set8(irGlobIsStrArr + idx, if isStr { 1 } else { 0 })
+    return idx
+}
+
+share fn beginIrFn(name: InternId, skelFnId: i64, paramCount: i64, isEntry: bool, retF64: bool) -> i64 {
+    ensureIrFnCap(irFnCount)
+    let fnId: i64 = irFnCount
+    irFnCount += 1
+    set64(irFnNames + fnId * 8, name)
+    set64(irFnSkelIds + fnId * 8, skelFnId)
+    set64(irFnBlkStarts + fnId * 8, irBlkCount)
+    set64(irFnBlkCounts + fnId * 8, 0)
+    set64(irFnInstStarts + fnId * 8, irInstCount)
+    set64(irFnInstCounts + fnId * 8, 0)
+    set64(irFnParamCounts + fnId * 8, paramCount)
+    set64(irFnFrames + fnId * 8, 0)
+    set64(irFnFlagArr + fnId * 8, if isEntry { IrFnFlagEntry } else { IrFnFlagNone })
+    set64(irFnRetF64Arr + fnId * 8, if retF64 { 1 } else { 0 })
+    if isEntry { irEntryFn = fnId }
+    irCurFn = fnId
+    irCurBlk = -1
+    return fnId
+}
+
+share fn endIrFn() {
+    if irCurFn < 0 { return }
+    set64(irFnBlkCounts + irCurFn * 8, irBlkCount - get64(irFnBlkStarts + irCurFn * 8))
+    set64(irFnInstCounts + irCurFn * 8, irInstCount - get64(irFnInstStarts + irCurFn * 8))
+    irCurFn = -1
+    irCurBlk = -1
+}
+
+share fn newIrBlock() -> BlkId {
+    ensureIrBlkCap(irBlkCount)
+    let blkId: BlkId = irBlkCount
+    irBlkCount += 1
+    set64(irBlkInstStarts + blkId * 8, 0)
+    set64(irBlkInstCounts + blkId * 8, 0)
+    set64(irBlkSucc0Arr + blkId * 8, -1)
+    set64(irBlkSucc1Arr + blkId * 8, -1)
+    set32(irBlkHeadArr + blkId * 4, 0)
+    set32(irBlkTailArr + blkId * 4, 0)
+    return blkId
+}
+
+share fn setIrBlock(blkId: BlkId) {
+    irCurBlk = blkId
+}
+
+share fn blockIsTerminated(blkId: BlkId) -> bool {
+    if blkId < 0 or blkId >= irBlkCount { return true }
+    let tail: i64 = get32(irBlkTailArr + blkId * 4)
+    if tail == 0 { return false }
+    return isTermOp(get8(irOpArr + tail))
+}
+
+share fn emitIr(op: i64, sec: i64, ty: TypeId, a: SsaRef, b: SsaRef, c: SsaRef, imm: i64) -> SsaRef {
+    if irCurBlk < 0 { return RefNone }
+    if blockIsTerminated(irCurBlk) { return RefNone }
+    ensureIrInstCap(irInstCount)
+
+    let id: i64 = irInstCount
+    irInstCount += 1
+    set8(irOpArr + id, op)
+    set8(irSecArr + id, sec)
+    set16(irTyArr + id * 2, ty & 0xFFFF)
+    set32(irArgAArr + id * 4, a)
+    set32(irArgBArr + id * 4, b)
+    set32(irArgCArr + id * 4, c)
+    set64(irImmArr + id * 8, imm)
+    set32(irBlkOfArr + id * 4, irCurBlk)
+    set32(irNextInBlkArr + id * 4, 0)
+
+    let prevTail: i64 = get32(irBlkTailArr + irCurBlk * 4)
+    if prevTail == 0 { set32(irBlkHeadArr + irCurBlk * 4, id) }
+    else { set32(irNextInBlkArr + prevTail * 4, id) }
+    set32(irBlkTailArr + irCurBlk * 4, id)
+
+    set64(irBlkInstCounts + irCurBlk * 8, get64(irBlkInstCounts + irCurBlk * 8) + 1)
+    if op == OpJmp {
+        set64(irBlkSucc0Arr + irCurBlk * 8, imm)
+    } else if op == OpBr {
+        set64(irBlkSucc0Arr + irCurBlk * 8, b)
+        set64(irBlkSucc1Arr + irCurBlk * 8, c)
+    }
+    if (sec & SecFlagSecret) != 0 and irCurFn >= 0 {
+        set64(irFnFlagArr + irCurFn * 8, get64(irFnFlagArr + irCurFn * 8) | IrFnFlagSecret)
+    }
+    return makeInstRef(id)
+}
+
+share fn pushIrArgs(refs: Ptr, count: i64) -> i64 {
+    if count <= 0 { return 0 }
+    ensureIrArgCap(irArgCount + count)
+    let off: i64 = irArgCount
+    for i of 0..count { set32(irArgsArr + (off + i) * 4, get64(refs + i * 8)) }
+    irArgCount += count
+    return off
+}
+
+// Per-instruction field readers
+share fn instOp(id: i64) -> i64   { return get8(irOpArr + id) }
+share fn instSec(id: i64) -> i64  { return get8(irSecArr + id) }
+share fn instType(id: i64) -> i64 { return get16(irTyArr + id * 2) }
+share fn instA(id: i64) -> i64    { return get32(irArgAArr + id * 4) }
+share fn instB(id: i64) -> i64    { return get32(irArgBArr + id * 4) }
+share fn instC(id: i64) -> i64    { return get32(irArgCArr + id * 4) }
+share fn instImm(id: i64) -> i64  { return get64(irImmArr + id * 8) }

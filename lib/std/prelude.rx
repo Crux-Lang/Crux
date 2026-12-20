@@ -1,0 +1,135 @@
+summon bootstrap/core/bytes
+
+share enum ArithErr { Overflow, DivZero }
+
+share struct IntRange {
+    lo: i64,
+    hi: i64
+}
+
+// Tag constants for Option and Result layouts.
+share const OptNone: i64 = 0
+share const OptSome: i64 = 1
+share const ResOk:   i64 = 0
+share const ResErr:  i64 = 1
+
+// Signed 64-bit integer limits.
+share const StdI64Max: i64 = 9223372036854775807
+share const StdI64Min: i64 = -9223372036854775807 - 1
+
+share fn stdMin(a: i64, b: i64) -> i64 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+share fn stdMax(a: i64, b: i64) -> i64 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+share fn stdAbs(val: i64) -> i64 {
+    if val < 0 {
+        return -val
+    }
+    return val
+}
+
+share fn stdClamp(val: i64, lo: i64, hi: i64) -> i64 {
+    if val < lo {
+        return lo
+    }
+    if val > hi {
+        return hi
+    }
+    return val
+}
+
+share fn stdSatAdd(a: i64, b: i64) -> i64 {
+    if b > 0 and a > StdI64Max - b {
+        return StdI64Max
+    }
+    if b < 0 and a < StdI64Min - b {
+        return StdI64Min
+    }
+    return a + b
+}
+
+// Subtract two signed 64-bit integers, saturating on overflow.
+share fn stdSatSub(a: i64, b: i64) -> i64 {
+    if b < 0 and a > StdI64Max + b {
+        return StdI64Max
+    }
+    if b > 0 and a < StdI64Min + b {
+        return StdI64Min
+    }
+    return a - b
+}
+
+share fn stdClampRange(r: IntRange, val: i64) -> i64 {
+    return stdClamp(val, r.lo, r.hi)
+}
+
+share fn stdTryDiv(a: i64, b: i64) -> i64 ! ArithErr {
+    if b == 0 {
+        fail ArithErr.DivZero
+    }
+    if a == StdI64Min and b == -1 {
+        fail ArithErr.Overflow
+    }
+    return a / b
+}
+
+share fn stdTryMul(a: i64, b: i64) -> i64 ! ArithErr {
+    if a == 0 or b == 0 {
+        return 0
+    }
+    let prod: i64 = a * b
+    if prod / a != b {
+        fail ArithErr.Overflow
+    }
+    return prod
+}
+
+// Multiply a and b, storing the result in outPtr and returning false on overflow.
+share fn stdCheckedMul(a: i64, b: i64, outPtr: Ptr) -> bool {
+    mut ok: bool = true
+    let prod: i64 = stdTryMul(a, b) catch {
+        ok = false
+        0
+    }
+    if not ok {
+        return false
+    }
+    set64(outPtr, prod)
+    return true
+}
+
+share fn stdCtEq(a: Ptr, b: Ptr, len: ByteLen) -> bool {
+    mut diff: i64 = 0
+    for i of 0..len {
+        diff |= get8(a + i) ^ get8(b + i)
+    }
+    return diff == 0
+}
+
+share fn stdHashFnv64(ptr: Ptr, len: ByteLen) -> i64 {
+    mut hash: i64 = 0xCBF29CE484222325
+    for i of 0..len {
+        hash = (hash ^ get8(ptr + i)) * 0x100000001B3
+    }
+    return hash
+}
+
+share fn stdPopcount64(val: i64) -> i64 {
+    mut bits: i64 = val
+    mut count: i64 = 0
+    while bits != 0 {
+        bits = bits & (bits - 1)
+        count += 1
+    }
+    return count
+}

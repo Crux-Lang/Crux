@@ -1,0 +1,8 @@
+// Contract wire format entry point
+
+summon abi/contract {
+    fmt
+    keys
+    rec
+    wire
+}

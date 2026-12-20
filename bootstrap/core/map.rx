@@ -1,0 +1,184 @@
+summon ./bytes
+
+enum SlotState {
+    Empty,
+    Used,
+    Tomb,
+}
+
+// Map header field offsets and FNV constants
+const MapOffCap: i64      = 0
+const MapOffCount: i64    = 8
+const MapOffKeys: i64     = 16
+const MapOffVals: i64     = 24
+const MapOffStates: i64   = 32
+const MapOffLens: i64     = 40
+const MapHdrSize: i64     = 48
+const FnvOffsetBasis: i64 = 0x14650FB0739D0383
+const FnvPrime: i64       = 1099511628211
+
+fn isPowerOfTwo(n: i64) -> bool {
+    return n > 0 and (n & (n - 1)) == 0
+}
+
+share fn hash_bytes_fixed(buf: Ptr, len: ByteLen) -> i64 {
+    mut hash: i64 = FnvOffsetBasis
+    for i of 0..len {
+        hash ^= get8(buf + i)
+        hash *= FnvPrime
+    }
+    return hash
+}
+
+share fn hash_cstr_fixed(text: Ptr) -> i64 {
+    return hash_bytes_fixed(text, str_len(text))
+}
+
+fn initMapHeader(map: Map, cap: i64, keys: Ptr, vals: Ptr, states: Ptr, lens: Ptr) -> Map {
+    set64(map + MapOffCap, cap)
+    set64(map + MapOffCount, 0)
+    set64(map + MapOffKeys, keys)
+    set64(map + MapOffVals, vals)
+    set64(map + MapOffStates, states)
+    set64(map + MapOffLens, lens)
+    return map
+}
+
+share fn map_new(capPow2: i64) -> Map {
+    if not isPowerOfTwo(capPow2) { return 0 }
+    let map: Map = mem_alloc(MapHdrSize)
+    let keys: Ptr = mem_alloc(capPow2 * 8)
+    let vals: Ptr = mem_alloc(capPow2 * 8)
+    let states: Ptr = mem_alloc(capPow2)
+    let lens: Ptr = mem_alloc(capPow2 * 8)
+    mem_zero(states, capPow2)
+    return initMapHeader(map, capPow2, keys, vals, states, lens)
+}
+
+fn slotMatches(keys: Ptr, lens: Ptr, slot: i64, key: Ptr, keyLen: ByteLen) -> bool {
+    return get64(lens + slot * 8) == keyLen and mem_eq(get64(keys + slot * 8), key, keyLen)
+}
+
+fn readSlotVal(map: Map, slot: i64) -> i64 {
+    return get64(get64(map + MapOffVals) + slot * 8)
+}
+
+// Overwrite value in existing map slot
+fn updateSlotVal(map: Map, slot: i64, val: i64) -> bool {
+    set64(get64(map + MapOffVals) + slot * 8, val)
+    return true
+}
+
+fn writeSlot(map: Map, slot: i64, key: Ptr, keyLen: ByteLen, val: i64) -> bool {
+    set8(get64(map + MapOffStates) + slot, SlotState.Used)
+    set64(get64(map + MapOffKeys) + slot * 8, key)
+    set64(get64(map + MapOffLens) + slot * 8, keyLen)
+    set64(get64(map + MapOffVals) + slot * 8, val)
+    set64(map + MapOffCount, get64(map + MapOffCount) + 1)
+    return true
+}
+
+// Linear-probe for existing or insertable slot
+fn probeInsertSlot(map: Map, key: Ptr, keyLen: ByteLen, outExisted: Ptr) -> i64 {
+    let cap: i64 = get64(map + MapOffCap)
+    let keys: Ptr = get64(map + MapOffKeys)
+    let states: Ptr = get64(map + MapOffStates)
+    let lens: Ptr = get64(map + MapOffLens)
+    let mask: i64 = cap - 1
+
+    mut idx: i64 = hash_bytes_fixed(key, keyLen) & mask
+    mut firstTomb: i64 = -1
+    set64(outExisted, 0)
+
+    for _probes of 0..cap {
+        let state: i64 = get8(states + idx)
+        when state {
+            SlotState.Empty => {
+                if firstTomb >= 0 { return firstTomb }
+                return idx
+            }
+            SlotState.Tomb => {
+                if firstTomb < 0 { firstTomb = idx }
+            }
+            _ => {
+                if slotMatches(keys, lens, idx, key, keyLen) {
+                    set64(outExisted, 1)
+                    return idx
+                }
+            }
+        }
+        idx = (idx + 1) & mask
+    }
+    return firstTomb
+}
+
+share fn map_set_slice(map: Map, key: Ptr, keyLen: ByteLen, val: i64) -> bool {
+    let existedBox: Ptr = mem_alloc(8)
+    let slot: i64 = probeInsertSlot(map, key, keyLen, existedBox)
+    if slot < 0 { return false }
+    if get64(existedBox) != 0 {
+        return updateSlotVal(map, slot, val)
+    }
+    return writeSlot(map, slot, key, keyLen, val)
+}
+
+share fn map_set(map: Map, key: Ptr, val: i64) -> bool {
+    return map_set_slice(map, key, str_len(key), val)
+}
+
+share fn map_find_slot_slice(map: Map, key: Ptr, keyLen: ByteLen) -> i64 {
+    let cap: i64 = get64(map + MapOffCap)
+    let keys: Ptr = get64(map + MapOffKeys)
+    let states: Ptr = get64(map + MapOffStates)
+    let lens: Ptr = get64(map + MapOffLens)
+    let mask: i64 = cap - 1
+    mut idx: i64 = hash_bytes_fixed(key, keyLen) & mask
+
+    for _probes of 0..cap {
+        let state: i64 = get8(states + idx)
+        when state {
+            SlotState.Empty => { return -1 }
+            SlotState.Used => {
+                if slotMatches(keys, lens, idx, key, keyLen) { return idx }
+            }
+            _ => {}
+        }
+        idx = (idx + 1) & mask
+    }
+    return -1
+}
+
+share fn map_find_slot(map: Map, key: Ptr) -> i64 {
+    return map_find_slot_slice(map, key, str_len(key))
+}
+
+// Look up slice key or return fallback
+share fn map_get_slice(map: Map, key: Ptr, keyLen: ByteLen, fallback: i64) -> i64 {
+    let slot: i64 = map_find_slot_slice(map, key, keyLen)
+    if slot < 0 { return fallback }
+    return readSlotVal(map, slot)
+}
+
+share fn map_has(map: Map, key: Ptr) -> bool {
+    return map_find_slot(map, key) >= 0
+}
+
+// Look up C string key or fallback
+share fn map_get(map: Map, key: Ptr, fallback: i64) -> i64 {
+    let slot: i64 = map_find_slot(map, key)
+    if slot < 0 { return fallback }
+    return readSlotVal(map, slot)
+}
+
+// Tombstone-remove C string key
+share fn map_remove(map: Map, key: Ptr) -> bool {
+    let slot: i64 = map_find_slot(map, key)
+    if slot < 0 { return false }
+    set8(get64(map + MapOffStates) + slot, SlotState.Tomb)
+    set64(map + MapOffCount, get64(map + MapOffCount) - 1)
+    return true
+}
+
+share fn map_len(map: Map) -> i64 {
+    return get64(map + MapOffCount)
+}

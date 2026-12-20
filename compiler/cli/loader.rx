@@ -1,0 +1,369 @@
+// Canonical source loader and structured module path resolver (`std/`, `rt/`, `@org/pkg`, `./`, `../`, project root).
+
+summon {
+    bootstrap/core/bytes
+    bootstrap/core/map
+    core/target
+    diag/text
+}
+
+const InitSourceFilesCap: i64 = 256
+const InitPathSegsCap: i64    = 64
+
+mut sourcePaths: Ptr = 0
+mut sourceBufs: Ptr  = 0
+mut sourceLens: Ptr  = 0
+mut sourceCap: i64   = 0
+mut loadedCount: i64 = 0
+mut sourceMap: Map   = 0
+mut sourceRoot: Ptr  = 0
+mut projectRoot: Ptr = 0
+mut projectHasManifest: bool = false
+mut projectLibRoot: Ptr = 0
+
+share mut loaderLastAttempted: Ptr = 0
+share mut loaderLastEscaped: bool  = false
+
+fn fileExists(path: Ptr) -> bool {
+    let st: Ptr = mem_alloc(144)
+    return os_stat_size(path, st) >= 0
+}
+
+// Collapse `.`, `..`, and duplicate `/` into a deterministic canonical path
+share fn canonicalizePath(path: Ptr) -> Ptr {
+    if path == 0 { return "" }
+    let rawLen: ByteLen = str_len(path)
+    if rawLen == 0 { return "." }
+
+    let isAbs: bool = get8(path) == '/'
+    mut segCap: i64 = InitPathSegsCap
+    mut segPtrs: Ptr = mem_alloc(segCap * 8)
+    mut segLens: Ptr = mem_alloc(segCap * 8)
+    mut segCount: i64 = 0
+
+    mut i: i64 = 0
+    while i < rawLen {
+        while i < rawLen and get8(path + i) == '/' { i += 1 }
+        if i >= rawLen { break }
+        let start: i64 = i
+        while i < rawLen and get8(path + i) != '/' { i += 1 }
+        let slen: i64 = i - start
+
+        if slen == 1 and get8(path + start) == '.' {
+            continue
+        }
+        if slen == 2 and get8(path + start) == '.' and get8(path + start + 1) == '.' {
+            if segCount > 0 {
+                let topPtr: Ptr = get64(segPtrs + (segCount - 1) * 8)
+                let topLen: i64 = get64(segLens + (segCount - 1) * 8)
+                if not (topLen == 2 and get8(topPtr) == '.' and get8(topPtr + 1) == '.') {
+                    segCount -= 1
+                    continue
+                }
+            }
+            if isAbs {
+                continue
+            }
+        }
+        if segCount >= segCap {
+            let nextCap: i64 = segCap * 2
+            let nextPtrs: Ptr = mem_alloc(nextCap * 8)
+            let nextLens: Ptr = mem_alloc(nextCap * 8)
+            mem_copy(nextPtrs, segPtrs, segCount * 8)
+            mem_copy(nextLens, segLens, segCount * 8)
+            segPtrs = nextPtrs
+            segLens = nextLens
+            segCap  = nextCap
+        }
+        set64(segPtrs + segCount * 8, path + start)
+        set64(segLens + segCount * 8, slen)
+        segCount += 1
+    }
+
+    mut outLen: i64 = if isAbs { 1 } else { 0 }
+    for si of 0..segCount {
+        if si > 0 { outLen += 1 }
+        outLen += get64(segLens + si * 8)
+    }
+    if outLen == 0 { return if isAbs { "/" } else { "." } }
+
+    let out: Ptr = mem_alloc(outLen + 1)
+    mut pos: i64 = 0
+    if isAbs {
+        set8(out + pos, '/')
+        pos += 1
+    }
+    for si of 0..segCount {
+        if si > 0 {
+            set8(out + pos, '/')
+            pos += 1
+        }
+        let sp: Ptr = get64(segPtrs + si * 8)
+        let sl: i64 = get64(segLens + si * 8)
+        mem_copy(out + pos, sp, sl)
+        pos += sl
+    }
+    set8(out + pos, 0)
+    return out
+}
+
+fn toAbsCanonical(path: Ptr) -> Ptr {
+    if path == 0 or str_len(path) == 0 { return "." }
+    if get8(path) == '/' { return canonicalizePath(path) }
+    let cwdBuf: Ptr = mem_alloc(1024)
+    if os_getcwd(cwdBuf, 1024) <= 0 { return canonicalizePath(path) }
+    return canonicalizePath(join_path(cwdBuf, path))
+}
+
+share fn dirOf(path: Ptr) -> Ptr {
+    let len: ByteLen = str_len(path)
+    mut slash: i64 = -1
+    for i of 0..len {
+        if get8(path + i) == '/' { slash = i }
+    }
+    if slash < 0 { return "." }
+    if slash == 0 { return "/" }
+    let out: Ptr = mem_alloc(slash + 1)
+    mem_copy(out, path, slash)
+    set8(out + slash, 0)
+    return out
+}
+
+fn discoverProjectRoots(startDir: Ptr) {
+    projectRoot = startDir
+    projectHasManifest = false
+    projectLibRoot = 0
+
+    mut dir: Ptr = startDir
+    for step of 0..12 {
+        let manifest: Ptr = join_path(dir, "crux.rxd")
+        if not projectHasManifest and fileExists(manifest) {
+            projectRoot = dir
+            projectHasManifest = true
+        }
+        let libStd: Ptr = join_path(dir, "lib/std")
+        if projectLibRoot == 0 and fileExists(libStd) {
+            projectLibRoot = join_path(dir, "lib")
+        }
+        let up: Ptr = dirOf(dir)
+        if str_eq(up, dir) { break }
+        dir = up
+    }
+    if projectLibRoot == 0 and fileExists("lib/std") {
+        projectLibRoot = toAbsCanonical("lib")
+    }
+}
+
+fn ensureSourceCap(needed: i64) {
+    if sourcePaths != 0 and needed < sourceCap { return }
+    mut nextCap: i64 = if sourceCap > 0 { sourceCap } else { InitSourceFilesCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    let nextPaths: Ptr = mem_alloc(nextCap * 8)
+    let nextBufs: Ptr  = mem_alloc(nextCap * 8)
+    let nextLens: Ptr  = mem_alloc(nextCap * 8)
+    if sourcePaths != 0 and loadedCount > 0 {
+        mem_copy(nextPaths, sourcePaths, loadedCount * 8)
+        mem_copy(nextBufs, sourceBufs, loadedCount * 8)
+        mem_copy(nextLens, sourceLens, loadedCount * 8)
+    }
+    sourcePaths = nextPaths
+    sourceBufs  = nextBufs
+    sourceLens  = nextLens
+    sourceCap   = nextCap
+}
+
+share fn resetLoader(root: Ptr) {
+    sourceCap = InitSourceFilesCap
+    sourcePaths = mem_alloc(sourceCap * 8)
+    sourceBufs = mem_alloc(sourceCap * 8)
+    sourceLens = mem_alloc(sourceCap * 8)
+    loadedCount = 0
+    sourceMap = map_new(1024)
+    sourceRoot = toAbsCanonical(root)
+    discoverProjectRoots(sourceRoot)
+    loaderLastAttempted = 0
+    loaderLastEscaped = false
+}
+
+share fn joinModPath(base: Ptr, mod: Ptr) -> Ptr {
+    let baseLen: ByteLen = str_len(base)
+    let modLen: ByteLen = str_len(mod)
+    let out: Ptr = mem_alloc(baseLen + 1 + modLen + 4)
+    mem_copy(out, base, baseLen)
+    set8(out + baseLen, '/')
+    for i of 0..modLen {
+        let ch: i64 = get8(mod + i)
+        if ch == '.' { set8(out + baseLen + 1 + i, '/') }
+        else { set8(out + baseLen + 1 + i, ch) }
+    }
+    mem_copy(out + baseLen + 1 + modLen, ".rx", 4)
+    return canonicalizePath(out)
+}
+
+fn joinSlashRx(base: Ptr, rel: Ptr) -> Ptr {
+    let baseLen: ByteLen = str_len(base)
+    let relLen: ByteLen = str_len(rel)
+    let out: Ptr = mem_alloc(baseLen + 1 + relLen + 4)
+    mem_copy(out, base, baseLen)
+    set8(out + baseLen, '/')
+    mem_copy(out + baseLen + 1, rel, relLen)
+    mem_copy(out + baseLen + 1 + relLen, ".rx", 4)
+    return canonicalizePath(out)
+}
+
+fn pathWithinRoot(cand: Ptr, root: Ptr) -> bool {
+    let rlen: ByteLen = str_len(root)
+    if rlen == 0 { return true }
+    if not str_starts_with(cand, root) { return false }
+    let clen: ByteLen = str_len(cand)
+    if clen == rlen { return true }
+    return get8(cand + rlen) == '/'
+}
+
+share fn loadSource(path: Ptr) -> i64 {
+    let canon: Ptr = toAbsCanonical(path)
+    if sourceMap == 0 { resetLoader(dirOf(canon)) }
+    let seen: i64 = map_get(sourceMap, canon, -1)
+    if seen >= 0 { return seen }
+    ensureSourceCap(loadedCount)
+
+    let buf: Ptr = read_whole_file(canon)
+    if buf == 0 { return -1 }
+    let len: ByteLen = io_last_len
+
+    let id: i64 = loadedCount
+    loadedCount += 1
+    let pathLen: ByteLen = str_len(canon)
+    let copy: Ptr = mem_alloc(pathLen + 1)
+    mem_copy(copy, canon, pathLen + 1)
+
+    set64(sourcePaths + id * 8, copy)
+    set64(sourceBufs + id * 8, buf)
+    set64(sourceLens + id * 8, len)
+    map_set(sourceMap, copy, id)
+    registerDiagFile(id, copy, buf, len)
+    return id
+}
+
+fn tryLoadCandidate(cand: Ptr) -> i64 {
+    if loaderLastAttempted == 0 { loaderLastAttempted = cand }
+    return loadSource(cand)
+}
+
+// Resolve a normalized slash/scoped/relative/legacy module path to a canonical FileId
+share fn resolveSummonPath(owner: i64, rawPath: Ptr, pathFlags: i64) -> i64 {
+    loaderLastAttempted = 0
+    loaderLastEscaped = false
+
+    let ownerDir: Ptr = if owner >= 0 and owner < loadedCount {
+        dirOf(get64(sourcePaths + owner * 8))
+    } else {
+        sourceRoot
+    }
+
+    // 1. Relative sibling (`./...`) or parent (`../...`) - strictly relative to importing file
+    if (pathFlags & (PathFlagRelCur | PathFlagRelParent)) != 0 {
+        let cand: Ptr = joinSlashRx(ownerDir, rawPath)
+        loaderLastAttempted = cand
+        if (pathFlags & PathFlagRelParent) != 0 and projectHasManifest and not pathWithinRoot(cand, projectRoot) {
+            loaderLastEscaped = true
+            return -1
+        }
+        return loadSource(cand)
+    }
+
+    // 2. Scoped external package (`@org/pkg` or `@org/pkg/sub`)
+    if (pathFlags & PathFlagScoped) != 0 {
+        if projectRoot != 0 {
+            let pkgDir: Ptr = join_path(projectRoot, "packages")
+            let inPackages: i64 = tryLoadCandidate(joinSlashRx(pkgDir, rawPath))
+            if inPackages >= 0 { return inPackages }
+            let inVendor: i64 = tryLoadCandidate(joinSlashRx(join_path(projectRoot, "vendor"), rawPath))
+            if inVendor >= 0 { return inVendor }
+            let inRoot: i64 = tryLoadCandidate(joinSlashRx(projectRoot, rawPath))
+            if inRoot >= 0 { return inRoot }
+            // Package root entry: packages/@org/pkg/src/main.rx
+            let pkgEntry: Ptr = canonicalizePath(join_path(join_path(pkgDir, rawPath), "src/main.rx"))
+            let inEntry: i64 = tryLoadCandidate(pkgEntry)
+            if inEntry >= 0 { return inEntry }
+        }
+        return tryLoadCandidate(joinSlashRx(join_path(ownerDir, "packages"), rawPath))
+    }
+
+    // 3. Built-in `std/...` or `rt/...` paths (slash or legacy dot)
+    if str_starts_with(rawPath, "std/") or str_starts_with(rawPath, "rt/") {
+        if projectRoot != 0 {
+            let inProjectLib: i64 = tryLoadCandidate(joinSlashRx(join_path(projectRoot, "lib"), rawPath))
+            if inProjectLib >= 0 { return inProjectLib }
+            let inProjectRoot: i64 = tryLoadCandidate(joinSlashRx(projectRoot, rawPath))
+            if inProjectRoot >= 0 { return inProjectRoot }
+        }
+        if projectLibRoot != 0 {
+            let inLibRoot: i64 = tryLoadCandidate(joinSlashRx(projectLibRoot, rawPath))
+            if inLibRoot >= 0 { return inLibRoot }
+        }
+        let inOwnerDir: i64 = tryLoadCandidate(joinSlashRx(ownerDir, rawPath))
+        if inOwnerDir >= 0 { return inOwnerDir }
+    }
+
+    // 4. Project-root path (`cli/tools`, `strbuf`) or legacy dot-path (`cli.tools`)
+    if (pathFlags & PathFlagSlash) != 0 {
+        if projectRoot != 0 {
+            let inProject: i64 = tryLoadCandidate(joinSlashRx(projectRoot, rawPath))
+            if inProject >= 0 { return inProject }
+        }
+        if sourceRoot != 0 {
+            let inSourceRoot: i64 = tryLoadCandidate(joinSlashRx(sourceRoot, rawPath))
+            if inSourceRoot >= 0 { return inSourceRoot }
+        }
+        mut dir: Ptr = ownerDir
+        for step of 0..6 {
+            let found: i64 = tryLoadCandidate(joinSlashRx(dir, rawPath))
+            if found >= 0 { return found }
+            let parentDir: Ptr = dirOf(dir)
+            if str_eq(parentDir, dir) { break }
+            dir = parentDir
+        }
+        return -1
+    }
+
+    // Legacy dot-path resolution (preserves full compatibility with existing `crux/` sources)
+    return resolveSummon(owner, rawPath)
+}
+
+share fn resolveSummon(owner: i64, mod: Ptr) -> i64 {
+    if owner >= 0 and owner < loadedCount {
+        mut dir: Ptr = dirOf(get64(sourcePaths + owner * 8))
+        for step of 0..6 {
+            let found: i64 = tryLoadCandidate(joinModPath(dir, mod))
+            if found >= 0 { return found }
+            let parentDir: Ptr = dirOf(dir)
+            if str_eq(parentDir, dir) { break }
+            dir = parentDir
+        }
+    }
+    if projectRoot != 0 {
+        let inProject: i64 = tryLoadCandidate(joinModPath(projectRoot, mod))
+        if inProject >= 0 { return inProject }
+    }
+    if projectLibRoot != 0 {
+        let inLibRoot: i64 = tryLoadCandidate(joinModPath(projectLibRoot, mod))
+        if inLibRoot >= 0 { return inLibRoot }
+    }
+    if sourceRoot != 0 {
+        let inSourceRoot: i64 = tryLoadCandidate(joinModPath(sourceRoot, mod))
+        if inSourceRoot >= 0 { return inSourceRoot }
+        let parentRoot: Ptr = dirOf(sourceRoot)
+        if not str_eq(parentRoot, sourceRoot) {
+            let inParentRoot: i64 = tryLoadCandidate(joinModPath(parentRoot, mod))
+            if inParentRoot >= 0 { return inParentRoot }
+        }
+    }
+    return -1
+}
+
+// Accessors for loaded source file metadata
+share fn sourcePath(id: i64) -> Ptr         { return get64(sourcePaths + id * 8) }
+share fn sourceBuf(id: i64) -> Ptr          { return get64(sourceBufs + id * 8) }
+share fn sourceLen(id: i64) -> ByteLen      { return get64(sourceLens + id * 8) }
+share fn loaderProjectRoot() -> Ptr         { return projectRoot }

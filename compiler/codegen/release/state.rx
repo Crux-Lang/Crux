@@ -1,0 +1,161 @@
+summon ./tables
+
+share fn relIsSmallImm(ref: SsaRef) -> bool {
+    if refTag(ref) != RefTagInst {
+        return false
+    }
+    let id: InstId = refIdx(ref)
+    if instOp(id) != OpIConst {
+        return false
+    }
+    let val: i64 = instImm(id)
+    return val >= -2147483648 and val <= 2147483647
+}
+
+share fn relInstReg(id: InstId) -> RegId {
+    let aliasReg: i64 = get8(relAliasReg + id)
+    if aliasReg != RelNoReg {
+        return aliasReg
+    }
+    let reg: i64 = get8(relRegOf + id)
+    if reg == RelNoReg {
+        return -1
+    }
+    return reg
+}
+
+share fn relInstXmm(id: InstId) -> i64 {
+    let aliasXmm: i64 = get8(relAliasXmm + id)
+    if aliasXmm != RelNoReg {
+        return aliasXmm
+    }
+    let xmm: i64 = get8(relXmmOf + id)
+    if xmm == RelNoReg {
+        return -1
+    }
+    return xmm
+}
+
+share fn relRefReg(ref: SsaRef) -> RegId {
+    let tag: i64 = refTag(ref)
+    let idx: i64 = refIdx(ref)
+    if tag == RefTagParam and idx < 6 {
+        return get64(relParamReg + idx * 8)
+    }
+    if tag == RefTagInst and instOp(idx) != OpIConst {
+        return relInstReg(idx)
+    }
+    return -1
+}
+
+share fn relRefXmm(ref: SsaRef) -> i64 {
+    if refTag(ref) != RefTagInst {
+        return -1
+    }
+    let idx: InstId = refIdx(ref)
+    if instOp(idx) == OpFConst {
+        let bits: i64 = instImm(idx)
+        for fi of 0..relFConstCount {
+            if get64(relFConstBits + fi * 8) == bits {
+                return get64(relFConstXmm + fi * 8)
+            }
+        }
+    }
+    return relInstXmm(idx)
+}
+
+// Materialize an SSA value reference into dstReg from register, immediate, or stack slot.
+share fn relLoadRef(dstReg: RegId, ref: SsaRef) {
+    let tag: i64 = refTag(ref)
+    let idx: i64 = refIdx(ref)
+    if tag == RefTagNone {
+        x64MovRi32Sext(dstReg, 0)
+        return
+    }
+    if tag == RefTagParam {
+        if idx < 6 {
+            let paramReg: RegId = get64(relParamReg + idx * 8)
+            if paramReg >= 0 {
+                relStatRegHits += 1
+                if paramReg != dstReg {
+                    x64MovRr(dstReg, paramReg)
+                }
+                return
+            }
+            x64Load64Rbp(dstReg, -get64(relParamOff + idx * 8))
+            return
+        }
+        x64Load64Rbp(dstReg, 16 + (idx - 6) * 8)
+        return
+    }
+    if instOp(idx) == OpIConst {
+        x64MovRi32Sext(dstReg, instImm(idx))
+        return
+    }
+    if instOp(idx) == OpFConst {
+        x64MovRi64(dstReg, instImm(idx))
+        return
+    }
+    let homeReg: RegId = relInstReg(idx)
+    if homeReg >= 0 {
+        relStatRegHits += 1
+        if homeReg != dstReg {
+            x64MovRr(dstReg, homeReg)
+        }
+        return
+    }
+    let homeXmm: i64 = relInstXmm(idx)
+    if homeXmm >= 0 {
+        x64MovqRXmm(dstReg, homeXmm)
+        return
+    }
+    x64Load64Rbp(dstReg, -get64(relSlotOff + idx * 8))
+}
+
+share fn relStoreInst(id: InstId, srcReg: RegId) {
+    let homeReg: RegId = relInstReg(id)
+    if homeReg >= 0 {
+        if homeReg != srcReg {
+            x64MovRr(homeReg, srcReg)
+        }
+        return
+    }
+    let homeXmm: i64 = relInstXmm(id)
+    if homeXmm >= 0 {
+        x64MovqXmmR(homeXmm, srcReg)
+        return
+    }
+    let off: i64 = get64(relSlotOff + id * 8)
+    if off > 0 {
+        x64Store64Rbp(-off, srcReg)
+    }
+}
+
+share fn relLoadXmm(dstXmm: i64, ref: SsaRef) {
+    let homeXmm: i64 = relRefXmm(ref)
+    if homeXmm >= 0 {
+        relStatRegHits += 1
+        x64Movapd(dstXmm, homeXmm)
+        return
+    }
+    relLoadRef(X64Rax, ref)
+    x64MovqXmmR(dstXmm, X64Rax)
+}
+
+share fn relStoreXmm(id: InstId, srcXmm: i64) {
+    let homeXmm: i64 = relInstXmm(id)
+    if homeXmm >= 0 {
+        x64Movapd(homeXmm, srcXmm)
+        return
+    }
+    x64MovqRXmm(X64Rax, srcXmm)
+    relStoreInst(id, X64Rax)
+}
+
+share fn relRecordJumpPatch(patchOff: i64, targetBlk: BlockId) {
+    if relJumpCount < RelMaxPatches {
+        set64(relJumpOff + relJumpCount * 8, patchOff)
+        set64(relJumpTgt + relJumpCount * 8, targetBlk)
+        relJumpCount += 1
+    }
+}

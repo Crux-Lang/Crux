@@ -1,0 +1,192 @@
+mut btPassed: i64 = 0
+mut btFailed: i64 = 0
+
+fn btCheckTrue(name: i64, cond: bool) -> i64 {
+    if cond {
+        btPassed = btPassed + 1
+        put_str("  [PASS] ")
+        put_str(name)
+        put_str("\n")
+    } else {
+        btFailed = btFailed + 1
+        put_str("  [FAIL] ")
+        put_str(name)
+        put_str("\n")
+    }
+    return 0
+}
+
+fn btCheckEq(name: i64, got: i64, want: i64) -> i64 {
+    if got == want {
+        btPassed = btPassed + 1
+        put_str("  [PASS] ")
+        put_str(name)
+        put_str("\n")
+    } else {
+        btFailed = btFailed + 1
+        put_str("  [FAIL] ")
+        put_str(name)
+        put_str(" (got ")
+        put_int(got)
+        put_str(", want ")
+        put_int(want)
+        put_str(")\n")
+    }
+    return 0
+}
+
+fn btCheckStrEq(name: i64, got: i64, want: i64) -> i64 {
+    if str_eq(got, want) {
+        btPassed = btPassed + 1
+        put_str("  [PASS] ")
+        put_str(name)
+        put_str("\n")
+    } else {
+        btFailed = btFailed + 1
+        put_str("  [FAIL] ")
+        put_str(name)
+        put_str(" (got '")
+        put_str(got)
+        put_str("', want '")
+        put_str(want)
+        put_str("')\n")
+    }
+    return 0
+}
+
+fn btCheckOutEq(name: i64, gotPtr: i64, gotLen: i64, want: i64) -> i64 {
+    let wl: i64 = str_len(want)
+    if gotPtr != 0 and gotLen == wl and mem_eq(gotPtr, want, wl) {
+        btPassed = btPassed + 1
+        put_str("  [PASS] ")
+        put_str(name)
+        put_str("\n")
+    } else {
+        btFailed = btFailed + 1
+        put_str("  [FAIL] ")
+        put_str(name)
+        put_str(" (got_len=")
+        put_int(gotLen)
+        put_str(" want_len=")
+        put_int(wl)
+        put_str(")\n")
+    }
+    return 0
+}
+
+fn bufContainsBytes(hay: i64, hlen: i64, needle: i64, nlen: i64) -> bool {
+    if hay == 0 or needle == 0 or nlen <= 0 or nlen > hlen { return false }
+    let lim: i64 = hlen - nlen + 1
+    for i of 0..lim {
+        if mem_eq(hay + i, needle, nlen) { return true }
+    }
+    return false
+}
+
+fn strCat2(a: i64, b: i64) -> i64 {
+    let al: i64 = str_len(a)
+    let bl: i64 = str_len(b)
+    let out: i64 = mem_alloc(al + bl + 1)
+    mem_copy(out, a, al)
+    mem_copy(out + al, b, bl)
+    set8(out + al + bl, 0)
+    return out
+}
+
+fn strCat3(a: i64, b: i64, c: i64) -> i64 {
+    return strCat2(strCat2(a, b), c)
+}
+
+mut capOutPtr: i64 = 0
+mut capOutLen: i64 = 0
+mut capSeq: i64     = 0
+
+fn intToCstr(vIn: i64) -> i64 {
+    let tmp: i64 = mem_alloc(32)
+    mut v: i64 = vIn
+    if v < 0 { v = -v }
+    mut i: i64 = 30
+    set8(tmp + 31, 0)
+    if v == 0 { set8(tmp + i, '0') return tmp + i }
+    while v > 0 and i >= 0 {
+        set8(tmp + i, '0' + (v % 10))
+        v = v / 10
+        i -= 1
+    }
+    return tmp + i + 1
+}
+
+fn runShCapture(cmd: i64) -> i64 {
+    capSeq += 1
+    let tag: i64 = strCat3(intToCstr(os_getpid()), "_", intToCstr(capSeq))
+    let capFile: i64 = strCat3("/tmp/p7_cap_", tag, ".out")
+    os_unlink(capFile)
+    let full: i64 = strCat3(strCat3("(", cmd, ") > "), capFile, "")
+    let av: i64 = mem_alloc(32)
+    set64(av + 0, "/bin/sh")
+    set64(av + 8, "-c")
+    set64(av + 16, full)
+    set64(av + 24, 0)
+    let rc: i64 = os_spawn_wait("/bin/sh", av)
+    let buf: i64 = read_whole_file(capFile)
+    let n: i64 = io_last_len
+    os_unlink(capFile)
+    if buf == 0 {
+        capOutPtr = ""
+        capOutLen = 0
+    } else {
+        capOutPtr = buf
+        capOutLen = n
+    }
+    return rc
+}
+
+fn runBinCapture(exe: i64) -> i64 {
+    return runShCapture(exe)
+}
+
+fn runRunnerCapture(runner: i64, arg1: i64) -> i64 {
+    return runShCapture(strCat3(runner, " ", arg1))
+}
+
+fn runRunner2Capture(runner: i64, arg1: i64, arg2: i64) -> i64 {
+    return runShCapture(strCat3(strCat3(runner, " ", arg1), " ", arg2))
+}
+
+fn appendStr(dst: i64, pos: i64, s: i64) -> i64 {
+    let n: i64 = str_len(s)
+    mem_copy(dst + pos, s, n)
+    set8(dst + pos + n, 0)
+    return pos + n
+}
+
+fn expectedIntWidthsStdout() -> i64 {
+    let b: i64 = mem_alloc(1200)
+    mut p: i64 = 0
+    p = appendStr(b, p, "0\n-56\n18446744073709551615\n")
+    p = appendStr(b, p, "340282366920938463463374607431768211455\n")
+    p = appendStr(b, p, "-170141183460469231731687303715884105728\n")
+    p = appendStr(b, p, "295232799039604140847618609643520000000\n")
+
+    p = appendStr(b, p, "1797693134862315907729305190789024733617976978942306572734300811577326758055009631327084773224075360211201138798713933576587897688144166224928474306394741243777")
+    p = appendStr(b, p, "67893424865485276302219601246094119453082952085005768838150682342462881473913110540827237163350510684586298239947245938479716304835356329624224137215\n")
+
+    p = appendStr(b, p, "-8988465674311579538646525953945123668089884894711532863671504057886633790275048156635423866120376801056005693993569667882939488440720831124642371531973706218888")
+    p = appendStr(b, p, "3946712432742638151109800623047059726541476042502884419075341171231440736956555270413618581675255342293149119973622969239858152417678164812112068608\n")
+
+    p = appendStr(b, p, "7257415615307998967396728211129263114716991681296451376543577798900561843401706157852350749242617459511490991237838520776666022565442753025328900773207510902400")
+    p = appendStr(b, p, "430280058295603966612599658257104398558294257568966313439612262571094946806711205568880457193340212661452800000000000000000000000000000000000000000\n")
+    return b
+}
+
+fn btSummary(suite: i64) -> i64 {
+    put_str("==> ")
+    put_str(suite)
+    put_str(": ")
+    put_int(btPassed)
+    put_str(" passed, ")
+    put_int(btFailed)
+    put_str(" failed\n")
+    if btFailed > 0 { return 1 }
+    return 0
+}

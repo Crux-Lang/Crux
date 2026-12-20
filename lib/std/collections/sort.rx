@@ -1,0 +1,150 @@
+summon bootstrap/core/bytes
+
+// Minimum run length built with insertion sort.
+const SortSmallRun: i64 = 24
+
+fn insertionSortRange(arr: Ptr, lo: i64, hi: i64) {
+    for i of (lo + 1)..hi {
+        let key: i64 = get64(arr + i * 8)
+        mut j: i64 = i - 1
+        while j >= lo and get64(arr + j * 8) > key {
+            set64(arr + (j + 1) * 8, get64(arr + j * 8))
+            j -= 1
+        }
+        set64(arr + (j + 1) * 8, key)
+    }
+}
+
+// Reverse elements in [lo, hi) in place.
+fn reverseRange(arr: Ptr, lo: i64, hi: i64) {
+    mut left: i64 = lo
+    mut right: i64 = hi - 1
+    while left < right {
+        let tmp: i64 = get64(arr + left * 8)
+        set64(arr + left * 8, get64(arr + right * 8))
+        set64(arr + right * 8, tmp)
+        left += 1
+        right -= 1
+    }
+}
+
+fn mergeRuns(arr: Ptr, scratch: Ptr, lo: i64, mid: i64, hi: i64) {
+    if get64(arr + (mid - 1) * 8) <= get64(arr + mid * 8) {
+        return
+    }
+    let leftLen: i64 = mid - lo
+    mem_copy(scratch, arr + lo * 8, leftLen * 8)
+
+    mut li: i64 = 0
+    mut ri: i64 = mid
+    mut dst: i64 = lo
+    while li < leftLen and ri < hi {
+        let leftVal: i64 = get64(scratch + li * 8)
+        let rightVal: i64 = get64(arr + ri * 8)
+        if leftVal <= rightVal {
+            set64(arr + dst * 8, leftVal)
+            li += 1
+        } else {
+            set64(arr + dst * 8, rightVal)
+            ri += 1
+        }
+        dst += 1
+    }
+    while li < leftLen {
+        set64(arr + dst * 8, get64(scratch + li * 8))
+        li += 1
+        dst += 1
+    }
+}
+
+share fn driftsortI64(arr: Ptr, count: i64) {
+    if count <= 1 {
+        return
+    }
+    if count <= SortSmallRun {
+        insertionSortRange(arr, 0, count)
+        return
+    }
+
+    let runsLo: Ptr = mem_alloc((count / 2 + 4) * 8)
+    let runsHi: Ptr = mem_alloc((count / 2 + 4) * 8)
+    mut runCount: i64 = 0
+    mut pos: i64 = 0
+    while pos < count {
+        let start: i64 = pos
+        pos += 1
+        if pos < count and get64(arr + pos * 8) < get64(arr + (pos - 1) * 8) {
+            while pos < count and get64(arr + pos * 8) < get64(arr + (pos - 1) * 8) {
+                pos += 1
+            }
+            reverseRange(arr, start, pos)
+        } else {
+            while pos < count and get64(arr + pos * 8) >= get64(arr + (pos - 1) * 8) {
+                pos += 1
+            }
+        }
+        if pos - start < SortSmallRun and pos < count {
+            mut end: i64 = start + SortSmallRun
+            if end > count {
+                end = count
+            }
+            insertionSortRange(arr, start, end)
+            pos = end
+        }
+        set64(runsLo + runCount * 8, start)
+        set64(runsHi + runCount * 8, pos)
+        runCount += 1
+    }
+
+    let scratch: Ptr = mem_alloc(count * 8)
+    while runCount > 1 {
+        mut outCount: i64 = 0
+        mut i: i64 = 0
+        while i < runCount {
+            if i + 1 < runCount {
+                let lo: i64 = get64(runsLo + i * 8)
+                let mid: i64 = get64(runsHi + i * 8)
+                let hi: i64 = get64(runsHi + (i + 1) * 8)
+                mergeRuns(arr, scratch, lo, mid, hi)
+                set64(runsLo + outCount * 8, lo)
+                set64(runsHi + outCount * 8, hi)
+                outCount += 1
+                i += 2
+            } else {
+                set64(runsLo + outCount * 8, get64(runsLo + i * 8))
+                set64(runsHi + outCount * 8, get64(runsHi + i * 8))
+                outCount += 1
+                i += 1
+            }
+        }
+        runCount = outCount
+    }
+}
+
+share fn driftsortIsSorted(arr: Ptr, count: i64) -> bool {
+    for i of 1..count {
+        if get64(arr + (i - 1) * 8) > get64(arr + i * 8) {
+            return false
+        }
+    }
+    return true
+}
+
+// Binary search a sorted array of count i64 values; return index or -1.
+share fn binarySearchI64(arr: Ptr, count: i64, target: i64) -> i64 {
+    mut lo: i64 = 0
+    mut hi: i64 = count - 1
+    while lo <= hi {
+        let mid: i64 = lo + ((hi - lo) >> 1)
+        let val: i64 = get64(arr + mid * 8)
+        if val == target {
+            return mid
+        }
+        if val < target {
+            lo = mid + 1
+        } else {
+            hi = mid - 1
+        }
+    }
+    return -1
+}

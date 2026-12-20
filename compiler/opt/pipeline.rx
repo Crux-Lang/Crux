@@ -1,0 +1,90 @@
+// Release optimization pipeline driver running all SSA optimization passes.
+//
+// Pass order:
+//   1. `memslice` + `promote` lift non-escaping allocas into SSA registers before CFG/value
+//      passes run so store-forwarding, GVN/simplify, and known-bits see clean SSA edges.
+//   2. `ifconv` runs early so secret branches become constant-time `OpCtSelect` before CSE.
+//   3. `licm`, `inliner`, and `icf` run once per-function cleanup converges, followed by a
+//      final reachability sweep.
+//
+// Invariant: `stats.wipesBefore == stats.wipesAfter`; no pass may eliminate or sink an
+// `OpWipe` instruction guarding `secret` memory.
+// TODO: add a second lightweight simplify/DCE sweep after `icf` if call-heavy binaries grow.
+
+summon opt/stats
+summon opt/passes {
+    memslice
+    promote
+    storefwd
+    ifconv
+    simplify
+    known
+    licm
+    bce
+    reach
+    inliner
+    icf
+}
+
+const TcoFlagBytes: i64 = 262144
+
+share fn countWipeInsts() -> i64 {
+    mut count: i64 = 0
+    for fnId of 0..irFnCount {
+        let blockStart: BlockId = irFnBlockStart(fnId)
+        let blockEnd: BlockId = blockStart + irFnBlockCount(fnId)
+        for blockId of blockStart..blockEnd {
+            mut id: InstId = blockHead(blockId)
+            while id != 0 {
+                if instOp(id) == OpWipe {
+                    count += 1
+                }
+                id = instNext(id)
+            }
+        }
+    }
+    return count
+}
+
+share fn runReleaseOptPipeline() -> OptStats {
+    mut stats: OptStats = optStatsNew()
+    if tcoTailFlag != 0 {
+        mem_zero(tcoTailFlag, TcoFlagBytes)
+    }
+    initReachable()
+    markReachableFunctions(stats)
+    if optWitnessHash != 0 {
+        vcertInit(optWitnessHash)
+    }
+
+    stats.wipesBefore = countWipeInsts()
+
+    for fnId of 0..irFnCount {
+        if not reachFnIsLive(fnId) { continue }
+        runMemSlicePass(fnId, stats)
+        runPromotePass(fnId, stats)
+        runIfConvPass(fnId, stats)
+        runStoreFwdPass(fnId, stats)
+        runSimplifyPass(fnId, stats)
+        runKnownBitsPass(fnId, stats)
+        runBoundsCheckPass(fnId, stats)
+        runSimplifyPass(fnId, stats)
+    }
+
+    runInlinePass(stats)
+    markReachableFunctions(stats)
+    for fnId of 0..irFnCount {
+        if not reachFnIsLive(fnId) { continue }
+        runMemSlicePass(fnId, stats)
+        runSimplifyPass(fnId, stats)
+        analyzeTailCalls(fnId, stats)
+        runLicmPass(fnId, stats)
+        runSimplifyPass(fnId, stats)
+        markReachableBlocks(fnId, stats)
+    }
+
+    runIcfPass(stats)
+
+    stats.wipesAfter = countWipeInsts()
+    return stats
+}

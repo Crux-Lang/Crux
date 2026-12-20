@@ -1,0 +1,229 @@
+// ELF64 layout and header serialization.
+//
+// Invariant: segments are laid out with strict W^X separation:
+//   PT_LOAD[0] (R)  = ELF header + phdrs + optional OpenBSD note + .rodata
+//   PT_LOAD[1] (RX) = page-aligned .text (machine code only)
+//   PT_LOAD[2] (RW) = page-aligned .data (mutable globals)
+// Metadata sections (.crux_w64, .eia, .sframe, .shstrtab) sit after PT_LOAD[2]
+// so the OS never maps them writable or executable, followed by the 128-byte
+// trailing integrity footer.
+
+summon {
+    codegen/dev
+    eia/contract
+    ./unwind
+}
+
+share struct ElfLayout {
+    arch:     i64,
+    osAbi:    i64,
+    page:     i64,
+    phCount:  i64,
+    shCount:  i64,
+    textVa:   i64,
+    shdrOff:  i64,
+    seg1Size: i64,
+    textOff:  i64,
+    textLen:  i64,
+    dataOff:  i64,
+    dataVa:   i64,
+    dataLen:  i64,
+    noteOff:  i64
+}
+
+share const BaseVaddr: i64   = 0x400000
+share const PageSize: i64    = 4096
+share const ElfHdrSize: i64  = 64
+share const PhdrSize: i64    = 56
+share const ShdrSize: i64    = 64
+share const PhdrCount: i64   = 3
+share const ShdrCount: i64   = 8
+share const ShtSframe: i64   = 0x6FFFFFF4
+share const W128Size: i64    = 128
+share const ElfClass64: i64  = 2
+share const ElfDataLsb: i64  = 1
+share const ElfVerCur: i64   = 1
+share const ElfEtExec: i64   = 2
+share const ElfPtLoad: i64   = 1
+share const PfRead: i64      = 4
+share const PfReadExec: i64  = 5
+share const PfReadWrite: i64 = 6
+share const ShtProgbits: i64 = 1
+share const ShtStrtab: i64   = 3
+share const ShfAlloc: i64    = 2
+share const ShfWrite: i64    = 3
+share const ShfExec: i64     = 6
+share const RiscvFlags: i64  = 5
+
+share const ElfArchX64: i64   = 62
+share const ElfArchArm64: i64 = 183
+share const ElfArchRv64: i64  = 243
+
+share const ElfOsLinux: i64   = 0
+share const ElfOsAndroid: i64 = 1
+share const ElfOsFreebsd: i64 = 2
+share const ElfOsOpenbsd: i64 = 3
+share const ElfPtNote: i64    = 4
+share const ElfShtNote: i64   = 7
+
+// Round an offset or size up to a power-of-two alignment.
+share fn elfAlign(val: i64, align: i64) -> i64 {
+    return (val + align - 1) & (-align)
+}
+
+// Write one PT_LOAD program header entry with explicit alignment.
+share fn writePhdrAlign(
+    buf: Ptr, off: i64, ptype: i64, flags: i64,
+    fileOff: i64, vaddr: i64, filesz: i64, memsz: i64, align: i64
+) {
+    set32(buf + off + 0, ptype)
+    set32(buf + off + 4, flags)
+    set64(buf + off + 8, fileOff)
+    set64(buf + off + 16, vaddr)
+    set64(buf + off + 24, vaddr)
+    set64(buf + off + 32, filesz)
+    set64(buf + off + 40, memsz)
+    set64(buf + off + 48, align)
+}
+
+// Write one ELF64 section header entry.
+share fn writeShdr(
+    buf: Ptr, off: i64, name: i64, kind: i64, flags: i64,
+    addr: i64, fileOff: i64, size: i64, align: i64
+) {
+    set32(buf + off + 0, name)
+    set32(buf + off + 4, kind)
+    set64(buf + off + 8, flags)
+    set64(buf + off + 16, addr)
+    set64(buf + off + 24, fileOff)
+    set64(buf + off + 32, size)
+    set32(buf + off + 40, 0)
+    set32(buf + off + 44, 0)
+    set64(buf + off + 48, align)
+    set64(buf + off + 56, 0)
+}
+
+share fn isaForArch(arch: i64) -> i64 {
+    if arch == ElfArchArm64 { return EIA_ISA_ARM64 }
+    if arch == ElfArchRv64  { return EIA_ISA_RV64 }
+    return EIA_ISA_X64
+}
+
+share fn patchRelocs(arch: i64, roVa: i64, textVa: i64, dataVa: i64) {
+    for i of 0..mcRelCnt {
+        let rec: Ptr  = mcRels + i * 24
+        let kind: i64 = get64(rec + McRlKind)
+        let off: i64  = get64(rec + McRlOff)
+        let tgt: i64  = get64(rec + McRlTgt)
+        let pcVa: i64 = textVa + off
+
+        mut dstVa: i64 = 0
+        if kind == McRelCall or kind == McRelFaddr {
+            dstVa = textVa + get64(mcFnOffs + tgt * 8)
+        } else if kind == McRelRodata {
+            dstVa = roVa + tgt
+        } else if kind == McRelData {
+            dstVa = dataVa + tgt * 8
+        }
+
+        if arch == ElfArchX64 {
+            mcPatch4(off, dstVa - (pcVa + 4))
+        } else if arch == ElfArchArm64 {
+            if kind == McRelCall {
+                mcPatch4(off, 0x94000000 | (((dstVa - pcVa) >> 2) & 0x3FFFFFF))
+            } else {
+                let pageDelta: i64 = (dstVa & (-4096)) - (pcVa & (-4096))
+                let immlo: i64 = (pageDelta >> 12) & 3
+                let immhi: i64 = (pageDelta >> 14) & 0x7FFFF
+                mcPatch4(off, 0x90000009 | (immlo << 29) | (immhi << 5))
+                mcPatch4(off + 4, 0x91000129 | ((dstVa & 0xFFF) << 10))
+            }
+        } else if arch == ElfArchRv64 {
+            let delta: i64 = dstVa - pcVa
+            let hi20: i64  = ((delta + 0x800) >> 12) & 0xFFFFF
+            let lo12: i64  = delta & 0xFFF
+            if kind == McRelCall {
+                mcPatch4(off, (hi20 << 12) | (1 << 7) | 0x17)
+                mcPatch4(off + 4, (lo12 << 20) | (1 << 15) | (1 << 7) | 0x67)
+            } else {
+                mcPatch4(off, (hi20 << 12) | (5 << 7) | 0x17)
+                mcPatch4(off + 4, (lo12 << 20) | (5 << 15) | (5 << 7) | 0x13)
+            }
+        }
+    }
+}
+
+// Hash each function's machine code slice into its 64-byte W64 witness record.
+share fn sealW64Hashes(textLen: i64) {
+    let digest: Ptr = mem_alloc(32)
+    for i of 0..mcW64Cnt {
+        let rec: Ptr = mcW64Buf + i * 64
+        let off: i64 = get32(rec + 4)
+        let len: i64 = get16(rec + 8)
+        if off >= 0 and len >= 0 and off + len <= textLen {
+            blake3_hash(mcText + off, len, digest)
+            set64(rec + 40, get64(digest + 0))
+            set64(rec + 48, get64(digest + 8))
+        }
+    }
+}
+
+// Write the 64-byte ELF64 header and W^X program headers from a computed layout.
+share fn writeHeadersOs(img: Ptr, layout: ElfLayout) {
+    set8(img + 0, 0x7F)
+    mem_copy(img + 1, "ELF", 3)
+    set8(img + 4, ElfClass64)
+    set8(img + 5, ElfDataLsb)
+    set8(img + 6, ElfVerCur)
+    set8(img + 7, layout.osAbi)
+    set16(img + 16, ElfEtExec)
+    set16(img + 18, layout.arch)
+    set32(img + 20, ElfVerCur)
+    set64(img + 24, layout.textVa)
+    set64(img + 32, ElfHdrSize)
+    set64(img + 40, layout.shdrOff)
+    mut elfFlags: i64 = 0
+    if layout.arch == ElfArchRv64 { elfFlags = RiscvFlags }
+    set32(img + 48, elfFlags)
+    set16(img + 52, ElfHdrSize)
+    set16(img + 54, PhdrSize)
+    set16(img + 56, layout.phCount)
+    set16(img + 58, ShdrSize)
+    set16(img + 60, layout.shCount)
+    set16(img + 62, 7)
+    writePhdrAlign(
+        img, ElfHdrSize + 0 * PhdrSize, ElfPtLoad, PfRead,
+        0, BaseVaddr, layout.seg1Size, layout.seg1Size, layout.page
+    )
+    writePhdrAlign(
+        img, ElfHdrSize + 1 * PhdrSize, ElfPtLoad, PfReadExec,
+        layout.textOff, layout.textVa, layout.textLen, layout.textLen, layout.page
+    )
+    writePhdrAlign(
+        img, ElfHdrSize + 2 * PhdrSize, ElfPtLoad, PfReadWrite,
+        layout.dataOff, layout.dataVa, layout.dataLen, layout.dataLen, layout.page
+    )
+    if layout.noteOff > 0 {
+        writePhdrAlign(
+            img, ElfHdrSize + 3 * PhdrSize, ElfPtNote, PfRead,
+            layout.noteOff, BaseVaddr + layout.noteOff, 24, 24, 4
+        )
+    }
+}
+
+// Seal the EIA container and append the trailing 128-byte CRUXW128 witness footer.
+share fn appendW128Footer(img: Ptr, w128Off: i64, hdrSize: i64, seg1Size: i64, textOff: i64, textLen: i64) {
+    eiaSealContainer(img, w128Off)
+    let footer: Ptr = img + w128Off
+    let roSpan: i64 = seg1Size - hdrSize
+    mem_copy(footer + 0, "CRUXW128", 8)
+    set32(footer + 8, 2)
+    set32(footer + 12, 1)
+    set32(footer + 16, 0)
+    set32(footer + 20, textLen)
+    set32(footer + 24, roSpan)
+    set32(footer + 28, textOff)
+    blake3_hash(img + textOff, textLen, footer + 32)
+    blake3_hash(img + hdrSize, roSpan, footer + 64)
+    blake3_hash(img, w128Off, footer + 96)
+}

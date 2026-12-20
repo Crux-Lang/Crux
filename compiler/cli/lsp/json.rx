@@ -1,0 +1,333 @@
+// JSON-RPC 2.0 wire framing, depth-aware JSON field scanner, and file:// URI encoding.
+
+summon {
+    bootstrap/core/bytes
+    core/types
+    tools/strbuf
+}
+
+const MaxContentLen: i64 = 67108864
+
+share struct JsonText {
+    ptr: Ptr,
+    len: ByteLen
+}
+
+share struct RpcFrame {
+    status:  i64,
+    body:    Ptr,
+    bodyLen: ByteLen
+}
+
+mut lspWireSb: Ptr = 0
+mut lspHdrSb: Ptr  = 0
+
+share fn wireReset() {
+    lspWireSb = sbNew(8192)
+}
+
+share fn wireByte(ch: i64) {
+    sbPushByte(lspWireSb, ch)
+}
+
+share fn wireOpen() {
+    sbPushLbrace(lspWireSb)
+}
+
+share fn wireClose() {
+    sbPushRbrace(lspWireSb)
+}
+
+share fn wireStr(text: Ptr) {
+    sbPushCstr(lspWireSb, text)
+}
+
+share fn wireInt(val: i64) {
+    sbPushInt(lspWireSb, val)
+}
+
+share fn wireJsonStr(ptr: Ptr, len: ByteLen) {
+    sbPushJsonStr(lspWireSb, ptr, len)
+}
+
+share fn wireSend() {
+    let body: Ptr = sbPtr(lspWireSb)
+    let bodyLen: ByteLen = sbLen(lspWireSb)
+    lspHdrSb = sbNew(64)
+    sbPushCstr(lspHdrSb, "Content-Length: ")
+    sbPushInt(lspHdrSb, bodyLen)
+    sbPushCstr(lspHdrSb, "\r\n\r\n")
+    os_write(1, sbPtr(lspHdrSb), sbLen(lspHdrSb))
+    os_write(1, body, bodyLen)
+    sbClear(lspWireSb)
+}
+
+share fn lspHexDigit(ch: i64) -> i64 {
+    if ch >= '0' and ch <= '9' { return ch - '0' }
+    if ch >= 'a' and ch <= 'f' { return ch - 'a' + 10 }
+    if ch >= 'A' and ch <= 'F' { return ch - 'A' + 10 }
+    return -1
+}
+
+fn lspHexChar(n: i64) -> i64 {
+    let v: i64 = n & 15
+    if v < 10 { return '0' + v }
+    return 'A' + (v - 10)
+}
+
+// Strip `file://` prefix and percent-decode `%XX` sequences into a filesystem path.
+share fn decodeFileUri(uri: Ptr) -> Ptr {
+    if uri == 0 { return 0 }
+    let ulen: ByteLen = str_len(uri)
+    if ulen < 8 or not mem_eq(uri, "file://", 7) { return 0 }
+    let out: Ptr = mem_alloc(ulen)
+    mut outPos: i64 = 0
+    mut i: i64 = 7
+    while i < ulen {
+        let ch: i64 = get8(uri + i)
+        if ch == '%' and i + 2 < ulen {
+            let hi: i64 = lspHexDigit(get8(uri + i + 1))
+            let lo: i64 = lspHexDigit(get8(uri + i + 2))
+            if hi >= 0 and lo >= 0 {
+                set8(out + outPos, (hi << 4) | lo)
+                outPos += 1
+                i += 3
+                continue
+            }
+        }
+        set8(out + outPos, ch)
+        outPos += 1
+        i += 1
+    }
+    set8(out + outPos, 0)
+    return out
+}
+
+// Convert a filesystem path back into a percent-encoded `file://` URI.
+share fn makeFileUri(path: Ptr) -> Ptr {
+    let plen: ByteLen = str_len(path)
+    let out: Ptr = mem_alloc(7 + plen * 3 + 1)
+    mem_copy(out, "file://", 7)
+    mut outPos: i64 = 7
+    for i of 0..plen {
+        let ch: i64 = get8(path + i)
+        if ch == ' ' or ch == '%' or ch == '#' or ch == '?' {
+            set8(out + outPos, '%')
+            set8(out + outPos + 1, lspHexChar(ch >> 4))
+            set8(out + outPos + 2, lspHexChar(ch))
+            outPos += 3
+        } else {
+            set8(out + outPos, ch)
+            outPos += 1
+        }
+    }
+    set8(out + outPos, 0)
+    return out
+}
+
+fn skipJsonWs(json: Ptr, len: ByteLen, start: i64) -> i64 {
+    mut pos: i64 = start
+    while pos < len {
+        let ch: i64 = get8(json + pos)
+        if ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r' {
+            pos += 1
+        } else {
+            break
+        }
+    }
+    return pos
+}
+
+fn skipJsonString(json: Ptr, len: ByteLen, openQuote: i64) -> i64 {
+    mut i: i64 = openQuote + 1
+    while i < len and get8(json + i) != '"' {
+        if get8(json + i) == '\\' and i + 1 < len {
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    if i < len { return i + 1 }
+    return len
+}
+
+// Depth- and string-aware JSON object member lookup (never matches keys inside string payloads).
+share fn jsonFind(json: Ptr, len: ByteLen, key: Ptr, topLevelOnly: bool) -> i64 {
+    let keyLen: ByteLen = str_len(key)
+    mut depth: i64 = 0
+    mut i: i64 = 0
+    while i < len {
+        let ch: i64 = get8(json + i)
+        if ch == '{' or ch == '[' {
+            depth += 1
+            i += 1
+            continue
+        }
+        if ch == '}' or ch == ']' {
+            if depth > 0 { depth -= 1 }
+            i += 1
+            continue
+        }
+        if ch == '"' {
+            let start: i64 = i + 1
+            let afterStr: i64 = skipJsonString(json, len, i)
+            let end: i64 = if afterStr > start { afterStr - 1 } else { start }
+            let colonPos: i64 = skipJsonWs(json, len, afterStr)
+            if colonPos < len and get8(json + colonPos) == ':' {
+                let valPos: i64 = skipJsonWs(json, len, colonPos + 1)
+                if (not topLevelOnly or depth == 1) and
+                   end - start == keyLen and mem_eq(json + start, key, keyLen) {
+                    return valPos
+                }
+                i = valPos
+                continue
+            }
+            i = afterStr
+            continue
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn appendUtf8Codepoint(out: Ptr, pos: i64, cp: i64) -> i64 {
+    if cp < 0x80 {
+        set8(out + pos, cp)
+        return pos + 1
+    }
+    if cp < 0x800 {
+        set8(out + pos, 0xC0 | (cp >> 6))
+        set8(out + pos + 1, 0x80 | (cp & 0x3F))
+        return pos + 2
+    }
+    set8(out + pos, 0xE0 | ((cp >> 12) & 0x0F))
+    set8(out + pos + 1, 0x80 | ((cp >> 6) & 0x3F))
+    set8(out + pos + 2, 0x80 | (cp & 0x3F))
+    return pos + 3
+}
+
+share fn jsonStr(json: Ptr, len: ByteLen, key: Ptr, topLevelOnly: bool) -> JsonText {
+    let pos: i64 = jsonFind(json, len, key, topLevelOnly)
+    if pos < 0 or pos >= len or get8(json + pos) != '"' {
+        return JsonText { ptr: 0, len: 0 }
+    }
+    let endQuote: i64 = skipJsonString(json, len, pos)
+    let rawSpan: ByteLen = endQuote - pos
+    let out: Ptr = mem_alloc(rawSpan + 4)
+    mut outPos: i64 = 0
+    mut i: i64 = pos + 1
+    while i < len and get8(json + i) != '"' {
+        let ch: i64 = get8(json + i)
+        if ch == '\\' and i + 1 < len {
+            let esc: i64 = get8(json + i + 1)
+            if esc == 'n' {
+                set8(out + outPos, '\n')
+                outPos += 1
+                i += 2
+            } else if esc == 'r' {
+                set8(out + outPos, '\r')
+                outPos += 1
+                i += 2
+            } else if esc == 't' {
+                set8(out + outPos, '\t')
+                outPos += 1
+                i += 2
+            } else if esc == 'b' {
+                set8(out + outPos, 8)
+                outPos += 1
+                i += 2
+            } else if esc == 'f' {
+                set8(out + outPos, 12)
+                outPos += 1
+                i += 2
+            } else if esc == 'u' and i + 5 < len {
+                let h0: i64 = lspHexDigit(get8(json + i + 2))
+                let h1: i64 = lspHexDigit(get8(json + i + 3))
+                let h2: i64 = lspHexDigit(get8(json + i + 4))
+                let h3: i64 = lspHexDigit(get8(json + i + 5))
+                if h0 >= 0 and h1 >= 0 and h2 >= 0 and h3 >= 0 {
+                    let cp: i64 = (h0 << 12) | (h1 << 8) | (h2 << 4) | h3
+                    outPos = appendUtf8Codepoint(out, outPos, cp)
+                    i += 6
+                } else {
+                    set8(out + outPos, esc)
+                    outPos += 1
+                    i += 2
+                }
+            } else {
+                set8(out + outPos, esc)
+                outPos += 1
+                i += 2
+            }
+        } else {
+            set8(out + outPos, ch)
+            outPos += 1
+            i += 1
+        }
+    }
+    set8(out + outPos, 0)
+    return JsonText { ptr: out, len: outPos }
+}
+
+share fn jsonInt(json: Ptr, len: ByteLen, key: Ptr, topLevelOnly: bool, fallback: i64) -> i64 {
+    let pos: i64 = jsonFind(json, len, key, topLevelOnly)
+    if pos < 0 or pos >= len { return fallback }
+    mut i: i64 = pos
+    mut neg: bool = false
+    if get8(json + i) == '-' {
+        neg = true
+        i += 1
+    }
+    if i >= len or get8(json + i) < '0' or get8(json + i) > '9' {
+        return fallback
+    }
+    mut val: i64 = 0
+    while i < len and get8(json + i) >= '0' and get8(json + i) <= '9' {
+        val = val * 10 + (get8(json + i) - '0')
+        i += 1
+    }
+    return if neg { -val } else { val }
+}
+
+share fn readFrame(buf: Ptr, len: ByteLen) -> RpcFrame {
+    mut headEnd: i64 = -1
+    mut i: i64 = 0
+    while i + 3 < len {
+        if get8(buf + i) == '\r' and get8(buf + i + 1) == '\n' and
+           get8(buf + i + 2) == '\r' and get8(buf + i + 3) == '\n' {
+            headEnd = i
+            break
+        }
+        i += 1
+    }
+    if headEnd < 0 {
+        return RpcFrame { status: -1, body: 0, bodyLen: 0 }
+    }
+    mut size: i64 = -1
+    mut pos: i64 = 0
+    while pos < headEnd {
+        if pos + 15 <= headEnd and (get8(buf + pos) == 'C' or get8(buf + pos) == 'c') and
+           mem_eq(buf + pos + 1, "ontent-Length:", 14) {
+            mut q: i64 = pos + 15
+            while q < headEnd and get8(buf + q) == ' ' { q += 1 }
+            size = 0
+            while q < headEnd and get8(buf + q) >= '0' and get8(buf + q) <= '9' {
+                size = size * 10 + (get8(buf + q) - '0')
+                if size > MaxContentLen {
+                    return RpcFrame { status: -2, body: 0, bodyLen: 0 }
+                }
+                q += 1
+            }
+            break
+        }
+        while pos < headEnd and get8(buf + pos) != '\n' { pos += 1 }
+        if pos < headEnd { pos += 1 }
+    }
+    if size < 0 {
+        return RpcFrame { status: -2, body: 0, bodyLen: 0 }
+    }
+    if headEnd + 4 + size > len {
+        return RpcFrame { status: -1, body: 0, bodyLen: 0 }
+    }
+    return RpcFrame { status: headEnd + 4 + size, body: buf + headEnd + 4, bodyLen: size }
+}

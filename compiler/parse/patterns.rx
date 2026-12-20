@@ -1,0 +1,145 @@
+summon ./cursor
+
+fn parseLiteralPattern() -> CstNode {
+    let lit: CstNode = makeNode(NodePatLit, CstFlagNone, advance())
+    if not atKind(TokDotDot) and not atKind(TokDotDotEq) {
+        return lit
+    }
+    let opTok: TokenId = advance()
+    let flags: i64 = if streamKind(parseTokens, opTok) == TokDotDotEq { CstFlagInclusive } else { CstFlagNone }
+    let range: CstNode = makeNode(NodePatRange, flags, opTok)
+    addChild(range, lit)
+    addChild(range, makeNode(NodePatLit, CstFlagNone, advance()))
+    return range
+}
+
+fn parseNegativePattern() -> CstNode {
+    let minusTok: TokenId = advance()
+    let valTok: TokenId   = advance()
+    let litKind: i64 = if streamKind(parseTokens, valTok) == TokFloat { NodeLitFloat } else { NodeLitInt }
+    let pat: CstNode = makeNode(NodePatLit, CstFlagMut, minusTok)
+    addChild(pat, makeNode(litKind, CstFlagNone, valTok))
+    return pat
+}
+
+fn parseTuplePattern() -> CstNode {
+    let openTok: TokenId = advance()
+    let tup: CstNode = makeNode(NodePatTuple, CstFlagNone, openTok)
+    while not atEof() and not atKind(TokRParen) {
+        addChild(tup, parsePattern())
+        if not eat(TokComma) {
+            break
+        }
+    }
+    expect(TokRParen, "expected ')' closing tuple pattern")
+    return tup
+}
+
+fn parseEnumPayload(enumPat: CstNode) {
+    while not atEof() and not atKind(TokRParen) {
+        addChild(enumPat, parsePattern())
+        if not eat(TokComma) {
+            break
+        }
+    }
+    expect(TokRParen, "expected ')' closing pattern payload")
+}
+
+fn parseStructPattern(nameTok: TokenId, identPat: CstNode) -> CstNode {
+    let pat: CstNode = makeNode(NodePatStruct, CstFlagNone, nameTok)
+    addChild(pat, identPat)
+    advance()
+    while not atEof() and not atKind(TokRBrace) {
+        if eat(TokDotDot) {
+            break
+        }
+        let fieldTok: TokenId = expect(TokIdent, "expected field name in struct pattern")
+        let field: CstNode = makeNode(NodeFieldInit, CstFlagNone, fieldTok)
+        if eat(TokColon) {
+            addChild(field, parsePattern())
+        }
+        addChild(pat, field)
+        if not eat(TokComma) {
+            break
+        }
+    }
+    expect(TokRBrace, "expected close-brace closing struct pattern")
+    return pat
+}
+
+fn parseIdentPattern() -> CstNode {
+    mut flags: i64 = CstFlagNone
+    if eat(TokMut) {
+        flags |= CstFlagMut
+    }
+    let nameTok: TokenId = expect(TokIdent, "expected pattern identifier")
+    let ident: CstNode = makeNode(NodePatIdent, flags, nameTok)
+
+    if atKind(TokDot) {
+        let enumPat: CstNode = makeNode(NodePatEnum, CstFlagNone, nameTok)
+        addChild(enumPat, ident)
+        while eat(TokDot) {
+            let seg: TokenId = expect(TokIdent, "expected variant name after '.'")
+            addChild(enumPat, makeNode(NodeIdent, CstFlagNone, seg))
+        }
+        if eat(TokLParen) {
+            parseEnumPayload(enumPat)
+        }
+        return enumPat
+    }
+    if atKind(TokLParen) {
+        let enumPat: CstNode = makeNode(NodePatEnum, CstFlagNone, nameTok)
+        addChild(enumPat, ident)
+        advance()
+        parseEnumPayload(enumPat)
+        return enumPat
+    }
+    if atKind(TokLBrace) {
+        return parseStructPattern(nameTok, ident)
+    }
+    return ident
+}
+
+fn parseAtomPattern() -> CstNode {
+    if not enterParse() {
+        return makeNode(NodeError, CstFlagNone, parsePos)
+    }
+    let kind: i64 = peekKind()
+    mut pat: CstNode = 0
+
+    if kind == TokIdent and streamVal(parseTokens, parsePos) == IdWild {
+        pat = makeNode(NodePatWild, CstFlagNone, advance())
+    } else if kind == TokInt or kind == TokChar or kind == TokStr or
+              kind == TokTrue or kind == TokFalse or kind == TokNone {
+        pat = parseLiteralPattern()
+    } else if kind == TokMinus and (peekAt(1) == TokInt or peekAt(1) == TokFloat) {
+        pat = parseNegativePattern()
+    } else if kind == TokLParen {
+        pat = parseTuplePattern()
+    } else if kind == TokIdent or kind == TokMut {
+        pat = parseIdentPattern()
+    } else {
+        pat = parseError(
+            "E-SYN-010", "invalid pattern in 'when' arm", "use literal, range, identifier, enum/struct pattern, or '_'"
+        )
+        if not atKind(TokFatArrow) and not atKind(TokRBrace) and not atEof() {
+            advance()
+        }
+    }
+
+    leaveParse()
+    return pat
+}
+
+share fn parsePattern() -> CstNode {
+    let first: CstNode = parseAtomPattern()
+    if not atKind(TokPipe) {
+        return first
+    }
+    let orPat: CstNode = makeNode(NodePatOr, CstFlagNone, parsePos)
+    addChild(orPat, first)
+    while eat(TokPipe) {
+        addChild(orPat, parseAtomPattern())
+    }
+    return orPat
+}

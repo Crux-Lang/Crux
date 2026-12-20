@@ -1,0 +1,86 @@
+// Typed accessors for declaration skeleton SoA tables.
+
+summon ./tables
+
+// Struct and field readers
+share fn structName(id: StructId) -> InternId     { return get64(stNames + id * 8) }
+share fn structFile(id: StructId) -> i64          { return get64(stFiles + id * 8) }
+share fn structFlags(id: StructId) -> i64         { return get64(stFlags + id * 8) }
+share fn structFieldStart(id: StructId) -> i64    { return get64(stFieldStarts + id * 8) }
+share fn structFieldCount(id: StructId) -> i64    { return get64(stFieldCounts + id * 8) }
+share fn structSize(id: StructId) -> i64          { return get64(stSizes + id * 8) }
+share fn structGenCount(id: StructId) -> i64      { return get64(stGenCounts + id * 8) }
+share fn structGenOff(id: StructId) -> i64        { return get64(stGenOffs + id * 8) }
+share fn structFieldName(id: FieldId) -> InternId { return get64(fldNames + id * 8) }
+share fn structFieldType(id: FieldId) -> TypeId   { return get64(fldTypes + id * 8) }
+share fn structFieldOffset(id: FieldId) -> i64    { return get64(fldOffsets + id * 8) }
+share fn structFieldSpan(id: FieldId) -> Span64   { return get64(fldSpans + id * 8) }
+
+// Enum and variant readers
+share fn enumName(id: EnumId) -> InternId { return get64(enNames + id * 8) }
+share fn enumFile(id: EnumId) -> i64      { return get64(enFiles + id * 8) }
+share fn enumFlags(id: EnumId) -> i64     { return get64(enFlags + id * 8) }
+share fn enumVarStart(id: EnumId) -> i64  { return get64(enVarStarts + id * 8) }
+share fn enumVarCount(id: EnumId) -> i64  { return get64(enVarCounts + id * 8) }
+share fn enumGenCount(id: EnumId) -> i64  { return get64(enGenCounts + id * 8) }
+share fn enumGenOff(id: EnumId) -> i64    { return get64(enGenOffs + id * 8) }
+share fn varName(id: i64) -> InternId     { return get64(vrNames + id * 8) }
+share fn varDiscr(id: i64) -> i64         { return get64(vrDiscrs + id * 8) }
+
+// Spec, conformance, and type-alias readers
+share fn specFile(id: i64) -> i64           { return get64(spFiles + id * 8) }
+share fn specFlags(id: i64) -> i64          { return get64(spFlags + id * 8) }
+share fn specMethodStart(id: i64) -> i64    { return get64(spMethodStarts + id * 8) }
+share fn specMethodCount(id: i64) -> i64    { return get64(spMethodCounts + id * 8) }
+share fn conformStruct(id: i64) -> StructId { return get64(cfStructs + id * 8) }
+share fn conformSpec(id: i64) -> i64        { return get64(cfSpecs + id * 8) }
+share fn conformSpan(id: i64) -> Span64     { return get64(cfSpans + id * 8) }
+share fn aliasFile(id: i64) -> i64          { return get64(alFiles + id * 8) }
+share fn aliasFlags(id: i64) -> i64         { return get64(alFlags + id * 8) }
+share fn aliasNode(id: i64) -> CstNode      { return get64(alNodes + id * 8) }
+share fn aliasType(id: i64) -> TypeId       { return get64(alTypes + id * 8) }
+share fn aliasTree(id: i64) -> Ptr          { return get64(alTrees + id * 8) }
+
+share fn setAliasType(id: i64, ty: TypeId) {
+    set64(alTypes + id * 8, ty)
+}
+
+// Function and parameter readers
+share fn skelFnName(id: FnId) -> InternId   { return get64(fnNames + id * 8) }
+share fn skelFnRecv(id: FnId) -> StructId   { return get64(fnRecvs + id * 8) }
+share fn skelFnFile(id: FnId) -> i64        { return get64(fnFiles + id * 8) }
+share fn skelFnNode(id: FnId) -> CstNode    { return get64(fnNodes + id * 8) }
+share fn skelFnTree(id: FnId) -> Ptr        { return get64(fnTrees + id * 8) }
+share fn skelFnFlags(id: FnId) -> i64       { return get64(fnFlags + id * 8) }
+share fn skelFnParamStart(id: FnId) -> i64  { return get64(fnParamStarts + id * 8) }
+share fn skelFnParamCount(id: FnId) -> i64  { return get64(fnParamCounts + id * 8) }
+share fn skelFnRetType(id: FnId) -> TypeId  { return get64(fnRets + id * 8) }
+share fn skelFnErrType(id: FnId) -> TypeId  { return get64(fnErrs + id * 8) }
+share fn skelFnAuth(id: FnId) -> i64        { return get64(fnAuths + id * 8) }
+share fn skelFnGenCount(id: FnId) -> i64    { return get64(fnGenCounts + id * 8) }
+share fn skelFnGenOff(id: FnId) -> i64      { return get64(fnGenOffs + id * 8) }
+share fn skelGenBound(idx: i64) -> InternId { return get64(skelGenBounds + idx * 8) }
+share fn skelFnBody(id: FnId) -> CstNode    { return get64(fnBodies + id * 8) }
+share fn skelParamName(id: i64) -> InternId { return get64(pmNames + id * 8) }
+share fn skelParamType(id: i64) -> TypeId   { return get64(pmTypes + id * 8) }
+share fn skelParamFlags(id: i64) -> i64     { return get64(pmFlags + id * 8) }
+share fn skelParamSpan(id: i64) -> Span64   { return get64(pmSpans + id * 8) }
+
+// Global and const readers/writers
+share fn globalName(id: GlobalId) -> InternId { return get64(glNames + id * 8) }
+share fn globalFile(id: GlobalId) -> i64      { return get64(glFiles + id * 8) }
+share fn globalFlags(id: GlobalId) -> i64     { return get64(glFlags + id * 8) }
+share fn globalIsMut(id: GlobalId) -> bool    { return get64(glMuts + id * 8) != 0 }
+share fn globalIsConst(id: GlobalId) -> bool  { return get64(glMuts + id * 8) == 0 }
+share fn globalType(id: GlobalId) -> TypeId   { return get64(glTypes + id * 8) }
+share fn globalInit(id: GlobalId) -> CstNode  { return get64(glInits + id * 8) }
+share fn globalTree(id: GlobalId) -> Ptr      { return get64(glTrees + id * 8) }
+share fn globalVal(id: GlobalId) -> i64       { return get64(glVals + id * 8) }
+
+share fn setGlobalType(id: GlobalId, ty: TypeId) {
+    set64(glTypes + id * 8, ty)
+}
+
+share fn setGlobalVal(id: GlobalId, val: i64) {
+    set64(glVals + id * 8, val)
+}

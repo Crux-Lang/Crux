@@ -1,0 +1,17 @@
+share enum CalcMode {
+    Add,
+    Sub,
+    Mul,
+}
+
+share alias Word = i64
+
+share fn applyMode(mode: i64, a: Word, b: Word) -> Word {
+    mut out: Word = 0
+    when mode {
+        CalcMode.Add => { out = a + b }
+        CalcMode.Sub => { out = a - b }
+        _ => { out = a * b }
+    }
+    return out
+}

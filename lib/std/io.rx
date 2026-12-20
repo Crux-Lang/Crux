@@ -1,0 +1,66 @@
+summon {
+    bootstrap/core/bytes
+    rt/os/csl
+    rt/os/linux
+    std/cap
+}
+
+// Standard file descriptor numbers.
+share const StdioStdin:  FileCap = 0
+share const StdioStdout: FileCap = 1
+share const StdioStderr: FileCap = 2
+
+share fn stdioRead(secretKey: Ptr, tok: CapToken, fd: FileCap, buf: Ptr, cap: ByteLen) -> ByteLen {
+    let now: i64 = cslClockMonoNs()
+    if not tok.verify(secretKey, CapFlagRead, now) {
+        return OsErrPerm
+    }
+    return cslRead(fd, buf, cap)
+}
+
+// Loop reads until want bytes are received or EOF/error occurs.
+share fn stdioReadExact(secretKey: Ptr, tok: CapToken, fd: FileCap, buf: Ptr, want: ByteLen) -> ByteLen {
+    let now: i64 = cslClockMonoNs()
+    if not tok.verify(secretKey, CapFlagRead, now) {
+        return OsErrPerm
+    }
+    if want <= 0 {
+        return 0
+    }
+    mut got: i64 = 0
+    while got < want {
+        let count: ByteLen = cslRead(fd, buf + got, want - got)
+        if count < 0 {
+            return count
+        }
+        if count == 0 {
+            return got
+        }
+        got += count
+    }
+    return got
+}
+
+share fn stdioWrite(secretKey: Ptr, tok: CapToken, fd: FileCap, buf: Ptr, len: ByteLen) -> ByteLen {
+    let now: i64 = cslClockMonoNs()
+    if not tok.verify(secretKey, CapFlagWrite, now) {
+        return OsErrPerm
+    }
+    return cslWrite(fd, buf, len)
+}
+
+share fn stdioWriteCstr(secretKey: Ptr, tok: CapToken, fd: FileCap, text: Ptr) -> ByteLen {
+    return stdioWrite(secretKey, tok, fd, text, str_len(text))
+}
+
+share fn stdioPipeOpen(secretKey: Ptr, tok: CapToken, outPair: Ptr) -> i64 {
+    let now: i64 = cslClockMonoNs()
+    if not tok.verify(secretKey, CapFlagRead | CapFlagWrite, now) {
+        return OsErrPerm
+    }
+    return rtPipeOpen(outPair)
+}
+
+share fn stdioClose(fd: FileCap) -> i64 {
+    return cslClose(fd)
+}

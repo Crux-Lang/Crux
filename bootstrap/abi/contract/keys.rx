@@ -1,0 +1,31 @@
+// UEIA v1 domain-separated BLAKE3-256 key, signature, and prebind hashers
+
+summon core/bytes
+summon core/blake3
+
+share fn symbolKey(name: i64, length: i64, out: i64) -> i64 {
+    blake3_domain("crux.symbol", name, length, out)
+    return get64(out)
+}
+
+share fn typeKey(name: i64, length: i64, out: i64) -> i64 {
+    blake3_domain("crux.type", name, length, out)
+    return get64(out)
+}
+
+share fn fieldKey(name: i64, length: i64, out: i64) -> i64 {
+    blake3_domain("crux.field", name, length, out)
+    return get64(out)
+}
+
+share fn signatureKey(name: i64, length: i64, count: i64, params: i64, result: i64, out: i64) -> i64 {
+    let extra: i64 = if params != 0 and count > 0 { count * 8 } else { 0 }
+    let total: i64 = length + 16 + extra
+    let buffer: i64 = mem_alloc(total)
+    mem_copy(buffer, name, length)
+    set64(buffer + length, count)
+    set64(buffer + length + 8, result)
+    if extra > 0 { mem_copy(buffer + length + 16, params, extra) }
+    blake3_domain("crux.signature", buffer, total, out)
+    return get64(out)
+}

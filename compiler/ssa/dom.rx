@@ -1,0 +1,279 @@
+// Dominator tree & Euler-tour ancestry queries (Cooper-Harvey-Kennedy iterative algorithm).
+//
+// Invariant: RPO numbering, predecessor CSR arrays, and DFS entry/exit timestamps are
+// recomputed per function so dominance checks (`domDominates(a, b)`) execute in O(1).
+
+summon ssa/builders
+
+const InitDomBlkCap: i64  = 1024
+const InitDomPredCap: i64 = 4096
+
+share mut domBlkStart: BlockId = 0
+share mut domBlkCount: i64     = 0
+share mut domRpoCount: i64     = 0
+share mut domRpoOrder: Ptr     = 0
+share mut domRpoNum: Ptr       = 0
+share mut domIdomArr: Ptr      = 0
+share mut domTimeIn: Ptr       = 0
+share mut domTimeOut: Ptr      = 0
+share mut domPredOff: Ptr      = 0
+share mut domPredCountArr: Ptr = 0
+share mut domPredData: Ptr     = 0
+share mut domVis: Ptr          = 0
+share mut domStkBlk: Ptr       = 0
+share mut domStkState: Ptr     = 0
+share mut domPost: Ptr         = 0
+share mut domChildHead: Ptr    = 0
+share mut domChildNext: Ptr    = 0
+mut domBlkCap: i64             = 0
+mut domPredCap: i64            = 0
+
+fn ensureDomBlkCap(needed: i64) {
+    if domRpoOrder != 0 and needed <= domBlkCap { return }
+    mut nextCap: i64 = if domBlkCap > 0 { domBlkCap } else { InitDomBlkCap }
+    while nextCap < needed { nextCap = nextCap * 2 }
+    domRpoOrder     = mem_alloc(nextCap * 8)
+    domRpoNum       = mem_alloc(nextCap * 8)
+    domIdomArr      = mem_alloc(nextCap * 8)
+    domTimeIn       = mem_alloc(nextCap * 8)
+    domTimeOut      = mem_alloc(nextCap * 8)
+    domPredOff      = mem_alloc(nextCap * 8)
+    domPredCountArr = mem_alloc(nextCap * 8)
+    domVis          = mem_alloc(nextCap)
+    domStkBlk       = mem_alloc(nextCap * 8)
+    domStkState     = mem_alloc(nextCap * 8)
+    domPost         = mem_alloc(nextCap * 8)
+    domChildHead    = mem_alloc(nextCap * 8)
+    domChildNext    = mem_alloc(nextCap * 8)
+    domBlkCap       = nextCap
+}
+
+fn ensureDomPredCap(needed: i64) {
+    if domPredData != 0 and needed <= domPredCap { return }
+    mut nextCap: i64 = if domPredCap > 0 { domPredCap } else { InitDomPredCap }
+    while nextCap < needed { nextCap = nextCap * 2 }
+    domPredData = mem_alloc(nextCap * 8)
+    domPredCap  = nextCap
+}
+
+share fn computeDomRpo(start: BlockId, count: i64) -> i64 {
+    mut sp: i64 = 1
+    mut postCount: i64 = 0
+    set8(domVis, 1)
+    set64(domStkBlk, 0)
+    set64(domStkState, 0)
+
+    while sp > 0 {
+        let top: i64 = sp - 1
+        let blk: i64 = get64(domStkBlk + top * 8)
+        let state: i64 = get64(domStkState + top * 8)
+        let absBlk: BlockId = start + blk
+        if state == 0 {
+            set64(domStkState + top * 8, 1)
+            let succAlt: i64 = blockSucc1(absBlk) - start
+            if succAlt >= 0 and succAlt < count and get8(domVis + succAlt) == 0 {
+                set8(domVis + succAlt, 1)
+                set64(domStkBlk + sp * 8, succAlt)
+                set64(domStkState + sp * 8, 0)
+                sp += 1
+            }
+        } else if state == 1 {
+            set64(domStkState + top * 8, 2)
+            let succMain: i64 = blockSucc0(absBlk) - start
+            if succMain >= 0 and succMain < count and get8(domVis + succMain) == 0 {
+                set8(domVis + succMain, 1)
+                set64(domStkBlk + sp * 8, succMain)
+                set64(domStkState + sp * 8, 0)
+                sp += 1
+            }
+        } else {
+            sp -= 1
+            set64(domPost + postCount * 8, blk)
+            postCount += 1
+        }
+    }
+
+    domRpoCount = postCount
+    for i of 0..postCount {
+        let blk: i64 = get64(domPost + (postCount - 1 - i) * 8)
+        set64(domRpoOrder + i * 8, blk)
+        set64(domRpoNum + blk * 8, i)
+    }
+    return postCount
+}
+
+share fn buildDomPreds(start: BlockId, count: i64, rpoCount: i64) {
+    for ri of 0..rpoCount {
+        let blk: i64 = get64(domRpoOrder + ri * 8)
+        let succMain: i64 = blockSucc0(start + blk) - start
+        let succAlt: i64 = blockSucc1(start + blk) - start
+        if succMain >= 0 and succMain < count {
+            set64(domPredCountArr + succMain * 8, get64(domPredCountArr + succMain * 8) + 1)
+        }
+        if succAlt >= 0 and succAlt < count and succAlt != succMain {
+            set64(domPredCountArr + succAlt * 8, get64(domPredCountArr + succAlt * 8) + 1)
+        }
+    }
+
+    mut total: i64 = 0
+    for blk of 0..count {
+        set64(domPredOff + blk * 8, total)
+        total += get64(domPredCountArr + blk * 8)
+        set64(domPredCountArr + blk * 8, 0)
+    }
+    ensureDomPredCap(total)
+
+    for ri of 0..rpoCount {
+        let blk: i64 = get64(domRpoOrder + ri * 8)
+        let succMain: i64 = blockSucc0(start + blk) - start
+        let succAlt: i64 = blockSucc1(start + blk) - start
+        if succMain >= 0 and succMain < count {
+            let idx: i64 = get64(domPredCountArr + succMain * 8)
+            set64(domPredData + (get64(domPredOff + succMain * 8) + idx) * 8, blk)
+            set64(domPredCountArr + succMain * 8, idx + 1)
+        }
+        if succAlt >= 0 and succAlt < count and succAlt != succMain {
+            let idx: i64 = get64(domPredCountArr + succAlt * 8)
+            set64(domPredData + (get64(domPredOff + succAlt * 8) + idx) * 8, blk)
+            set64(domPredCountArr + succAlt * 8, idx + 1)
+        }
+    }
+}
+
+fn domIntersect(first: i64, second: i64) -> i64 {
+    mut a: i64 = first
+    mut b: i64 = second
+    mut guard: i64 = 0
+    while a != b and guard < domBlkCount * 2 + 4 {
+        while get64(domRpoNum + a * 8) > get64(domRpoNum + b * 8) and a != 0 {
+            let next: i64 = get64(domIdomArr + a * 8)
+            if next < 0 or next == a { return 0 }
+            a = next
+        }
+        while get64(domRpoNum + b * 8) > get64(domRpoNum + a * 8) and b != 0 {
+            let next: i64 = get64(domIdomArr + b * 8)
+            if next < 0 or next == b { return 0 }
+            b = next
+        }
+        guard += 1
+    }
+    if a != b { return 0 }
+    return a
+}
+
+// Compute Euler entry/exit timestamps on the dominator tree for O(1) dominance checks
+fn buildEulerTour(rpoCount: i64) {
+    for ri of 1..rpoCount {
+        let blk: i64 = get64(domRpoOrder + ri * 8)
+        let idom: i64 = get64(domIdomArr + blk * 8)
+        if idom >= 0 and idom != blk {
+            set64(domChildNext + blk * 8, get64(domChildHead + idom * 8))
+            set64(domChildHead + idom * 8, blk)
+        }
+    }
+    mut timer: i64 = 1
+    set64(domStkBlk, 0)
+    set64(domStkState, get64(domChildHead))
+    set64(domTimeIn, 1)
+    mut sp: i64 = 1
+    while sp > 0 {
+        let top: i64 = sp - 1
+        let cur: i64 = get64(domStkBlk + top * 8)
+        let child: i64 = get64(domStkState + top * 8)
+        if child >= 0 {
+            set64(domStkState + top * 8, get64(domChildNext + child * 8))
+            timer += 1
+            set64(domTimeIn + child * 8, timer)
+            set64(domStkBlk + sp * 8, child)
+            set64(domStkState + sp * 8, get64(domChildHead + child * 8))
+            sp += 1
+        } else {
+            timer += 1
+            set64(domTimeOut + cur * 8, timer)
+            sp -= 1
+        }
+    }
+}
+
+share fn buildDomTree(fnId: FnId) -> i64 {
+    domBlkStart = irFnBlockStart(fnId)
+    domBlkCount = irFnBlockCount(fnId)
+    if domBlkCount <= 0 {
+        domBlkCount = 0
+        domRpoCount = 0
+        return 0
+    }
+    ensureDomBlkCap(domBlkCount)
+
+    mem_zero(domVis, domBlkCount)
+    for i of 0..domBlkCount {
+        set64(domRpoNum + i * 8, -1)
+        set64(domIdomArr + i * 8, -1)
+        set64(domPredCountArr + i * 8, 0)
+        set64(domTimeIn + i * 8, 0)
+        set64(domTimeOut + i * 8, 0)
+        set64(domChildHead + i * 8, -1)
+        set64(domChildNext + i * 8, -1)
+    }
+
+    let rpoCount: i64 = computeDomRpo(domBlkStart, domBlkCount)
+    buildDomPreds(domBlkStart, domBlkCount, rpoCount)
+
+    set64(domIdomArr, 0)
+    mut changed: bool = true
+    mut iter: i64 = 0
+    while changed and iter < 64 {
+        changed = false
+        iter += 1
+        for ri of 1..rpoCount {
+            let blk: i64 = get64(domRpoOrder + ri * 8)
+            let off: i64 = get64(domPredOff + blk * 8)
+            let pcnt: i64 = get64(domPredCountArr + blk * 8)
+            mut nextIdom: i64 = -1
+            for k of 0..pcnt {
+                let pred: i64 = get64(domPredData + (off + k) * 8)
+                if get64(domIdomArr + pred * 8) >= 0 {
+                    if nextIdom < 0 { nextIdom = pred }
+                    else { nextIdom = domIntersect(nextIdom, pred) }
+                }
+            }
+            if nextIdom >= 0 and nextIdom != get64(domIdomArr + blk * 8) {
+                set64(domIdomArr + blk * 8, nextIdom)
+                changed = true
+            }
+        }
+    }
+
+    buildEulerTour(rpoCount)
+    return domRpoCount
+}
+
+share fn domRpoAt(idx: i64) -> i64 { return get64(domRpoOrder + idx * 8) }
+
+share fn isBlockReachable(blk: BlockId) -> bool {
+    let rel: i64 = blk - domBlkStart
+    if rel < 0 or rel >= domBlkCount { return false }
+    return get64(domRpoNum + rel * 8) >= 0
+}
+
+share fn blockDominates(domBlk: BlockId, nodeBlk: BlockId) -> bool {
+    let d: i64 = domBlk - domBlkStart
+    let n: i64 = nodeBlk - domBlkStart
+    if d < 0 or d >= domBlkCount or n < 0 or n >= domBlkCount { return false }
+    let dt: i64 = get64(domTimeIn + d * 8)
+    let nt: i64 = get64(domTimeIn + n * 8)
+    if dt <= 0 or nt <= 0 { return false }
+    return dt <= nt and get64(domTimeOut + n * 8) <= get64(domTimeOut + d * 8)
+}
+
+share fn blockPredCount(blk: BlockId) -> i64 {
+    let rel: i64 = blk - domBlkStart
+    if rel < 0 or rel >= domBlkCount { return 0 }
+    return get64(domPredCountArr + rel * 8)
+}
+
+share fn blockPredAt(blk: BlockId, k: i64) -> BlockId {
+    let rel: i64 = blk - domBlkStart
+    if rel < 0 or rel >= domBlkCount { return -1 }
+    return domBlkStart + get64(domPredData + (get64(domPredOff + rel * 8) + k) * 8)
+}

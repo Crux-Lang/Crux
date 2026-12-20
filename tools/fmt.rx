@@ -1,0 +1,283 @@
+summon strbuf
+
+// Single-pass canonical source formatter: 4-space indentation, operator spacing,
+// and preservation of nested /* */ block comments and quoted literals.
+
+share fn fmtIsSpace(ch: i64) -> bool {
+    return ch == ' ' or ch == '\t'
+}
+
+share fn fmtLastByte(sb: Ptr) -> i64 {
+    let len: ByteLen = sbLen(sb)
+    if len <= 0 {
+        return 0
+    }
+    return get8(sbPtr(sb) + len - 1)
+}
+
+share fn fmtTrimTrailingSpace(sb: Ptr) {
+    mut len: ByteLen = sbLen(sb)
+    let buf: Ptr = sbPtr(sb)
+    while len > 0 and get8(buf + len - 1) == ' ' {
+        len -= 1
+    }
+    set64(sb + 8, len)
+    set8(buf + len, 0)
+}
+
+share fn fmtEnsureSpace(sb: Ptr) {
+    let last: i64 = fmtLastByte(sb)
+    if last != 0 and last != ' ' and last != '\n' and last != '(' and last != '[' and last != '{' {
+        sbPushByte(sb, ' ')
+    }
+}
+
+share fn fmtIsTwoOp(c0: i64, c1: i64) -> bool {
+    if c1 == '=' {
+        let okLhs: bool = c0 == '=' or c0 == '!' or c0 == '<' or c0 == '>' or
+            c0 == '+' or c0 == '-' or c0 == '*' or c0 == '/' or
+            c0 == '%' or c0 == '&' or c0 == '|' or c0 == '^'
+        if okLhs {
+            return true
+        }
+    }
+    if (c0 == '-' or c0 == '=') and c1 == '>' {
+        return true
+    }
+    if c0 == '|' and c1 == '>' {
+        return true
+    }
+    return false
+}
+
+share fn fmtCopyQuoted(sb: Ptr, src: Ptr, start: i64, endPos: i64, quote: i64) -> i64 {
+    sbPushByte(sb, quote)
+    mut idx: i64 = start + 1
+    while idx < endPos {
+        let ch: i64 = get8(src + idx)
+        sbPushByte(sb, ch)
+        idx += 1
+        if ch == '\\' and idx < endPos {
+            sbPushByte(sb, get8(src + idx))
+            idx += 1
+        } else if ch == quote {
+            break
+        }
+    }
+    return idx
+}
+
+share fn fmtSkipSpaces(src: Ptr, pos: i64, endPos: i64) -> i64 {
+    mut idx: i64 = pos
+    while idx < endPos and fmtIsSpace(get8(src + idx)) {
+        idx += 1
+    }
+    return idx
+}
+
+share struct FmtResult {
+    data: Ptr,
+    len:  ByteLen
+}
+
+struct FmtState {
+    indent:       i64,
+    commentDepth: i64
+}
+
+fn fmtStepComment(sb: Ptr, src: Ptr, idx: i64, lineEnd: i64, mut st: FmtState) -> i64 {
+    let ch: i64 = get8(src + idx)
+    if ch == '/' and idx + 1 < lineEnd and get8(src + idx + 1) == '*' {
+        st.commentDepth += 1
+        sbPushBytes(sb, src + idx, 2)
+        return idx + 2
+    }
+    if ch == '*' and idx + 1 < lineEnd and get8(src + idx + 1) == '/' {
+        st.commentDepth -= 1
+        sbPushBytes(sb, src + idx, 2)
+        return idx + 2
+    }
+    sbPushByte(sb, ch)
+    return idx + 1
+}
+
+fn fmtStepOperator(sb: Ptr, src: Ptr, idx: i64, lineEnd: i64) -> i64 {
+    let ch: i64 = get8(src + idx)
+    if ch == '.' and idx + 1 < lineEnd and get8(src + idx + 1) == '.' {
+        sbPushBytes(sb, "..", 2)
+        mut nextIdx: i64 = idx + 2
+        if nextIdx < lineEnd and get8(src + nextIdx) == '=' {
+            sbPushByte(sb, '=')
+            nextIdx += 1
+        }
+        return nextIdx
+    }
+    if (ch == '<' or ch == '>') and idx + 2 < lineEnd and
+       get8(src + idx + 1) == ch and get8(src + idx + 2) == '=' {
+        fmtEnsureSpace(sb)
+        sbPushBytes(sb, src + idx, 3)
+        let nextIdx: i64 = fmtSkipSpaces(src, idx + 3, lineEnd)
+        if nextIdx < lineEnd { sbPushByte(sb, ' ') }
+        return nextIdx
+    }
+    if idx + 1 < lineEnd and fmtIsTwoOp(ch, get8(src + idx + 1)) {
+        fmtEnsureSpace(sb)
+        sbPushBytes(sb, src + idx, 2)
+        let nextIdx: i64 = fmtSkipSpaces(src, idx + 2, lineEnd)
+        if nextIdx < lineEnd { sbPushByte(sb, ' ') }
+        return nextIdx
+    }
+    if ch == '=' {
+        fmtEnsureSpace(sb)
+        sbPushByte(sb, '=')
+        let nextIdx: i64 = fmtSkipSpaces(src, idx + 1, lineEnd)
+        if nextIdx < lineEnd { sbPushByte(sb, ' ') }
+        return nextIdx
+    }
+    return -1
+}
+
+fn fmtFormatLine(sb: Ptr, src: Ptr, start: i64, endPos: i64, mut st: FmtState) -> i64 {
+    let lineStart: i64 = fmtSkipSpaces(src, start, endPos)
+    mut lineEnd: i64 = endPos
+    while lineEnd > lineStart and (fmtIsSpace(get8(src + lineEnd - 1)) or get8(src + lineEnd - 1) == '\r') {
+        lineEnd -= 1
+    }
+    if lineStart >= lineEnd {
+        return 0
+    }
+
+    // Dedent lines that begin with one or more closing braces before counting net delta.
+    mut leadClose: i64 = 0
+    if st.commentDepth == 0 {
+        mut k: i64 = lineStart
+        while k < lineEnd and get8(src + k) == '}' {
+            leadClose += 1
+            k += 1
+        }
+    }
+    let lineIndent: i64 = if st.indent > leadClose { st.indent - leadClose } else { 0 }
+    sbPushIndent(sb, lineIndent * 4)
+
+    mut idx: i64 = lineStart
+    mut braceDelta: i64 = 0
+    while idx < lineEnd {
+        if st.commentDepth > 0 {
+            idx = fmtStepComment(sb, src, idx, lineEnd, st)
+            continue
+        }
+        let ch: i64 = get8(src + idx)
+        if ch == '/' and idx + 1 < lineEnd and get8(src + idx + 1) == '/' {
+            if idx > lineStart { fmtEnsureSpace(sb) }
+            sbPushBytes(sb, src + idx, lineEnd - idx)
+            break
+        }
+        if ch == '/' and idx + 1 < lineEnd and get8(src + idx + 1) == '*' {
+            if idx > lineStart { fmtEnsureSpace(sb) }
+            st.commentDepth += 1
+            sbPushBytes(sb, src + idx, 2)
+            idx += 2
+            continue
+        }
+        if ch == '"' or ch == '\'' {
+            idx = fmtCopyQuoted(sb, src, idx, lineEnd, ch)
+            continue
+        }
+        if fmtIsSpace(ch) {
+            idx = fmtSkipSpaces(src, idx, lineEnd)
+            if idx < lineEnd {
+                let nextCh: i64 = get8(src + idx)
+                if nextCh != ',' and nextCh != ')' and nextCh != ']' and nextCh != ':' {
+                    fmtEnsureSpace(sb)
+                }
+            }
+            continue
+        }
+        if ch == '{' {
+            if idx > lineStart { fmtEnsureSpace(sb) }
+            sbPushByte(sb, '{')
+            braceDelta += 1
+            idx = fmtSkipSpaces(src, idx + 1, lineEnd)
+            if idx < lineEnd and get8(src + idx) != '}' { sbPushByte(sb, ' ') }
+            continue
+        }
+        if ch == '}' {
+            if idx > lineStart and fmtLastByte(sb) != '{' and fmtLastByte(sb) != '}' {
+                fmtEnsureSpace(sb)
+            }
+            sbPushByte(sb, '}')
+            braceDelta -= 1
+            idx += 1
+            if idx < lineEnd and chIsAlpha(get8(src + idx)) { sbPushByte(sb, ' ') }
+            continue
+        }
+        if ch == ',' {
+            sbPushByte(sb, ',')
+            idx = fmtSkipSpaces(src, idx + 1, lineEnd)
+            if idx < lineEnd and get8(src + idx) != ')' and get8(src + idx) != ']' { sbPushByte(sb, ' ') }
+            continue
+        }
+        if ch == ':' {
+            sbPushByte(sb, ':')
+            idx += 1
+            if idx < lineEnd and get8(src + idx) == ':' {
+                sbPushByte(sb, ':')
+                idx += 1
+            } else {
+                idx = fmtSkipSpaces(src, idx, lineEnd)
+                if idx < lineEnd and get8(src + idx) != '\n' { sbPushByte(sb, ' ') }
+            }
+            continue
+        }
+        let opNext: i64 = fmtStepOperator(sb, src, idx, lineEnd)
+        if opNext >= 0 {
+            idx = opNext
+            continue
+        }
+        sbPushByte(sb, ch)
+        idx += 1
+    }
+
+    fmtTrimTrailingSpace(sb)
+    sbPushByte(sb, '\n')
+    st.indent += braceDelta
+    if st.indent < 0 { st.indent = 0 }
+    return 1
+}
+
+share fn fmtSource(src: Ptr, len: ByteLen) -> FmtResult {
+    let sb: Ptr = sbNew(len + 128)
+    mut st: FmtState = FmtState { indent: 0, commentDepth: 0 }
+
+    mut pos: i64 = 0
+    mut prevBlank: bool = true
+    while pos < len {
+        let lineStart: i64 = pos
+        while pos < len and get8(src + pos) != '\n' {
+            pos += 1
+        }
+        let lineEnd: i64 = pos
+        if pos < len and get8(src + pos) == '\n' {
+            pos += 1
+        }
+
+        let wrote: i64 = fmtFormatLine(sb, src, lineStart, lineEnd, st)
+        if wrote == 0 {
+            if not prevBlank {
+                sbPushByte(sb, '\n')
+                prevBlank = true
+            }
+        } else {
+            prevBlank = false
+        }
+    }
+
+    mut outLen: ByteLen = sbLen(sb)
+    let buf: Ptr = sbPtr(sb)
+    while outLen > 1 and get8(buf + outLen - 1) == '\n' and get8(buf + outLen - 2) == '\n' {
+        outLen -= 1
+    }
+    set64(sb + 8, outLen)
+    set8(buf + outLen, 0)
+    return FmtResult { data: sbFinish(sb), len: outLen }
+}

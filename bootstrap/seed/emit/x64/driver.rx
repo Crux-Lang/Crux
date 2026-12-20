@@ -1,0 +1,360 @@
+// x86-64 backend driver (Linux, OpenBSD, FreeBSD, Win64, UEFI)
+
+summon {
+    ./enc
+    ./wide
+    ./math
+    ./div
+    ./say
+    ./sys
+    ./call
+    ./expr
+    ./stmt
+}
+
+// Win64 stack probe helper offset (-1 when unused)
+mut x64ChkstkOff: i64 = -1
+
+fn x64CollectGlobal(node: i64, buf: i64) -> i64 {
+    let rec: i64 = emitGlobs + emitGlobCount * GlobRecSize
+    let ty: i64 = astGet(node, AstType)
+    set64(rec + GlobName, astGet(node, AstName))
+    set64(rec + GlobLen, astGet(node, AstNameLen))
+    set64(rec + GlobType, ty)
+    if astGet(node, AstExtra) != 0 {
+        if not evalConstInit(astGet(node, AstA), ty, buf) {
+            emitErr = 22
+            return -1
+        }
+        set64(rec + GlobBssOff, get64(buf))
+        set64(rec + GlobFlags, 1)
+        let ro: i64 = if typeWide(ty) { addRoRaw(buf, 128) } else { 0 }
+        set64(rec + GlobRoOff, ro)
+    } else {
+        set64(rec + GlobBssOff, emitBssSize)
+        set64(rec + GlobFlags, 0)
+        set64(rec + GlobRoOff, 0)
+        if typeWide(ty) { emitBssSize += 128 } else { emitBssSize += 8 }
+    }
+    emitGlobCount += 1
+    return 0
+}
+
+fn x64CollectFn(node: i64) -> i64 {
+    let rec: i64 = emitFns + emitFnCount * FnRecSize
+    set64(rec + FnRecName, astGet(node, AstName))
+    set64(rec + FnRecLen, astGet(node, AstNameLen))
+    set64(rec + FnRecOff, 0)
+    set64(rec + FnRecParams, astGet(node, AstExtra))
+    set64(rec + FnRecRet, astGet(node, AstType))
+    set64(rec + FnRecParamNode, astGet(node, AstB))
+    emitFnCount += 1
+    return 0
+}
+
+fn x64CollectItems(prog: i64) -> i64 {
+    let buf: i64 = mem_alloc(128)
+    mut cur: i64 = prog
+    while cur != 0 {
+        let kind: i64 = astGet(cur, AstKind)
+        when kind {
+            Ast.Global => {
+                if x64CollectGlobal(cur, buf) < 0 { return -1 }
+            }
+            Ast.Fn => { x64CollectFn(cur) }
+            _      => {}
+        }
+        cur = astGet(cur, AstNext)
+    }
+    return 0
+}
+
+// Emit OS-specific entry point prologue
+fn x64EmitStartPrologue(mode: i64) -> i64 {
+    if mode == X64Os.Uefi {
+        x64EnterFrame()
+        emitByte(0x53) emitByte(0x41) emitByte(0x54) emitByte(0x41) emitByte(0x55) // push rbx; push r12; push r13
+        emitByte(0x48) emitByte(0x83) emitByte(0xEC) emitByte(0x08)                // sub rsp, 8 (16B align)
+        x64MovRaxPatch(X64Helper.BssAddr, emitUefiBss)
+        emitByte(0x48) emitByte(0x89) emitByte(0x10)                               // mov [rax], rdx (SystemTable)
+        emitByte(0x4D) emitByte(0x31) emitByte(0xE4)                               // xor r12, r12 (argc=0)
+        emitByte(0x4D) emitByte(0x31) emitByte(0xED)                               // xor r13, r13 (argv=0)
+        return 0
+    }
+    emitByte(0x48) emitByte(0x31) emitByte(0xED)                                   // xor rbp, rbp (ABI frame end)
+    if mode == X64Os.Win64 {
+        emitByte(0x4D) emitByte(0x31) emitByte(0xE4)                               // xor r12, r12
+        emitByte(0x4D) emitByte(0x31) emitByte(0xED)                               // xor r13, r13
+    } else {
+        emitByte(0x4C) emitByte(0x8B) emitByte(0x24) emitByte(0x24)                // mov r12, [rsp] (argc)
+        emitByte(0x4C) emitByte(0x8D) emitByte(0x6C) emitByte(0x24) emitByte(0x08) // lea r13, [rsp+8] (argv)
+    }
+    emitByte(0x48) emitByte(0x83) emitByte(0xE4) emitByte(0xF0)                    // and rsp, -16 (16B align)
+    return 0
+}
+
+fn x64EmitStartGlobals(prog: i64) -> i64 {
+    mut cur: i64 = prog
+    while cur != 0 {
+        if astGet(cur, AstKind) == Ast.Global and astGet(cur, AstExtra) == 0 {
+            let gidx: i64 = emitFindGlob(astGet(cur, AstName), astGet(cur, AstNameLen))
+            let rec: i64 = emitGlobs + gidx * GlobRecSize
+            let ty: i64 = get64(rec + GlobType)
+            x64EmitExprAs(astGet(cur, AstA), ty)
+            x64StoreBss(get64(rec + GlobBssOff), ty)
+        }
+        cur = astGet(cur, AstNext)
+    }
+    return 0
+}
+
+fn x64EmitStart(prog: i64, mainIdx: i64, mode: i64) -> i64 {
+    let entry: i64 = emitLen
+    x64EmitStartPrologue(mode)
+    x64EmitStartGlobals(prog)
+    emitByte(0x4C) emitByte(0x89) emitByte(0xE7)                                   // mov rdi, r12 (argc)
+    emitByte(0x4C) emitByte(0x89) emitByte(0xEE)                                   // mov rsi, r13 (argv)
+    x64CallFn(mainIdx)
+    if mode == X64Os.Uefi {
+        emitByte(0x48) emitByte(0x83) emitByte(0xC4) emitByte(0x08)                // add rsp, 8
+        emitByte(0x41) emitByte(0x5D) emitByte(0x41) emitByte(0x5C) emitByte(0x5B) emitByte(0x5D) // pop r13..rbp
+        x64ZeroRax()
+        x64Ret()
+        return entry
+    }
+    emitOsMask |= 1
+    emitByte(0x48) emitByte(0x89) emitByte(0xC7)                                   // mov rdi, rax (exit code)
+    x64MovRaxImm32(X64LinuxExitGrp)
+    x64EmitOsSyscall()
+    return entry
+}
+
+fn x64SetHelperSlot(table: i64, kind: i64, off: i64) -> i64 {
+    set64(table + kind * 8, off)
+    return 0
+}
+
+fn x64EmitHelpers(table: i64, mode: i64) -> i64 {
+    let say64: i64   = x64EmitSay64()
+    let copy128: i64 = x64EmitCopy128()
+    let widen: i64   = x64EmitWiden1024()
+    let norm: i64    = x64EmitNorm1024()
+    let alu: i64     = x64EmitAlu1024()
+    let mul1024: i64 = x64EmitMul1024(copy128)
+    let udiv: i64    = x64EmitUdiv1024(copy128)
+    let sdiv: i64    = x64EmitSdiv1024(copy128, alu, udiv)
+    let shift: i64   = x64EmitShift1024()
+    let cmp: i64     = x64EmitCmp1024()
+    let truthy: i64  = x64EmitTruthy1024()
+    let say1024: i64 = x64EmitSay1024(copy128, alu, udiv, truthy)
+    let copyNb: i64  = x64EmitCopyBytes()
+    mut osSc: i64    = 0
+    if mode != X64Os.Linux { osSc = x64EmitOsSyscallHelper(mode) }
+
+    x64SetHelperSlot(table, X64Helper.Say64, say64)
+    x64SetHelperSlot(table, X64Helper.Copy128, copy128)
+    x64SetHelperSlot(table, X64Helper.Widen1024, widen)
+    x64SetHelperSlot(table, X64Helper.Norm1024, norm)
+    x64SetHelperSlot(table, X64Helper.Alu1024, alu)
+    x64SetHelperSlot(table, X64Helper.Mul1024, mul1024)
+    x64SetHelperSlot(table, X64Helper.Udiv1024, udiv)
+    x64SetHelperSlot(table, X64Helper.Sdiv1024, sdiv)
+    x64SetHelperSlot(table, X64Helper.Shift1024, shift)
+    x64SetHelperSlot(table, X64Helper.Cmp1024, cmp)
+    x64SetHelperSlot(table, X64Helper.Truthy1024, truthy)
+    x64SetHelperSlot(table, X64Helper.Say1024, say1024)
+    x64SetHelperSlot(table, X64Helper.CopyBytes, copyNb)
+    x64SetHelperSlot(table, X64Helper.OsSyscall, osSc)
+    return 0
+}
+
+// Win64 `__chkstk` equivalent: probe each 4 KiB guard page before growing rsp by rax bytes.
+fn x64EmitChkstk() -> i64 {
+    let start: i64 = emitLen
+    emitByte(0x51) emitByte(0x50)                                            // push rcx; push rax
+    emitByte(0x48) emitByte(0x8D) emitByte(0x4C) emitByte(0x24) emitByte(0x18) // lea rcx, [rsp+24]
+    x64CmpRaxImm32(4096)
+    let fin: i64 = x64Jcc(X64CcB)
+    let loop: i64 = emitLen
+    emitByte(0x48) emitByte(0x81) emitByte(0xE9) emitU32(4096)               // sub rcx, 4096
+    emitByte(0x48) emitByte(0x83) emitByte(0x09) emitByte(0x00)              // or qword [rcx], 0 (touch page)
+    emitByte(0x48) emitByte(0x2D) emitU32(4096)                              // sub rax, 4096
+    x64CmpRaxImm32(4096)
+    x64JccTo(X64CcA, loop)
+    patchRel32(fin, emitLen)
+    emitByte(0x48) emitByte(0x29) emitByte(0xC1)                             // sub rcx, rax
+    emitByte(0x48) emitByte(0x83) emitByte(0x09) emitByte(0x00)              // or qword [rcx], 0 (final page)
+    emitByte(0x58) emitByte(0x59)                                            // pop rax; pop rcx
+    x64Ret()
+    return start
+}
+
+// Emit function prologue with CET landing pad (`endbr64`) and page-by-page stack probe.
+fn x64EmitPrologue(frame: i64) -> i64 {
+    emitByte(0xF3) emitByte(0x0F) emitByte(0x1E) emitByte(0xFA)              // endbr64
+    x64EnterFrame()
+    if frame > 4096 {
+        if emitX64Os == X64Os.Win64 and x64ChkstkOff >= 0 {
+            x64MovRax(frame)
+            x64CallLocal(x64ChkstkOff)
+            emitByte(0x48) emitByte(0x29) emitByte(0xC4)                     // sub rsp, rax
+        } else {
+            mut rem: i64 = frame
+            while rem > 4096 {
+                x64SubRsp(4096)
+                emitByte(0x48) emitByte(0x83) emitByte(0x0C) emitByte(0x24) emitByte(0x00) // or [rsp], 0
+                rem -= 4096
+            }
+            if rem > 0 {
+                x64SubRsp(rem)
+                emitByte(0x48) emitByte(0x83) emitByte(0x0C) emitByte(0x24) emitByte(0x00) // or [rsp], 0
+            }
+        }
+    } else if frame > 0 {
+        x64SubRsp(frame)
+    }
+    emitByte(0x0F) emitByte(0x1F) emitByte(0x44) emitByte(0x00) emitByte(0x00) // 5-byte nop (patchable)
+    return 0
+}
+
+fn x64SpillParams(node: i64, sret: bool, offs: i64) -> i64 {
+    mut slot: i64 = 0
+    if sret {
+        emitFrame += 8
+        emitSretOff = -emitFrame
+        x64StoreRegParam(0, emitSretOff)
+        slot = 1
+    }
+    mut cur: i64 = astGet(node, AstB)
+    mut idx: i64 = 0
+    while cur != 0 {
+        if slot < 6 {
+            emitFrame += 8
+            let off: i64 = -emitFrame
+            x64StoreRegParam(slot, off)
+            set64(offs + idx * 8, off)
+        } else {
+            set64(offs + idx * 8, 16 + (slot - 6) * 8)
+        }
+        slot += 1
+        idx += 1
+        cur = astGet(cur, AstNext)
+    }
+    return 0
+}
+
+fn x64BindParams(node: i64, offs: i64) -> i64 {
+    mut cur: i64 = astGet(node, AstB)
+    mut idx: i64 = 0
+    while cur != 0 {
+        if emitLocCount >= 1024 {
+            emitErr = 70
+            return -1
+        }
+        let rec: i64 = emitLocs + emitLocCount * LocRecSize
+        let ty: i64 = astGet(cur, AstType)
+        let src: i64 = get64(offs + idx * 8)
+        set64(rec + LocName, astGet(cur, AstName))
+        set64(rec + LocLen, astGet(cur, AstNameLen))
+        set64(rec + LocFlags, 0)
+        set64(rec + LocType, ty)
+        if typeWide(ty) {
+            emitFrame += 128
+            let off: i64 = -emitFrame
+            set64(rec + LocOff, off)
+            x64LeaRdiRbp(off)
+            emitByte(0x48) emitByte(0x8B) emitByte(0xB5) emitU32(src)              // mov rsi, [rbp+src]
+            x64CallHelper(X64Helper.Copy128)
+        } else {
+            set64(rec + LocOff, src)
+        }
+        emitLocCount += 1
+        idx += 1
+        cur = astGet(cur, AstNext)
+    }
+    return 0
+}
+
+fn x64EmitFn(node: i64, idx: i64, offs: i64) -> i64 {
+    set64(emitFns + idx * FnRecSize + FnRecOff, emitLen)
+    let start: i64 = emitLen
+    let entry: i64 = w64AllocBlock(start, W128_FLAG_CFI)
+    w64BeginBlock(entry, start)
+    emitLocCount = 0
+    emitFrame = 0
+    emitRetType = astGet(node, AstType)
+    emitSretOff = 0
+
+    let sret: bool = typeWide(emitRetType)
+    let body: i64 = astGet(node, AstA)
+    mut slots: i64 = if sret { 1 } else { 0 }
+    mut scan: i64 = astGet(node, AstB)
+    while scan != 0 {
+        if typeWide(astGet(scan, AstType)) { slots += 17 } else { slots += 1 }
+        scan = astGet(scan, AstNext)
+    }
+    let frame: i64 = alignUp((slots + countLocalSlots(body) + 4) * 8, 16)
+
+    x64EmitPrologue(frame)
+    x64SpillParams(node, sret, offs)
+    if x64BindParams(node, offs) < 0 { return -1 }
+
+    x64EmitStmt(body)
+    if sret { x64ZeroSret() } else { x64ZeroRax() }
+    x64RetFrame()
+    w64CloseBlock(emitLen, W128_FLAG_EXIT, W128_NO_SUCC, W128_NO_SUCC)
+    return 0
+}
+
+fn x64ResolveHelpers(table: i64) -> i64 {
+    for i of 0..emitPatchCount {
+        let rec: i64 = emitPatches + i * PatchRecSize
+        let kind: i64 = get64(rec + PatchKind)
+        if kind >= X64Helper.Say64 and kind <= X64Helper.OsSyscall {
+            set64(rec + PatchIdx, get64(table + kind * 8))
+        }
+    }
+    return 0
+}
+
+share fn compileX64(prog: i64, osMode: i64) -> i64 {
+    emitInit()
+    emitX64Os = osMode
+    if x64CollectItems(prog) < 0 { return -1 }
+    if osMode == X64Os.Uefi {
+        emitUefiBss = emitBssSize
+        emitBssSize += 8
+    }
+    let mainIdx: i64 = emitFindFn("main", 4)
+    if mainIdx < 0 {
+        emitErr = 30
+        return -1
+    }
+
+    let entry: i64 = x64EmitStart(prog, mainIdx, osMode)
+    let table: i64 = mem_alloc(20 * 8)
+    x64EmitHelpers(table, osMode)
+    x64ChkstkOff = -1
+    if osMode == X64Os.Win64 {
+        x64ChkstkOff = x64EmitChkstk()
+    }
+
+    let offs: i64 = mem_alloc(32 * 8)
+    mut idx: i64 = 0
+    mut cur: i64 = prog
+    while cur != 0 and emitErr == 0 {
+        if astGet(cur, AstKind) == Ast.Fn {
+            x64EmitFn(cur, idx, offs)
+            idx += 1
+        }
+        cur = astGet(cur, AstNext)
+    }
+    if emitErr != 0 { return -1 }
+
+    x64ResolveHelpers(table)
+    if finalizeRelaxAndW64() != W128_OK {
+        emitErr = 75
+        return -1
+    }
+    return entry
+}

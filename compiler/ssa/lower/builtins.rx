@@ -1,0 +1,205 @@
+summon ./state
+summon ./wide
+summon ./interp
+
+const LinuxSysWrite: i64 = 1
+const FdStdout: i64      = 1
+const StrLenOff: i64     = 8
+
+fn emitStdoutWrite(ptr: SsaRef, len: SsaRef) {
+    let args: Ptr = mem_alloc(4 * 8)
+    set64(args + 0, emitConstI64(LinuxSysWrite))
+    set64(args + 8, emitConstI64(FdStdout))
+    set64(args + 16, ptr)
+    set64(args + 24, len)
+    emitSyscall(pushIrArgs(args, 4), 4)
+}
+
+fn lowerSayArg(tree: Ptr, argNode: CstNode) {
+    let val: SsaRef = lowerExpr(tree, argNode)
+    let base: TypeId = stripSecType(lowerLastType)
+    let kind: i64 = typeKind(base)
+    if kind == KindStr {
+        let slen: SsaRef = emitLoad64(emitSubOffset(val, StrLenOff))
+        emitStdoutWrite(val, slen)
+        return
+    }
+    let buf: SsaRef = emitAlloca(32)
+    let posSlot: SsaRef = emitAlloca(8)
+    emitStore64(posSlot, emitConstI64(0))
+    if kind == KindBool {
+        interpAppendBool(buf, posSlot, val)
+    } else if isFloatType(base) {
+        interpAppendInt(buf, posSlot, emitUnop(OpF64ToI64, SecFlagNone, TyI64, val))
+    } else {
+        interpAppendInt(buf, posSlot, val)
+    }
+    emitStdoutWrite(buf, emitLoad64(posSlot))
+}
+
+fn lowerSayCall(tree: Ptr, callNode: CstNode, rawArgs: i64) -> SsaRef {
+    for i of 0..rawArgs {
+        if i > 0 {
+            emitStdoutWrite(emitConstStr(addRodataStr(" ", 1)), emitConstI64(1))
+        }
+        lowerSayArg(tree, cstNthChild(tree, callNode, i + 1))
+    }
+    emitStdoutWrite(emitConstStr(addRodataStr("\n", 1)), emitConstI64(1))
+    lowerLastType = TyVoid
+    lowerLastWideLit = false
+    return emitConstI64(0)
+}
+
+fn lowerRawWidthBuiltin(tree: Ptr, callNode: CstNode, name: InternId, rawArgs: i64) -> SsaRef {
+    if rawArgs == 1 and internEq(name, "load16") {
+        let p: SsaRef = lowerExpr(tree, cstNthChild(tree, callNode, 1))
+        let b0: SsaRef = emitUnop(OpLoad8, SecFlagVolatile, TyI64, p)
+        let b1: SsaRef = emitUnop(OpLoad8, SecFlagVolatile, TyI64, emitAddOffset(p, 1))
+        lowerLastType = TyI64
+        lowerLastWideLit = false
+        return emitBinop(
+            OpOr, SecFlagVolatile, TyI64, b0, emitBinop(OpShl, SecFlagVolatile, TyI64, b1, emitConstI64(8))
+        )
+    }
+    if rawArgs == 1 and internEq(name, "load32") {
+        let p: SsaRef = lowerExpr(tree, cstNthChild(tree, callNode, 1))
+        lowerLastType = TyI64
+        lowerLastWideLit = false
+        return emitBinop(
+            OpAnd, SecFlagVolatile, TyI64, emitUnop(OpLoad32, SecFlagVolatile, TyI64, p), emitConstI64(4294967295)
+        )
+    }
+    if rawArgs == 2 and internEq(name, "store16") {
+        let p: SsaRef = lowerExpr(tree, cstNthChild(tree, callNode, 1))
+        let v: SsaRef = lowerExpr(tree, cstNthChild(tree, callNode, 2))
+        emitBinop(OpStore8, SecFlagVolatile, TyVoid, p, v)
+        emitBinop(
+            OpStore8, SecFlagVolatile, TyVoid, emitAddOffset(p, 1),
+            emitBinop(OpLShr, SecFlagVolatile, TyI64, v, emitConstI64(8))
+        )
+        lowerLastType = TyI64
+        lowerLastWideLit = false
+        return emitConstI64(0)
+    }
+    if rawArgs == 2 and internEq(name, "store32") {
+        let p: SsaRef = lowerExpr(tree, cstNthChild(tree, callNode, 1))
+        emitBinop(OpStore32, SecFlagVolatile, TyVoid, p, lowerExpr(tree, cstNthChild(tree, callNode, 2)))
+        lowerLastType = TyI64
+        lowerLastWideLit = false
+        return emitConstI64(0)
+    }
+    mut wideTy: TypeId = -1
+    mut isStore: bool = false
+    if rawArgs == 1 and internEq(name, "load128")   { wideTy = TyU128 }
+    if rawArgs == 1 and internEq(name, "load256")   { wideTy = TyU256 }
+    if rawArgs == 1 and internEq(name, "load512")   { wideTy = makeIntType(512, false) }
+    if rawArgs == 1 and internEq(name, "load1024")  { wideTy = TyU1024 }
+    if rawArgs == 2 and internEq(name, "store128") {
+        wideTy = TyU128
+        isStore = true
+    }
+    if rawArgs == 2 and internEq(name, "store256") {
+        wideTy = TyU256
+        isStore = true
+    }
+    if rawArgs == 2 and internEq(name, "store512") {
+        wideTy = makeIntType(512, false)
+        isStore = true
+    }
+    if rawArgs == 2 and internEq(name, "store1024") {
+        wideTy = TyU1024
+        isStore = true
+    }
+    if wideTy < 0 { return RefNone }
+
+    let p: SsaRef = lowerExpr(tree, cstNthChild(tree, callNode, 1))
+    let count: i64 = wideLimbsForType(wideTy)
+    lowerLastWideLit = false
+    if not isStore {
+        let dst: SsaRef = emitAlloca(count * 8)
+        emitWideCopy(dst, p, count, SecFlagVolatile)
+        lowerLastType = wideTy
+        return dst
+    }
+    let v: SsaRef = lowerExpr(tree, cstNthChild(tree, callNode, 2))
+    let buf: SsaRef = ensureWideBuf(v, lowerLastType, wideTy, SecFlagVolatile)
+    emitWideCopy(p, buf, count, SecFlagVolatile)
+    lowerLastType = TyI64
+    return emitConstI64(0)
+}
+
+// Lower a built-in call (`load*`, `store*`, `syscall`, `ct_select`, `some`, `say`)
+share fn lowerBuiltinCall(tree: Ptr, callNode: CstNode, name: InternId, rawArgs: i64) -> SsaRef {
+    if internEq(name, "load8") {
+        lowerLastType = TyI64
+        lowerLastWideLit = false
+        return emitUnop(OpLoad8, SecFlagVolatile, TyI64, lowerExpr(tree, cstNthChild(tree, callNode, 1)))
+    }
+    if internEq(name, "load64") {
+        lowerLastType = TyI64
+        lowerLastWideLit = false
+        return emitLoad64Typed(lowerExpr(tree, cstNthChild(tree, callNode, 1)), TyI64, SecFlagVolatile)
+    }
+    if internEq(name, "store8") {
+        let ptr: SsaRef = lowerExpr(tree, cstNthChild(tree, callNode, 1))
+        emitBinop(OpStore8, SecFlagVolatile, TyVoid, ptr, lowerExpr(tree, cstNthChild(tree, callNode, 2)))
+        lowerLastType = TyI64
+        lowerLastWideLit = false
+        return emitConstI64(0)
+    }
+    if internEq(name, "store64") {
+        let ptr: SsaRef = lowerExpr(tree, cstNthChild(tree, callNode, 1))
+        emitStore64Sec(ptr, lowerExpr(tree, cstNthChild(tree, callNode, 2)), SecFlagVolatile)
+        lowerLastType = TyI64
+        lowerLastWideLit = false
+        return emitConstI64(0)
+    }
+    if internEq(name, "syscall") {
+        let refs: Ptr = mem_alloc(rawArgs * 8)
+        for i of 0..rawArgs { set64(refs + i * 8, lowerExpr(tree, cstNthChild(tree, callNode, i + 1))) }
+        lowerLastType = TyI64
+        lowerLastWideLit = false
+        return emitSyscall(pushIrArgs(refs, rawArgs), rawArgs)
+    }
+    if internEq(name, "ct_select") {
+        let cond: SsaRef = lowerExpr(tree, cstNthChild(tree, callNode, 1))
+        let aVal: SsaRef = lowerExpr(tree, cstNthChild(tree, callNode, 2))
+        let aTy: TypeId = lowerLastType
+        let bVal: SsaRef = lowerExpr(tree, cstNthChild(tree, callNode, 3))
+        let bTy: TypeId = lowerLastType
+        lowerLastWideLit = false
+        lowerLastType = withSecType(aTy, typeSec(aTy) | SecSecret)
+        if isWideType(aTy) {
+            let count: i64 = wideLimbsForType(aTy)
+            let aBuf: SsaRef = ensureWideBuf(aVal, aTy, aTy, SecFlagSecret)
+            let bBuf: SsaRef = ensureWideBuf(bVal, bTy, aTy, SecFlagSecret)
+            let dst: SsaRef = emitAlloca(count * 8)
+            for i of 0..count {
+                let al: SsaRef = emitLoad64Typed(emitAddOffset(aBuf, i * 8), TyI64, SecFlagSecret)
+                let bl: SsaRef = emitLoad64Typed(emitAddOffset(bBuf, i * 8), TyI64, SecFlagSecret)
+                emitStore64Sec(
+                    emitAddOffset(dst, i * 8), emitIr(OpCtSelect, SecFlagSecret, TyI64, al, bl, cond, 0), SecFlagSecret
+                )
+            }
+            return dst
+        }
+        return emitIr(OpCtSelect, SecFlagSecret, lowerLastType, aVal, bVal, cond, 0)
+    }
+    if internEq(name, "release_secret") or internEq(name, "bless_clean") {
+        let val: SsaRef = lowerExpr(tree, cstNthChild(tree, callNode, 1))
+        lowerLastType = stripSecType(lowerLastType)
+        if isWideType(lowerLastType) { return val }
+        return emitUnop(OpCopy, SecFlagNone, lowerLastType, val)
+    }
+    if internEq(name, "some") {
+        let val: SsaRef = lowerExpr(tree, cstNthChild(tree, callNode, 1))
+        let valTy: TypeId = lowerLastType
+        let optTy: TypeId = makeOptType(valTy)
+        let slot: SsaRef = boxOptIfNeeded(val, valTy, optTy)
+        lowerLastType = optTy
+        lowerLastWideLit = false
+        return slot
+    }
+    if internEq(name, "say") and rawArgs >= 1 { return lowerSayCall(tree, callNode, rawArgs) }
+    return lowerRawWidthBuiltin(tree, callNode, name, rawArgs)
+}

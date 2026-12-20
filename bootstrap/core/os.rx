@@ -1,0 +1,573 @@
+// Shared semantic integer aliases
+share alias Ptr      = i64
+share alias ByteLen  = i64
+share alias FileDesc = i64
+share alias Extent   = i64
+share alias Map      = i64
+share alias ExitCode = i64
+share alias AstNode  = i64
+share alias RxdPlate = i64
+
+// Shared page geometry constants
+share const PageSize: i64 = 4096
+share const PageMask: i64 = -4096
+
+// Linux x86-64 syscall numbers
+const AtFdcwd: i64         = -100
+const AtEmptyPath: i64     = 0x1000
+const SysRead: i64         = 0
+const SysWrite: i64        = 1
+const SysClose: i64        = 3
+const SysMmap: i64         = 9
+const SysMprotect: i64     = 10
+const SysMunmap: i64       = 11
+const SysRtSigaction: i64  = 13
+const SysIoctl: i64        = 16
+const SysGetpid: i64       = 39
+const SysSocket: i64       = 41
+const SysConnect: i64      = 42
+const SysBind: i64         = 49
+const SysListen: i64       = 50
+const SysGetsockname: i64  = 51
+const SysSetsockopt: i64   = 54
+const SysFork: i64         = 57
+const SysExecve: i64       = 59
+const SysWait4: i64        = 61
+const SysKill: i64         = 62
+const SysFcntl: i64        = 72
+const SysFsync: i64        = 74
+const SysFtruncate: i64    = 77
+const SysGetcwd: i64       = 79
+const SysSigaltstack: i64  = 131
+const SysFutex: i64        = 202
+const SysClockGettime: i64 = 228
+const SysExitGroup: i64    = 231
+const SysEpollWait: i64    = 232
+const SysEpollCtl: i64     = 233
+const SysOpenat: i64       = 257
+const SysMkdirat: i64      = 258
+const SysNewfstatat: i64   = 262
+const SysUnlinkat: i64     = 263
+const SysAccept4: i64      = 288
+const SysEpollCreate1: i64 = 291
+const SysPipe2: i64        = 293
+const SysGetrandom: i64    = 318
+const SysMemfdCreate: i64  = 319
+const SysExecveat: i64     = 322
+const SysMembarrier: i64   = 324
+const SysIoUringSetup: i64 = 425
+const SysClone3: i64       = 435
+
+// Kernel ABI flags and offsets
+const ErrEintr: i64         = -4
+const ErrMaxNeg: i64        = -4096
+const OpenReadOnly: i64     = 0
+const OpenWriteTrunc: i64   = 577
+const ProtNone: i64         = 0
+const ProtRw: i64           = 3
+const ProtRx: i64           = 5
+const MapShared: i64        = 1
+const MapPrivateAnon: i64   = 34
+const MapSharedAnon: i64    = 33
+const MemfdSealable: i64    = 3
+const FcntlAddSeals: i64    = 1033
+const SealAllMask: i64      = 15
+const ClockMonotonic: i64   = 1
+const NsPerSec: i64         = 1000000000
+const StatSizeOff: i64      = 48
+const MbGlobal: i64         = 1
+const MbPrivExpSync: i64    = 32
+const MbRegPrivExpSync: i64 = 64
+const WaitTermSigMask: i64  = 127
+const ExitExecFailed: i64   = 127
+const DvamOffRw: i64        = 0
+const DvamOffRx: i64        = 8
+const DvamOffFd: i64        = 16
+
+mut membarrierRegistered: bool = false
+
+share fn get8(ptr: Ptr) -> i64 {
+    mut val: i64 = 0
+    unchecked { val = load8(ptr) }
+    return val & 255
+}
+
+share fn set8(ptr: Ptr, val: i64) -> i64 {
+    unchecked { store8(ptr, val & 255) }
+    return 0
+}
+
+share fn get64(ptr: Ptr) -> i64 {
+    mut val: i64 = 0
+    unchecked { val = load64(ptr) }
+    return val
+}
+
+share fn set64(ptr: Ptr, val: i64) -> i64 {
+    unchecked { store64(ptr, val) }
+    return 0
+}
+
+// Read little-endian 16-bit value
+share fn get16(ptr: Ptr) -> i64 {
+    return get8(ptr) | (get8(ptr + 1) << 8)
+}
+
+// Write little-endian 16-bit value
+share fn set16(ptr: Ptr, val: i64) -> i64 {
+    set8(ptr, val)
+    set8(ptr + 1, val >> 8)
+    return 0
+}
+
+// Read little-endian 32-bit value
+share fn get32(ptr: Ptr) -> i64 {
+    let b0: i64 = get8(ptr)
+    let b1: i64 = get8(ptr + 1)
+    let b2: i64 = get8(ptr + 2)
+    let b3: i64 = get8(ptr + 3)
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+// Write little-endian 32-bit value
+share fn set32(ptr: Ptr, val: i64) -> i64 {
+    set8(ptr, val)
+    set8(ptr + 1, val >> 8)
+    set8(ptr + 2, val >> 16)
+    set8(ptr + 3, val >> 24)
+    return 0
+}
+
+share fn os_open_read(path: Ptr) -> FileDesc {
+    mut fd: i64 = 0
+    while true {
+        unchecked { fd = syscall(SysOpenat, AtFdcwd, path, OpenReadOnly, 0) }
+        if fd != ErrEintr { return fd }
+    }
+    return -1
+}
+
+share fn os_open_write(path: Ptr, mode: i64) -> FileDesc {
+    mut fd: i64 = 0
+    while true {
+        unchecked { fd = syscall(SysOpenat, AtFdcwd, path, OpenWriteTrunc, mode) }
+        if fd != ErrEintr { return fd }
+    }
+    return -1
+}
+
+share fn os_read(fd: FileDesc, buf: Ptr, len: ByteLen) -> ByteLen {
+    mut count: i64 = 0
+    while true {
+        unchecked { count = syscall(SysRead, fd, buf, len) }
+        if count != ErrEintr { return count }
+    }
+    return -1
+}
+
+share fn os_write(fd: FileDesc, buf: Ptr, len: ByteLen) -> ByteLen {
+    if len < 0 { return -1 }
+    mut written: i64 = 0
+    while written < len {
+        mut n: i64 = 0
+        unchecked { n = syscall(SysWrite, fd, buf + written, len - written) }
+        if n == ErrEintr { continue }
+        if n <= 0 { return -1 }
+        written += n
+    }
+    return written
+}
+
+share fn os_close(fd: FileDesc) -> i64 {
+    mut rc: i64 = 0
+    unchecked { rc = syscall(SysClose, fd) }
+    return rc
+}
+
+share fn os_unlink(path: Ptr) -> i64 {
+    mut rc: i64 = 0
+    unchecked { rc = syscall(SysUnlinkat, AtFdcwd, path, 0) }
+    return rc
+}
+
+share fn os_mmap_rw(size: ByteLen) -> Ptr {
+    mut addr: i64 = 0
+    unchecked { addr = syscall(SysMmap, 0, size, ProtRw, MapPrivateAnon, -1, 0) }
+    if addr < 0 and addr > ErrMaxNeg { return 0 }
+    return addr
+}
+
+share fn os_mmap_shared_rw(size: ByteLen) -> Ptr {
+    mut addr: i64 = 0
+    unchecked { addr = syscall(SysMmap, 0, size, ProtRw, MapSharedAnon, -1, 0) }
+    if addr < 0 and addr > ErrMaxNeg { return 0 }
+    return addr
+}
+
+share fn os_mprotect_rx(ptr: Ptr, size: ByteLen) -> i64 {
+    mut rc: i64 = 0
+    unchecked { rc = syscall(SysMprotect, ptr, size, ProtRx) }
+    return rc
+}
+
+share fn os_mprotect_none(ptr: Ptr, size: ByteLen) -> i64 {
+    mut rc: i64 = 0
+    unchecked { rc = syscall(SysMprotect, ptr, size, ProtNone) }
+    return rc
+}
+
+// Create sealable anonymous memfd
+share fn os_memfd_create(name: Ptr) -> FileDesc {
+    mut fd: i64 = 0
+    unchecked { fd = syscall(SysMemfdCreate, name, MemfdSealable) }
+    return fd
+}
+
+// Lock memfd against further modification
+share fn os_memfd_seal(fd: FileDesc) -> i64 {
+    mut rc: i64 = 0
+    unchecked { rc = syscall(SysFcntl, fd, FcntlAddSeals, SealAllMask) }
+    return rc
+}
+
+fn writeDvamRecord(out: Ptr, rwView: Ptr, rxView: Ptr, fd: FileDesc) -> bool {
+    set64(out + DvamOffRw, rwView)
+    set64(out + DvamOffRx, rxView)
+    set64(out + DvamOffFd, fd)
+    return true
+}
+
+// Map dual RW and RX views over memfd
+fn mapSharedViews(fd: FileDesc, aligned: i64, out: Ptr) -> bool {
+    mut rwView: i64 = 0
+    mut rxView: i64 = 0
+    unchecked { rwView = syscall(SysMmap, 0, aligned, ProtRw, MapShared, fd, 0) }
+    if rwView < 0 and rwView > ErrMaxNeg {
+        os_close(fd)
+        return false
+    }
+    unchecked { rxView = syscall(SysMmap, 0, aligned, ProtRx, MapShared, fd, 0) }
+    if rxView < 0 and rxView > ErrMaxNeg {
+        os_munmap(rwView, aligned)
+        os_close(fd)
+        return false
+    }
+    return writeDvamRecord(out, rwView, rxView, fd)
+}
+
+// Create a dual-mapped W^X JIT arena (`memfd` mapped RW for code emission and RX for execution).
+// Writes `{ rwView, rxView, fd }` into the 24-byte `outTriple24` record; call `os_dvam_finish`
+// after writing machine code to unmap the writable alias, seal the fd, and sync instruction caches.
+share fn os_dvam_create(size: ByteLen, outTriple24: Ptr) -> bool {
+    if size <= 0 { return false }
+    let aligned: i64 = (size + PageSize - 1) & PageMask
+    let fd: FileDesc = os_memfd_create("crux_dvam")
+    if fd < 0 { return false }
+
+    mut tr: i64 = 0
+    unchecked { tr = syscall(SysFtruncate, fd, aligned) }
+    if tr < 0 {
+        os_close(fd)
+        return false
+    }
+    return mapSharedViews(fd, aligned, outTriple24)
+}
+
+// Unmap RW view, seal memfd, and sync cores
+share fn os_dvam_finish(rwPtr: Ptr, fd: FileDesc, size: ByteLen) -> i64 {
+    let aligned: i64 = (size + PageSize - 1) & PageMask
+    os_munmap(rwPtr, aligned)
+    os_memfd_seal(fd)
+    os_close(fd)
+    return os_membarrier_sync_core()
+}
+
+// Unmap memory pages
+share fn os_munmap(ptr: Ptr, size: ByteLen) -> i64 {
+    mut rc: i64 = 0
+    unchecked { rc = syscall(SysMunmap, ptr, size) }
+    return rc
+}
+
+share fn os_mem_alloc_rw(size: ByteLen) -> Ptr {
+    return os_mmap_rw(size)
+}
+
+share fn os_mem_free(ptr: Ptr, size: ByteLen) -> i64 {
+    return os_munmap(ptr, size)
+}
+
+share fn os_jit_alloc(size: ByteLen) -> Ptr {
+    return os_mmap_rw(size)
+}
+
+share fn os_jit_seal_exec(ptr: Ptr, size: ByteLen) -> i64 {
+    return os_mprotect_rx(ptr, size)
+}
+
+share fn os_random_bytes(buf: Ptr, len: ByteLen) -> ByteLen {
+    if len <= 0 { return 0 }
+    mut filled: i64 = 0
+    while filled < len {
+        mut n: i64 = 0
+        unchecked { n = syscall(SysGetrandom, buf + filled, len - filled, 0) }
+        if n == ErrEintr { continue }
+        if n <= 0 { return -1 }
+        filled += n
+    }
+    return filled
+}
+
+share fn os_clock_mono_ns(tsBuf16: Ptr) -> i64 {
+    mut rc: i64 = 0
+    unchecked { rc = syscall(SysClockGettime, ClockMonotonic, tsBuf16) }
+    if rc < 0 { return -1 }
+    let secs: i64 = get64(tsBuf16)
+    let nsecs: i64 = get64(tsBuf16 + 8)
+    return secs * NsPerSec + nsecs
+}
+
+share fn os_mkdir(path: Ptr, mode: i64) -> i64 {
+    mut rc: i64 = 0
+    unchecked { rc = syscall(SysMkdirat, AtFdcwd, path, mode) }
+    return rc
+}
+
+share fn os_stat_size(path: Ptr, statBuf144: Ptr) -> ByteLen {
+    mut rc: i64 = 0
+    unchecked { rc = syscall(SysNewfstatat, AtFdcwd, path, statBuf144, 0) }
+    if rc < 0 { return -1 }
+    return get64(statBuf144 + StatSizeOff)
+}
+
+share fn os_getcwd(buf: Ptr, cap: ByteLen) -> i64 {
+    mut rc: i64 = 0
+    unchecked { rc = syscall(SysGetcwd, buf, cap) }
+    return rc
+}
+
+// Issue cross-core instruction barrier
+share fn os_membarrier_sync_core() -> i64 {
+    mut rc: i64 = 0
+    if not membarrierRegistered {
+        unchecked { rc = syscall(SysMembarrier, MbRegPrivExpSync, 0) }
+        if rc == 0 { membarrierRegistered = true }
+    }
+    if membarrierRegistered {
+        unchecked { rc = syscall(SysMembarrier, MbPrivExpSync, 0) }
+        if rc == 0 { return 0 }
+    }
+    unchecked { rc = syscall(SysMembarrier, MbGlobal, 0) }
+    return rc
+}
+
+// Terminate process group with exit code
+share fn os_exit(code: ExitCode) -> ExitCode {
+    unchecked { syscall(SysExitGroup, code) }
+    return code
+}
+
+fn waitChildStatus(pid: i64, statusBuf: Ptr) -> ExitCode {
+    set64(statusBuf, 0)
+    mut wr: i64 = 0
+    while true {
+        unchecked { wr = syscall(SysWait4, pid, statusBuf, 0, 0) }
+        if wr != ErrEintr { break }
+    }
+    if wr < 0 { return -1 }
+    let status: i64 = get32(statusBuf)
+    if (status & WaitTermSigMask) != 0 { return -1 }
+    return (status >> 8) & 255
+}
+
+// Fork, exec memfd binary, and wait
+share fn os_fexec_wait_buf(fd: FileDesc, argv: Ptr, statusBuf: Ptr) -> ExitCode {
+    mut pid: i64 = 0
+    unchecked { pid = syscall(SysFork) }
+    if pid < 0 { return -1 }
+    if pid == 0 {
+        unchecked { syscall(SysExecveat, fd, "", argv, 0, AtEmptyPath) }
+        os_exit(ExitExecFailed)
+    }
+    return waitChildStatus(pid, statusBuf)
+}
+
+share fn os_spawn_wait_buf(exePath: Ptr, argv: Ptr, statusBuf: Ptr) -> ExitCode {
+    mut pid: i64 = 0
+    unchecked { pid = syscall(SysFork) }
+    if pid < 0 { return -1 }
+    if pid == 0 {
+        unchecked { syscall(SysExecve, exePath, argv, 0) }
+        os_exit(ExitExecFailed)
+    }
+    return waitChildStatus(pid, statusBuf)
+}
+
+share fn os_getpid() -> i64 {
+    mut pid: i64 = 0
+    unchecked { pid = syscall(SysGetpid) }
+    return pid
+}
+
+// Invoke ioctl on file descriptor
+share fn os_ioctl(fd: FileDesc, req: i64, arg: i64) -> i64 {
+    mut rc: i64 = 0
+    unchecked { rc = syscall(SysIoctl, fd, req, arg) }
+    return rc
+}
+
+share fn os_pipe2(fdsBuf8: Ptr, flags: i64) -> i64 {
+    mut rc: i64 = 0
+    unchecked { rc = syscall(SysPipe2, fdsBuf8, flags) }
+    return rc
+}
+
+share fn os_epoll_create1(flags: i64) -> FileDesc {
+    mut fd: i64 = 0
+    unchecked { fd = syscall(SysEpollCreate1, flags) }
+    return fd
+}
+
+// Control epoll interest list
+share fn os_epoll_ctl(epfd: FileDesc, op: i64, fd: FileDesc, event12: Ptr) -> i64 {
+    mut rc: i64 = 0
+    unchecked { rc = syscall(SysEpollCtl, epfd, op, fd, event12) }
+    return rc
+}
+
+share fn os_epoll_wait(epfd: FileDesc, events: Ptr, maxEvents: i64, timeoutMs: i64) -> i64 {
+    mut n: i64 = 0
+    while true {
+        unchecked { n = syscall(SysEpollWait, epfd, events, maxEvents, timeoutMs) }
+        if n != ErrEintr { return n }
+    }
+    return -1
+}
+
+share fn os_futex_wait(uaddr: Ptr, expected: i64, timeout: Ptr) -> i64 {
+    mut rc: i64 = 0
+    unchecked { rc = syscall(SysFutex, uaddr, 128, expected, timeout, 0, 0) }
+    return rc
+}
+
+// Wake waiters on private futex
+share fn os_futex_wake(uaddr: Ptr, count: i64) -> i64 {
+    mut rc: i64 = 0
+    unchecked { rc = syscall(SysFutex, uaddr, 129, count, 0, 0, 0) }
+    return rc
+}
+
+share fn os_futex_wait_shared(uaddr: Ptr, expected: i64, timeout: Ptr) -> i64 {
+    mut rc: i64 = 0
+    unchecked { rc = syscall(SysFutex, uaddr, 0, expected, timeout, 0, 0) }
+    return rc
+}
+
+// Wake waiters on shared futex
+share fn os_futex_wake_shared(uaddr: Ptr, count: i64) -> i64 {
+    mut rc: i64 = 0
+    unchecked { rc = syscall(SysFutex, uaddr, 1, count, 0, 0, 0) }
+    return rc
+}
+
+share fn os_wait_pid(pid: i64, statusBuf: Ptr) -> ExitCode {
+    return waitChildStatus(pid, statusBuf)
+}
+
+share fn os_socket(domain: i64, sockType: i64, proto: i64) -> FileDesc {
+    mut fd: i64 = 0
+    unchecked { fd = syscall(SysSocket, domain, sockType, proto) }
+    return fd
+}
+
+share fn os_setsockopt(fd: FileDesc, level: i64, optname: i64, optval: Ptr, optlen: i64) -> i64 {
+    mut rc: i64 = 0
+    unchecked { rc = syscall(SysSetsockopt, fd, level, optname, optval, optlen) }
+    return rc
+}
+
+share fn os_bind(fd: FileDesc, addr: Ptr, addrlen: i64) -> i64 {
+    mut rc: i64 = 0
+    unchecked { rc = syscall(SysBind, fd, addr, addrlen) }
+    return rc
+}
+
+share fn os_listen(fd: FileDesc, backlog: i64) -> i64 {
+    mut rc: i64 = 0
+    unchecked { rc = syscall(SysListen, fd, backlog) }
+    return rc
+}
+
+share fn os_getsockname(fd: FileDesc, addr: Ptr, addrlenPtr: Ptr) -> i64 {
+    mut rc: i64 = 0
+    unchecked { rc = syscall(SysGetsockname, fd, addr, addrlenPtr) }
+    return rc
+}
+
+share fn os_accept4(fd: FileDesc, addr: Ptr, addrlenPtr: Ptr, flags: i64) -> FileDesc {
+    mut cfd: i64 = 0
+    while true {
+        unchecked { cfd = syscall(SysAccept4, fd, addr, addrlenPtr, flags) }
+        if cfd != ErrEintr { return cfd }
+    }
+    return -1
+}
+
+share fn os_connect(fd: FileDesc, addr: Ptr, addrlen: i64) -> i64 {
+    mut rc: i64 = 0
+    while true {
+        unchecked { rc = syscall(SysConnect, fd, addr, addrlen) }
+        if rc != ErrEintr { return rc }
+    }
+    return -1
+}
+
+// Spawn thread or child via clone3
+share fn os_clone3(args88: Ptr, size: i64) -> i64 {
+    mut pid: i64 = 0
+    unchecked { pid = syscall(SysClone3, args88, size) }
+    if pid == -38 or pid == -1 {
+        unchecked { pid = syscall(SysFork) }
+    }
+    return pid
+}
+
+share fn os_fork() -> i64 {
+    mut pid: i64 = 0
+    unchecked { pid = syscall(SysFork) }
+    return pid
+}
+
+share fn os_fsync(fd: FileDesc) -> i64 {
+    mut rc: i64 = 0
+    while true {
+        unchecked { rc = syscall(SysFsync, fd) }
+        if rc != ErrEintr { return rc }
+    }
+    return -1
+}
+
+share fn os_kill(pid: i64, sig: i64) -> i64 {
+    mut rc: i64 = 0
+    unchecked { rc = syscall(SysKill, pid, sig) }
+    return rc
+}
+
+share fn os_sigaltstack(ss: Ptr, oldss: Ptr) -> i64 {
+    mut rc: i64 = 0
+    unchecked { rc = syscall(SysSigaltstack, ss, oldss) }
+    return rc
+}
+
+share fn os_rt_sigaction(sig: i64, act: Ptr, oldact: Ptr, sigsetSize: i64) -> i64 {
+    mut rc: i64 = 0
+    unchecked { rc = syscall(SysRtSigaction, sig, act, oldact, sigsetSize) }
+    return rc
+}
+
+// Setup Linux io_uring instance and return ring fd or negative errno
+share fn os_io_uring_setup(entries: i64, params: Ptr) -> FileDesc {
+    mut fd: i64 = 0
+    unchecked { fd = syscall(SysIoUringSetup, entries, params) }
+    return fd
+}

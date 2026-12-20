@@ -1,0 +1,94 @@
+summon core/bytes
+
+// Capability bitmasks
+share const CapNone: i64  = 0
+share const CapAlloc: i64 = 1
+share const CapFs: i64    = 2
+share const CapProc: i64  = 4
+share const CapClock: i64 = 8
+share const CapRand: i64  = 16
+share const CapNet: i64   = 32
+share const CapJit: i64   = 64
+share const CapRaw: i64   = 128
+
+share fn checkCaps(reach: i64, allow: i64) -> i64 {
+    return reach & (-1 - allow)
+}
+
+fn eqSlice(ptr: Ptr, len: ByteLen, lit: Ptr) -> bool {
+    if len != str_len(lit) { return false }
+    return mem_eq(ptr, lit, len)
+}
+
+fn isAlloc(name: Ptr, len: ByteLen) -> bool {
+    return eqSlice(name, len, "os_mem_alloc_rw") or
+           eqSlice(name, len, "os_mem_free") or
+           eqSlice(name, len, "os_mmap_rw") or
+           eqSlice(name, len, "os_munmap")
+}
+
+fn isFs(name: Ptr, len: ByteLen) -> bool {
+    return eqSlice(name, len, "say") or
+           eqSlice(name, len, "os_open") or
+           eqSlice(name, len, "os_open_read") or
+           eqSlice(name, len, "os_open_write") or
+           eqSlice(name, len, "os_read") or
+           eqSlice(name, len, "os_write") or
+           eqSlice(name, len, "os_close") or
+           eqSlice(name, len, "os_stat") or
+           eqSlice(name, len, "os_stat_size") or
+           eqSlice(name, len, "os_unlink") or
+           eqSlice(name, len, "os_mkdir") or
+           eqSlice(name, len, "os_rename") or
+           eqSlice(name, len, "os_temp_dir") or
+           eqSlice(name, len, "os_getcwd")
+}
+
+fn isProc(name: Ptr, len: ByteLen) -> bool {
+    return eqSlice(name, len, "os_spawn_wait") or
+           eqSlice(name, len, "os_spawn_wait_buf") or
+           eqSlice(name, len, "os_fexec_wait_buf")
+}
+
+fn isClock(name: Ptr, len: ByteLen) -> bool {
+    return eqSlice(name, len, "os_clock_mono_ns") or
+           eqSlice(name, len, "os_clock_wall_ns") or
+           eqSlice(name, len, "os_sleep_ns")
+}
+
+fn isNet(name: Ptr, len: ByteLen) -> bool {
+    return eqSlice(name, len, "os_net_connect") or
+           eqSlice(name, len, "os_net_listen")
+}
+
+fn isJit(name: Ptr, len: ByteLen) -> bool {
+    return eqSlice(name, len, "os_jit_alloc") or
+           eqSlice(name, len, "os_jit_seal_exec") or
+           eqSlice(name, len, "os_mprotect_rx")
+}
+
+fn isOsSym(name: Ptr, len: ByteLen) -> bool {
+    return len >= 3 and get8(name + 0) == 'o' and get8(name + 1) == 's' and get8(name + 2) == '_'
+}
+
+share fn symbolCapLen(name: Ptr, len: ByteLen) -> i64 {
+    if eqSlice(name, len, "syscall") { return CapRaw }
+    if eqSlice(name, len, "os_args_get") or eqSlice(name, len, "os_exit") { return CapNone }
+    if isAlloc(name, len) { return CapAlloc }
+    if isFs(name, len)    { return CapFs }
+    if isProc(name, len)  { return CapProc }
+    if isClock(name, len) { return CapClock }
+    if eqSlice(name, len, "os_random_bytes") { return CapRand }
+    if isNet(name, len)   { return CapNet }
+    if isJit(name, len)   { return CapJit }
+    if isOsSym(name, len) { return CapRaw }
+    return CapNone
+}
+
+share fn symbolCap(name: Ptr) -> i64 {
+    let cap: i64 = symbolCapLen(name, str_len(name))
+    if cap == CapNone and not (str_eq(name, "os_args_get") or str_eq(name, "os_exit")) {
+        return CapRaw
+    }
+    return cap
+}

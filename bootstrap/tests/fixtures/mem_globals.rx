@@ -1,0 +1,30 @@
+mut hits: i64 = 5
+
+fn bump(n: i64) -> i64 {
+    hits = hits + n
+    return hits
+}
+
+fn main() -> i64 {
+    mut buf: i64 = 0
+    unchecked {
+        buf = syscall(9, 0, 4096, 3, 34, -1, 0)
+        store8(buf + 0, 'O')
+        store8(buf + 1, 'K')
+        store8(buf + 2, '\n')
+        store64(buf + 16, 0x1122334455667788)
+        syscall(1, 1, buf, 3)
+    }
+    mut v: i64 = 0
+    mut b0: i64 = 0
+    unchecked {
+        v = load64(buf + 16)
+        b0 = load8(buf + 0)
+    }
+    let h: i64 = bump(7)
+    say(h)
+    if h == 12 and b0 == 79 and v == 0x1122334455667788 {
+        return 0
+    }
+    return 1
+}

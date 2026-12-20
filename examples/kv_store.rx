@@ -1,0 +1,93 @@
+// Extent-scoped in-memory key-value ledger demonstrating structs, `mut fn` methods,
+// optionals (`T?`, `some`, `none`, `??`), `?` error propagation, and `after` cleanup.
+
+summon std/collections/map [StdIMap, stdImapNew]
+
+enum LedgerErr {
+    AccountMissing,
+    InsufficientFunds,
+    StoreFull
+}
+
+struct Ledger {
+    balances: StdIMap,
+    capacity: i64,
+    txCount:  i64
+}
+
+fn ledgerNew(capacity: i64) -> Ledger {
+    return Ledger {
+        balances: stdImapNew(capacity),
+        capacity: capacity,
+        txCount:  0
+    }
+}
+
+mut fn Ledger.open(accountId: i64, initial: i64) -> i64 ! LedgerErr {
+    if .balances.len >= .capacity and .balances.get(accountId) == none {
+        fail LedgerErr.StoreFull
+    }
+    .balances.set(accountId, initial)
+    return initial
+}
+
+fn Ledger.balanceOf(accountId: i64) -> i64? {
+    return .balances.get(accountId)
+}
+
+fn Ledger.requireBalance(accountId: i64) -> i64 ! LedgerErr {
+    let found: i64? = .balanceOf(accountId)
+    if found == none {
+        fail LedgerErr.AccountMissing
+    }
+    return found
+}
+
+mut fn Ledger.transfer(fromId: i64, toId: i64, amount: i64) -> i64 ! LedgerErr {
+    after {
+        .txCount += 1
+    }
+    let srcBal: i64 = .requireBalance(fromId)?
+    let dstBal: i64 = .requireBalance(toId)?
+    if srcBal < amount {
+        fail LedgerErr.InsufficientFunds
+    }
+    .balances.set(fromId, srcBal - amount)
+    .balances.set(toId, dstBal + amount)
+    return srcBal - amount
+}
+
+fn main() -> i64 with io.stdout {
+    mut verified: i64 = 0
+    with extent ledgerArena(1MB) {
+        mut ledger: Ledger = ledgerNew(16)
+        let _a: i64 = ledger.open(1001, 500) catch 0
+        let _b: i64 = ledger.open(1002, 200) catch 0
+
+        let rem: i64 = ledger.transfer(1001, 1002, 150) catch -1
+        let dst: i64 = ledger.balanceOf(1002) ?? 0
+        if rem == 350 and dst == 350 {
+            verified += 1
+        }
+
+        mut overdraftCaught: bool = false
+        let _over: i64 = ledger.transfer(1001, 1002, 9999) catch err {
+            when err {
+                LedgerErr.InsufficientFunds => { overdraftCaught = true }
+                _ => {}
+            }
+            -1
+        }
+        if overdraftCaught and ledger.txCount == 2 {
+            verified += 1
+        }
+
+        say("account 1001 balance:", ledger.balanceOf(1001) ?? 0)
+        say("account 1002 balance:", dst)
+        say("total transfer attempts:", ledger.txCount)
+    }
+    if verified != 2 {
+        return 1
+    }
+    return 0
+}

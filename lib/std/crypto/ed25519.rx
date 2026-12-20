@@ -1,0 +1,511 @@
+// RFC 8032 Ed25519 digital signatures over Curve25519.
+//
+// Field elements (`Fe25519`) use 16 signed radix-2^16 limbs stored inline as `[i64; 16]`;
+// extended homogeneous coordinates (`EdPoint`) embed four `Fe25519` values inline so point
+// arithmetic runs on the stack without inner-loop heap allocations.
+
+summon bootstrap/core/bytes
+summon ./sha512
+
+share struct Fe25519 {
+    limbs: [i64; 16]
+}
+
+share struct EdPoint {
+    x: Fe25519,
+    y: Fe25519,
+    z: Fe25519,
+    t: Fe25519
+}
+
+struct EdConsts {
+    d:      Fe25519,
+    d2:     Fe25519,
+    sqrtM1: Fe25519,
+    base:   EdPoint,
+    orderL: [i64; 32]
+}
+
+share fn fe25519Zero() -> Fe25519 {
+    return Fe25519 { limbs: [0; 16] }
+}
+
+share fn fe25519FromU64(val: i64) -> Fe25519 {
+    mut out: Fe25519 = fe25519Zero()
+    out.limbs[0] = val & 0xFFFF
+    out.limbs[1] = ushr64(val, 16) & 0xFFFF
+    out.limbs[2] = ushr64(val, 32) & 0xFFFF
+    out.limbs[3] = ushr64(val, 48) & 0xFFFF
+    return out
+}
+
+fn feFromLimbs(
+    l0: i64, l1: i64, l2: i64, l3: i64, l4: i64, l5: i64, l6: i64, l7: i64,
+    l8: i64, l9: i64, l10: i64, l11: i64, l12: i64, l13: i64, l14: i64, l15: i64
+) -> Fe25519 {
+    return Fe25519 {
+        limbs: [l0, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12, l13, l14, l15]
+    }
+}
+
+// Constant-time conditional swap of field elements p and q when bit == 1.
+share fn fe25519Cswap(mut p: Fe25519, mut q: Fe25519, bit: i64) {
+    let mask: i64 = -(bit & 1)
+    for i of 0..16 {
+        let a: i64 = p.limbs[i]
+        let b: i64 = q.limbs[i]
+        let t: i64 = mask & (a ^ b)
+        p.limbs[i] = a ^ t
+        q.limbs[i] = b ^ t
+    }
+}
+
+// Carry-propagate all 16 limbs modulo 2^255 - 19.
+share mut fn Fe25519.reduce() {
+    for i of 0..16 {
+        let cur: i64 = .limbs[i] + 65536
+        let carry: i64 = cur >> 16
+        if i < 15 {
+            .limbs[i + 1] = .limbs[i + 1] + (carry - 1)
+        } else {
+            .limbs[0] = .limbs[0] + (carry - 1) * 38
+        }
+        .limbs[i] = cur - (carry << 16)
+    }
+}
+
+share fn Fe25519.add(b: Fe25519) -> Fe25519 {
+    mut out: Fe25519 = fe25519Zero()
+    for i of 0..16 {
+        out.limbs[i] = .limbs[i] + b.limbs[i]
+    }
+    return out
+}
+
+share fn Fe25519.sub(b: Fe25519) -> Fe25519 {
+    mut out: Fe25519 = fe25519Zero()
+    for i of 0..16 {
+        out.limbs[i] = .limbs[i] - b.limbs[i]
+    }
+    return out
+}
+
+share fn Fe25519.mul(b: Fe25519) -> Fe25519 {
+    mut t: [i64; 31] = [0; 31]
+    for i of 0..16 {
+        let ai: i64 = .limbs[i]
+        for j of 0..16 {
+            let k: i64 = i + j
+            t[k] = t[k] + ai * b.limbs[j]
+        }
+    }
+    for i of 0..15 {
+        t[i] = t[i] + 38 * t[i + 16]
+    }
+    mut out: Fe25519 = fe25519Zero()
+    for i of 0..16 {
+        out.limbs[i] = t[i]
+    }
+    out.reduce()
+    out.reduce()
+    return out
+}
+
+// Square one field element modulo 2^255 - 19: self^2.
+share fn Fe25519.sq() -> Fe25519 {
+    return .mul(Fe25519 { limbs: .limbs })
+}
+
+share fn Fe25519.inv() -> Fe25519 {
+    let z: Fe25519 = Fe25519 { limbs: .limbs }
+    mut c: Fe25519 = z
+    mut a: i64 = 253
+    while a >= 0 {
+        c = c.sq()
+        if a != 2 and a != 4 {
+            c = c.mul(z)
+        }
+        a -= 1
+    }
+    return c
+}
+
+share fn Fe25519.pow2523() -> Fe25519 {
+    let z: Fe25519 = Fe25519 { limbs: .limbs }
+    mut c: Fe25519 = z
+    mut a: i64 = 250
+    while a >= 0 {
+        c = c.sq()
+        if a != 1 {
+            c = c.mul(z)
+        }
+        a -= 1
+    }
+    return c
+}
+
+// Serialize a field element to its canonical 32-byte little-endian encoding.
+share fn Fe25519.toBytes(outBytes: Ptr) {
+    mut t: Fe25519 = Fe25519 { limbs: .limbs }
+    mut m: Fe25519 = fe25519Zero()
+    t.reduce()
+    t.reduce()
+    t.reduce()
+
+    for round of 0..2 {
+        m.limbs[0] = t.limbs[0] - 0xFFED
+        for i of 1..15 {
+            let prev: i64 = m.limbs[i - 1]
+            m.limbs[i] = t.limbs[i] - 0xFFFF - ((prev >> 16) & 1)
+            m.limbs[i - 1] = prev & 0xFFFF
+        }
+        let prev14: i64 = m.limbs[14]
+        m.limbs[15] = t.limbs[15] - 0x7FFF - ((prev14 >> 16) & 1)
+        m.limbs[14] = prev14 & 0xFFFF
+        let borrow: i64 = (m.limbs[15] >> 16) & 1
+        m.limbs[15] = m.limbs[15] & 0xFFFF
+        fe25519Cswap(t, m, 1 - borrow)
+    }
+
+    for i of 0..16 {
+        let limb: i64 = t.limbs[i]
+        set8(outBytes + i * 2, limb & 255)
+        set8(outBytes + i * 2 + 1, ushr64(limb, 8) & 255)
+    }
+}
+
+// Decode a 32-byte little-endian field element (clearing bit 255).
+share fn fe25519FromBytes(inBytes: Ptr) -> Fe25519 {
+    mut out: Fe25519 = fe25519Zero()
+    for i of 0..16 {
+        let lo: i64 = get8(inBytes + i * 2)
+        let hi: i64 = get8(inBytes + i * 2 + 1)
+        out.limbs[i] = lo | (hi << 8)
+    }
+    out.limbs[15] = out.limbs[15] & 0x7FFF
+    return out
+}
+
+// Constant-time equality check between two field elements.
+share fn Fe25519.eq(b: Fe25519) -> bool {
+    let buf: Ptr = mem_alloc(64)
+    let ba: Ptr = buf
+    let bb: Ptr = buf + 32
+    .toBytes(ba)
+    b.toBytes(bb)
+    mut diff: i64 = 0
+    for i of 0..32 {
+        diff |= get8(ba + i) ^ get8(bb + i)
+    }
+    return diff == 0
+}
+
+share fn Fe25519.parity() -> i64 {
+    let b: Ptr = mem_alloc(32)
+    .toBytes(b)
+    return get8(b) & 1
+}
+
+fn edCurveConsts() -> EdConsts {
+    let d: Fe25519 = feFromLimbs(
+        0x78a3, 0x1359, 0x4dca, 0x75eb, 0xd8ab, 0x4141, 0x0a4d, 0x0070,
+        0xe898, 0x7779, 0x4079, 0x8cc7, 0xfe73, 0x2b6f, 0x6cee, 0x5203
+    )
+    let d2: Fe25519 = feFromLimbs(
+        0xf159, 0x26b2, 0x9b94, 0xebd6, 0xb156, 0x8283, 0x149a, 0x00e0,
+        0xd130, 0xeef3, 0x80f2, 0x198e, 0xfce7, 0x56df, 0xd9dc, 0x2406
+    )
+    let sqrtM1: Fe25519 = feFromLimbs(
+        0xa0b0, 0x4a0e, 0x1b27, 0xc4ee, 0xe478, 0xad2f, 0x1806, 0x2f43,
+        0xd7a7, 0x3dfb, 0x0099, 0x2b4d, 0xdf0b, 0x4fc1, 0x2480, 0x2b83
+    )
+    let bx: Fe25519 = feFromLimbs(
+        0xd51a, 0x8f25, 0x2d60, 0xc956, 0xa7b2, 0x9525, 0xc760, 0x692c,
+        0xdc5c, 0xfdd6, 0xe231, 0xc0a4, 0x53fe, 0xcd6e, 0x36d3, 0x2169
+    )
+    let by: Fe25519 = feFromLimbs(
+        0x6658, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666,
+        0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666
+    )
+    let bz: Fe25519 = fe25519FromU64(1)
+    let bt: Fe25519 = bx.mul(by)
+    mut orderL: [i64; 32] = [0; 32]
+    orderL[0]  = 0xed
+    orderL[1]  = 0xd3
+    orderL[2]  = 0xf5
+    orderL[3]  = 0x5c
+    orderL[4]  = 0x1a
+    orderL[5]  = 0x63
+    orderL[6]  = 0x12
+    orderL[7]  = 0x58
+    orderL[8]  = 0xd6
+    orderL[9]  = 0x9c
+    orderL[10] = 0xf7
+    orderL[11] = 0xa2
+    orderL[12] = 0xde
+    orderL[13] = 0xf9
+    orderL[14] = 0xde
+    orderL[15] = 0x14
+    orderL[31] = 0x10
+    return EdConsts {
+        d:      d,
+        d2:     d2,
+        sqrtM1: sqrtM1,
+        base:   EdPoint { x: bx, y: by, z: bz, t: bt },
+        orderL: orderL
+    }
+}
+
+share fn edPointNeutral() -> EdPoint {
+    return EdPoint {
+        x: fe25519Zero(),
+        y: fe25519FromU64(1),
+        z: fe25519FromU64(1),
+        t: fe25519Zero()
+    }
+}
+
+// Complete extended homogeneous point addition: self = self + q.
+mut fn EdPoint.addAssign(q: EdPoint, d2: Fe25519) {
+    let a: Fe25519 = .y.sub(.x).mul(q.y.sub(q.x))
+    let b: Fe25519 = .x.add(.y).mul(q.x.add(q.y))
+    let c: Fe25519 = .t.mul(q.t).mul(d2)
+    let dz: Fe25519 = .z.mul(q.z)
+    let d: Fe25519 = dz.add(dz)
+    let e: Fe25519 = b.sub(a)
+    let f: Fe25519 = d.sub(c)
+    let g: Fe25519 = d.add(c)
+    let h: Fe25519 = b.add(a)
+    .x = e.mul(f)
+    .y = h.mul(g)
+    .z = g.mul(f)
+    .t = e.mul(h)
+}
+
+// Constant-time conditional swap of two extended curve points.
+fn edPointCswap(mut p: EdPoint, mut q: EdPoint, bit: i64) {
+    fe25519Cswap(p.x, q.x, bit)
+    fe25519Cswap(p.y, q.y, bit)
+    fe25519Cswap(p.z, q.z, bit)
+    fe25519Cswap(p.t, q.t, bit)
+}
+
+// Constant-time scalar multiplication [scalar32]baseP (zero inner-loop allocations).
+fn edScalarMultWith(baseP: EdPoint, scalar32: Ptr, d2: Fe25519) -> EdPoint {
+    mut acc: EdPoint = edPointNeutral()
+    mut q: EdPoint = baseP
+    mut i: i64 = 255
+    while i >= 0 {
+        let bit: i64 = (get8(scalar32 + (i >> 3)) >> (i & 7)) & 1
+        edPointCswap(acc, q, bit)
+        q.addAssign(acc, d2)
+        acc.addAssign(acc, d2)
+        edPointCswap(acc, q, bit)
+        i -= 1
+    }
+    return acc
+}
+
+// Compress an extended curve point into RFC 8032 32-byte encoding.
+share fn EdPoint.pack(out32: Ptr) {
+    let zi: Fe25519 = .z.inv()
+    let tx: Fe25519 = .x.mul(zi)
+    let ty: Fe25519 = .y.mul(zi)
+    ty.toBytes(out32)
+    set8(out32 + 31, get8(out32 + 31) ^ (tx.parity() << 7))
+}
+
+// Decompress and strictly validate an RFC 8032 32-byte encoded curve point.
+fn edUnpackPointWith(in32: Ptr, c: EdConsts) -> EdPoint? {
+    let y: Fe25519 = fe25519FromBytes(in32)
+    let checkY: Ptr = mem_alloc(32)
+    y.toBytes(checkY)
+    for i of 0..31 {
+        if get8(checkY + i) != get8(in32 + i) { return none }
+    }
+    if get8(checkY + 31) != (get8(in32 + 31) & 127) { return none }
+
+    let one: Fe25519  = fe25519FromU64(1)
+    let zero: Fe25519 = fe25519Zero()
+    let y2: Fe25519   = y.sq()
+    let num: Fe25519  = y2.sub(one)
+    let den: Fe25519  = y2.mul(c.d).add(one)
+    let den3: Fe25519 = den.sq().mul(den)
+    let den7: Fe25519 = den3.sq().mul(den)
+    mut x: Fe25519    = den7.mul(num).pow2523().mul(num).mul(den3)
+
+    if not x.sq().mul(den).eq(num) {
+        x = x.mul(c.sqrtM1)
+        if not x.sq().mul(den).eq(num) { return none }
+    }
+
+    let wantSign: i64 = (get8(in32 + 31) >> 7) & 1
+    if x.eq(zero) and wantSign == 1 { return none }
+    if x.parity() != wantSign {
+        x = zero.sub(x)
+    }
+    return EdPoint { x: x, y: y, z: one, t: x.mul(y) }
+}
+
+// Reduce a 64-limb signed integer array modulo the Ed25519 subgroup order L.
+fn edReduceModL(out32: Ptr, mut x64: [i64; 64], orderL: [i64; 32]) {
+    mut i: i64 = 63
+    while i >= 32 {
+        mut carry: i64 = 0
+        let xi: i64 = x64[i]
+        for j of (i - 32)..(i - 12) {
+            let lj: i64 = orderL[j - (i - 32)]
+            let v: i64 = x64[j] + carry - 16 * xi * lj
+            carry = (v + 128) >> 8
+            x64[j] = v - carry * 256
+        }
+        x64[i - 12] = x64[i - 12] + carry
+        x64[i] = 0
+        i -= 1
+    }
+    mut carry: i64 = 0
+    let q: i64 = x64[31] >> 4
+    for j of 0..32 {
+        let v: i64 = x64[j] + carry - q * orderL[j]
+        carry = v >> 8
+        x64[j] = v & 255
+    }
+    for j of 0..32 {
+        x64[j] = x64[j] - carry * orderL[j]
+    }
+    for j of 0..32 {
+        if j < 31 {
+            x64[j + 1] = x64[j + 1] + (x64[j] >> 8)
+        }
+        set8(out32 + j, x64[j] & 255)
+    }
+}
+
+// Reduce a 64-byte little-endian SHA-512 digest modulo L into out32.
+fn edHashModL(out32: Ptr, hash64: Ptr, orderL: [i64; 32]) {
+    mut x: [i64; 64] = [0; 64]
+    for i of 0..64 {
+        x[i] = get8(hash64 + i)
+    }
+    edReduceModL(out32, x, orderL)
+}
+
+// Clamp a 32-byte Ed25519 private scalar per RFC 8032 Sec 5.1.5.
+fn edClampScalar(s32: Ptr) {
+    set8(s32 + 0, get8(s32 + 0) & 248)
+    set8(s32 + 31, (get8(s32 + 31) & 127) | 64)
+}
+
+// Derive the 32-byte RFC 8032 Ed25519 public key from a 32-byte secret seed.
+// All intermediates live in a per-call secret extent that wipes and frees in O(1).
+share fn edDerivePub(seed: Ptr, outPub: Ptr) {
+    let scratch: Extent = extent_new_flags(65536, EXT_FLAG_SECRET)
+    let prev: Extent = extent_push_active(scratch)
+    after {
+        extent_pop_active(prev)
+        extent_free(scratch)
+    }
+    let c: EdConsts = edCurveConsts()
+    let h: Ptr = mem_alloc(64)
+    sha512Hash(seed, 32, h)
+    edClampScalar(h)
+    let pt: EdPoint = edScalarMultWith(c.base, h, c.d2)
+    pt.pack(outPub)
+}
+
+// Produce a deterministic 64-byte RFC 8032 Ed25519 signature over msg[0..msgLen].
+// All key-derived intermediates are confined to a scoped secret extent wiped on return.
+share fn edSignDet(seed: Ptr, msg: Ptr, msgLen: ByteLen, outSig: Ptr) {
+    let scratch: Extent = extent_new_flags(msgLen * 2 + 65536, EXT_FLAG_SECRET)
+    let prev: Extent = extent_push_active(scratch)
+    after {
+        extent_pop_active(prev)
+        extent_free(scratch)
+    }
+    let c: EdConsts = edCurveConsts()
+    let az: Ptr = mem_alloc(64)
+    let pubKey: Ptr = mem_alloc(32)
+    sha512Hash(seed, 32, az)
+    edClampScalar(az)
+    let aPt: EdPoint = edScalarMultWith(c.base, az, c.d2)
+    aPt.pack(pubKey)
+
+    let rIn: Ptr = mem_alloc(32 + msgLen)
+    mem_copy(rIn, az + 32, 32)
+    if msgLen > 0 { mem_copy(rIn + 32, msg, msgLen) }
+    let rHash: Ptr = mem_alloc(64)
+    let rSc: Ptr = mem_alloc(32)
+    sha512Hash(rIn, 32 + msgLen, rHash)
+    edHashModL(rSc, rHash, c.orderL)
+    let rPt: EdPoint = edScalarMultWith(c.base, rSc, c.d2)
+    rPt.pack(outSig)
+
+    let kIn: Ptr = mem_alloc(64 + msgLen)
+    mem_copy(kIn, outSig, 32)
+    mem_copy(kIn + 32, pubKey, 32)
+    if msgLen > 0 { mem_copy(kIn + 64, msg, msgLen) }
+    let kHash: Ptr = mem_alloc(64)
+    let kSc: Ptr = mem_alloc(32)
+    sha512Hash(kIn, 64 + msgLen, kHash)
+    edHashModL(kSc, kHash, c.orderL)
+
+    mut sAcc: [i64; 64] = [0; 64]
+    for i of 0..32 { sAcc[i] = get8(rSc + i) }
+    for i of 0..32 {
+        let ki: i64 = get8(kSc + i)
+        for j of 0..32 {
+            sAcc[i + j] = sAcc[i + j] + ki * get8(az + j)
+        }
+    }
+    edReduceModL(outSig + 32, sAcc, c.orderL)
+}
+
+// Verify a 64-byte RFC 8032 Ed25519 signature over msg[0..msgLen] (rejects S >= L).
+share fn edVerifyDet(pubKey: Ptr, msg: Ptr, msgLen: ByteLen, sig: Ptr) -> bool {
+    let scratch: Extent = extent_new_flags(msgLen + 65536, EXT_FLAG_SECRET)
+    let prev: Extent = extent_push_active(scratch)
+    after {
+        extent_pop_active(prev)
+        extent_free(scratch)
+    }
+    let c: EdConsts = edCurveConsts()
+    mut sLtL: bool = false
+    mut idx: i64 = 31
+    while idx >= 0 {
+        let sb: i64 = get8(sig + 32 + idx)
+        let lb: i64 = c.orderL[idx]
+        if sb < lb {
+            sLtL = true
+            break
+        }
+        if sb > lb { return false }
+        idx -= 1
+    }
+    if not sLtL { return false }
+
+    let aPt: EdPoint? = edUnpackPointWith(pubKey, c)
+    ensure aPt != none else { return false }
+    let rPt: EdPoint? = edUnpackPointWith(sig, c)
+    ensure rPt != none else { return false }
+
+    let kIn: Ptr = mem_alloc(64 + msgLen)
+    mem_copy(kIn, sig, 32)
+    mem_copy(kIn + 32, pubKey, 32)
+    if msgLen > 0 { mem_copy(kIn + 64, msg, msgLen) }
+    let kHash: Ptr = mem_alloc(64)
+    let kSc: Ptr = mem_alloc(32)
+    sha512Hash(kIn, 64 + msgLen, kHash)
+    edHashModL(kSc, kHash, c.orderL)
+
+    let lhs: EdPoint = edScalarMultWith(c.base, sig + 32, c.d2)
+    mut rhs: EdPoint = edScalarMultWith(aPt, kSc, c.d2)
+    rhs.addAssign(rPt, c.d2)
+
+    let lhsBytes: Ptr = mem_alloc(32)
+    let rhsBytes: Ptr = mem_alloc(32)
+    lhs.pack(lhsBytes)
+    rhs.pack(rhsBytes)
+    mut diff: i64 = 0
+    for i of 0..32 { diff |= get8(lhsBytes + i) ^ get8(rhsBytes + i) }
+    return diff == 0
+}

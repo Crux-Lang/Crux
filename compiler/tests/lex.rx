@@ -1,0 +1,151 @@
+summon {
+    ./harness
+    cli/loader
+    query/cache
+}
+
+share fn testLexerKeywordsAndLiterals() -> i64 {
+    put_str("[Lex] Keywords, literals, wide ints, units, interpolation, and hygiene\n")
+    resetDiags()
+
+    let kwSrc: Ptr =
+        str_join(
+            "let mut const pass struct enum spec alias extent fn return share summon from as if else ",
+            str_join(
+                "when for of while break continue with after spawn bake fail catch panic unchecked secret ",
+                "taint true false none and or not ensure type match in out tensor grad loss self this"
+            )
+        )
+    let ts: Ptr = lexSource(0, kwSrc, str_len(kwSrc), true)
+    checkTrue("39 keywords + nouns lex cleanly", not hasDiagErrors())
+    checkEq("tok 0 is let",                streamKind(ts, 0),  TokLet)
+    checkEq("tok 3 is pass",               streamKind(ts, 3),  TokPass)
+    checkEq("tok 8 is extent",             streamKind(ts, 8),  TokExtent)
+    checkEq("tok 14 is as",                streamKind(ts, 14), TokAs)
+    checkEq("tok 22 is continue",          streamKind(ts, 22), TokContinue)
+    checkEq("tok 26 is bake",              streamKind(ts, 26), TokBake)
+    checkEq("tok 31 is secret",            streamKind(ts, 31), TokSecret)
+    checkEq("tok 32 is taint",             streamKind(ts, 32), TokTaint)
+    checkEq("tok 38 is not",               streamKind(ts, 38), TokNot)
+    checkEq("tok 39 ensure is ident",      streamKind(ts, 39), TokIdent)
+    checkEq("tok 39 ensure pre-interned",  streamVal(ts, 39),  IdEnsure)
+    checkEq("tok 40 type is ident",        streamKind(ts, 40), TokIdent)
+    checkEq("tok 44 tensor is ident",      streamKind(ts, 44), TokIdent)
+    checkEq("tok 48 this is ident",        streamKind(ts, 48), TokIdent)
+
+    let numSrc: Ptr = "0xFF_00 0b1010_0101 3.141592653589793 0..10 16MB 250ms 340282366920938463463374607431768211455"
+    let nts: Ptr = lexSource(0, numSrc, str_len(numSrc), true)
+    checkTrue("numbers lex cleanly",       not hasDiagErrors())
+    checkEq("0xFF_00 value",               streamVal(nts, 0), 0xFF00)
+    checkEq("0b1010_0101 value",           streamVal(nts, 1), 165)
+    checkEq("float kind",                  streamKind(nts, 2), TokFloat)
+    checkHex64("float pi bits",            streamVal(nts, 2), 0x400921FB54442D18)
+    checkEq("0..10 starts with int",       streamKind(nts, 3), TokInt)
+    checkEq("0..10 has dotdot",            streamKind(nts, 4), TokDotDot)
+    checkEq("0..10 ends with int",         streamKind(nts, 5), TokInt)
+    checkEq("16MB value",                  streamVal(nts, 6), 16777216)
+    checkEq("16MB unit bytes",             streamUnit(nts, 6), UnitBytes)
+    checkEq("250ms value ns",              streamVal(nts, 7), 250000000)
+    checkEq("250ms unit time ns",          streamUnit(nts, 7), UnitTimeNs)
+    checkTrue("u128 max sets wide flag",   (streamFlags(nts, 8) & TokFlagWide) != 0)
+    let limbs: Ptr = lexWidePtr(streamVal(nts, 8))
+    checkEq("u128 max limb 0",             get64(limbs + 0), -1)
+    checkEq("u128 max limb 1",             get64(limbs + 8), -1)
+    checkEq("u128 max limb 2 == 0",        get64(limbs + 16), 0)
+
+    let interpSrc: Ptr = makeCode("/* outer /* inner */ still */ \"HP = $hp + 1`, lit = $$ok``\"")
+    let its: Ptr = lexSource(0, interpSrc, str_len(interpSrc), true)
+    checkTrue("nested comment + interp cleanly", not hasDiagErrors())
+    checkEq("interp head",                       streamKind(its, 0), TokStrHead)
+    checkTrue("interp head text",                internEq(streamVal(its, 0), "HP = "))
+    checkEq("interp expr hp",                    streamKind(its, 1), TokIdent)
+    checkEq("interp expr +",                     streamKind(its, 2), TokPlus)
+    checkEq("interp expr 1",                     streamKind(its, 3), TokInt)
+    checkEq("interp tail",                       streamKind(its, 4), TokStrTail)
+    checkTrue("interp escaped braces",           internEq(streamVal(its, 4), makeCode(", lit = $ok`")))
+
+    resetDiags()
+    let nulBuf: Ptr = mem_alloc(8)
+    mem_copy(nulBuf, "let a=1", 7)
+    set8(nulBuf + 3, 0)
+    lexSource(0, nulBuf, 7, true)
+    let nulJson: Ptr = formatDiags(true)
+    checkTrue("hygiene rejects NUL E-LEX-003", bufContains(nulJson, diagOutLen, "E-LEX-003"))
+
+    resetDiags()
+    let bidiBuf: Ptr = mem_alloc(12)
+    mem_copy(bidiBuf, "let x", 5)
+    set8(bidiBuf + 5, 0xE2)
+    set8(bidiBuf + 6, 0x80)
+    set8(bidiBuf + 7, 0xAE)
+    lexSource(0, bidiBuf, 8, true)
+    let bidiJson: Ptr = formatDiags(true)
+    checkTrue("hygiene rejects BiDi E-LEX-002", bufContains(bidiJson, diagOutLen, "E-LEX-002"))
+
+    resetDiags()
+    let huge: Ptr = mem_alloc(260)
+    set8(huge + 0, '0')
+    set8(huge + 1, 'x')
+    set8(huge + 2, '1')
+    for idx of 0..256 {
+        set8(huge + 3 + idx, '0')
+    }
+    set8(huge + 259, 0)
+    lexSource(0, huge, 259, true)
+    let hugeJson: Ptr = formatDiags(true)
+    checkTrue("lexer rejects >1024-bit E-LEX-006", bufContains(hugeJson, diagOutLen, "E-LEX-006"))
+    return 0
+}
+
+share fn testParserPrecedenceAndErrors() -> i64 {
+    put_str("[Parse] Operator precedence and syntax guards\n")
+
+    resetDiags()
+    let precSrc: Ptr = makeCode("fn f(flags: i64, mask: i64) -> bool $ return flags & mask != 0 `")
+    let ts: Ptr = lexSource(0, precSrc, str_len(precSrc), true)
+    let tree: Ptr = parseModule(ts)
+    checkTrue("bitwise vs cmp parses cleanly", not hasDiagErrors())
+    let fnNode: CstNode = cstFirst(tree, 1)
+    mut blkNode: CstNode = cstFirst(tree, fnNode)
+    while blkNode != 0 and cstKind(tree, blkNode) != NodeBlock {
+        blkNode = cstNext(tree, blkNode)
+    }
+    let retNode: CstNode = cstFirst(tree, blkNode)
+    let topExpr: CstNode = cstFirst(tree, retNode)
+    checkEq("top expr is NodeBinary",         cstKind(tree, topExpr), NodeBinary)
+    checkEq("top operator is != (not &!)",    streamKind(ts, cstTok(tree, topExpr)), TokBangEq)
+    let lhsExpr: CstNode = cstFirst(tree, topExpr)
+    checkEq("lhs is NodeBinary (&)",          cstKind(tree, lhsExpr), NodeBinary)
+    checkEq("lhs operator is &",              streamKind(ts, cstTok(tree, lhsExpr)), TokAmp)
+
+    resetDiags()
+    let chainSrc: Ptr = makeCode("fn f(a: i64, b: i64, c: i64) -> bool $ return a < b < c `")
+    parseModule(lexSource(0, chainSrc, str_len(chainSrc), true))
+    let chainJson: Ptr = formatDiags(true)
+    checkTrue("rejects chained cmp E-SYN-004", bufContains(chainJson, diagOutLen, "E-SYN-004"))
+
+    resetDiags()
+    let assignSrc: Ptr = makeCode("fn f(mut a: i64, b: i64) -> i64 $ if a = b $ return 1 ` return 0 `")
+    parseModule(lexSource(0, assignSrc, str_len(assignSrc), true))
+    let assignJson: Ptr = formatDiags(true)
+    checkTrue("rejects assign-in-if E-SYN-005", bufContains(assignJson, diagOutLen, "E-SYN-005"))
+
+    resetDiags()
+    let asSrc: Ptr = makeCode("fn f(x: i32) -> i64 $ return x as i64 `")
+    parseModule(lexSource(0, asSrc, str_len(asSrc), true))
+    let asJson: Ptr = formatDiags(true)
+    checkTrue("rejects as cast E-SYN-008", bufContains(asJson, diagOutLen, "E-SYN-008"))
+
+    resetDiags()
+    let whenSrc: Ptr = makeCode("fn f(x: i64) -> i64 $ return when x $ 1 => 10, _ => 20, _ => 30 ` `")
+    parseModule(lexSource(0, whenSrc, str_len(whenSrc), true))
+    let whenJson: Ptr = formatDiags(true)
+    checkTrue("rejects duplicate wildcard E-SYN-003", bufContains(whenJson, diagOutLen, "E-SYN-003"))
+
+    resetDiags()
+    let brkSrc: Ptr = makeCode("fn f() -> i64 $ break return 0 `")
+    parseModule(lexSource(0, brkSrc, str_len(brkSrc), true))
+    let brkJson: Ptr = formatDiags(true)
+    checkTrue("rejects break outside loop E-SYN-006", bufContains(brkJson, diagOutLen, "E-SYN-006"))
+    return 0
+}

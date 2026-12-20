@@ -1,0 +1,412 @@
+// Experimental AVR 8-bit MCU backend (ATmega/AVR25) translating SSA IR to 16-bit opcodes.
+//
+// Lives in `contrib/` as a community/experimental microcontroller target outside the core
+// self-hosted compiler matrix. Emits little-endian AVR instruction words with local
+// branch patching for bare-metal flash images.
+
+summon compiler/ssa/builders
+summon compiler/codegen/mc
+
+const AvrMaxInst: i64  = 32768
+const AvrMaxBlk: i64   = 4096
+const AvrMaxPatch: i64 = 8192
+
+share mut avrSlotOff: Ptr = 0
+share mut avrBlkOffs: Ptr = 0
+share mut avrJpOff: Ptr   = 0
+share mut avrJpTgt: Ptr   = 0
+share mut avrJpCnt: i64   = 0
+
+share fn avrInit() {
+    if avrSlotOff == 0 {
+        avrSlotOff = mem_alloc(AvrMaxInst * 8)
+        avrBlkOffs = mem_alloc(AvrMaxBlk * 8)
+        avrJpOff   = mem_alloc(AvrMaxPatch * 8)
+        avrJpTgt   = mem_alloc(AvrMaxPatch * 8)
+    }
+}
+
+share fn avrW(w: i64) {
+    mcEmit1(w & 255)
+    mcEmit1((w >> 8) & 255)
+}
+share fn avrRr(base: i64, rd: i64, rr: i64) {
+    avrW(base | ((rr & 16) << 5) | ((rd & 31) << 4) | (rr & 15))
+}
+share fn avrLdi(rd: i64, k: i64) {
+    avrW(0xE000 | (((k >> 4) & 15) << 8) | (((rd - 16) & 15) << 4) | (k & 15))
+}
+share fn avrOut(a: i64, rr: i64) { avrW(0xB800 | (((a >> 4) & 3) << 9) | ((rr & 31) << 4) | (a & 15)) }
+share fn avrIn(rd: i64, a: i64)  { avrW(0xB000 | (((a >> 4) & 3) << 9) | ((rd & 31) << 4) | (a & 15)) }
+share fn avrPush(r: i64) { avrW(0x920F | ((r & 31) << 4)) }
+share fn avrPop(r: i64)  { avrW(0x900F | ((r & 31) << 4)) }
+
+share fn avrRecJp(pOff: i64, tgt: BlockId) {
+    if avrJpCnt < AvrMaxPatch {
+        set64(avrJpOff + avrJpCnt * 8, pOff)
+        set64(avrJpTgt + avrJpCnt * 8, tgt)
+        avrJpCnt += 1
+    }
+}
+
+share fn avrAddrY(off: i64) {
+    avrRr(0x2C00, 30, 28)
+    avrRr(0x2C00, 31, 29)
+    avrLdi(18, off & 255)
+    avrLdi(19, (off >> 8) & 255)
+    avrRr(0x0C00, 30, 18)
+    avrRr(0x1C00, 31, 19)
+}
+
+share fn avrLoadRef(rlo: i64, ref: SsaRef) {
+    let tag: i64 = refTag(ref)
+    if tag == RefTagNone {
+        avrLdi(rlo, 0)
+        avrLdi(rlo + 1, 0)
+        return
+    }
+    if tag == RefTagParam {
+        avrAddrY(5 + refIdx(ref) * 2)
+        avrW(0x9001 | ((rlo & 31) << 4))
+        avrW(0x8000 | (((rlo + 1) & 31) << 4))
+        return
+    }
+    if tag == RefTagInst {
+        let id: InstId = refIdx(ref)
+        if instOp(id) == OpIConst {
+            let v: i64 = instImm(id)
+            avrLdi(rlo, v & 255)
+            avrLdi(rlo + 1, (v >> 8) & 255)
+            return
+        }
+        let off: i64 = get64(avrSlotOff + id * 8)
+        if off > 0 {
+            avrAddrY(off)
+            avrW(0x9001 | ((rlo & 31) << 4))
+            avrW(0x8000 | (((rlo + 1) & 31) << 4))
+            return
+        }
+    }
+    avrLdi(rlo, 0)
+    avrLdi(rlo + 1, 0)
+}
+
+share fn avrStoreInst(id: InstId) {
+    let off: i64 = get64(avrSlotOff + id * 8)
+    if off > 0 {
+        avrAddrY(off)
+        avrW(0x9201 | (24 << 4))
+        avrW(0x8200 | (25 << 4))
+        return
+    }
+}
+
+fn avrEmitCmp(id: InstId, a: SsaRef, b: SsaRef, brOp: i64) {
+    avrLoadRef(24, a)
+    avrLoadRef(22, b)
+    avrRr(0x1400, 24, 22)
+    avrRr(0x0400, 25, 23)
+    avrLdi(24, 1)
+    avrLdi(25, 0)
+    avrW(brOp | (1 << 3))
+    avrLdi(24, 0)
+    avrStoreInst(id)
+}
+
+fn avrEmitBin16(id: InstId, a: SsaRef, b: SsaRef, loOp: i64, hiOp: i64) {
+    avrLoadRef(24, a)
+    avrLoadRef(22, b)
+    avrRr(loOp, 24, 22)
+    avrRr(hiOp, 25, 23)
+    avrStoreInst(id)
+}
+
+fn avrEmitCall(id: InstId, argsOff: i64, argc: i64, targetFn: FnId) {
+    mut ai: i64 = argc - 1
+    while ai >= 0 {
+        avrLoadRef(24, irArgAt(argsOff, ai))
+        avrPush(25)
+        avrPush(24)
+        ai -= 1
+    }
+    let pOff: i64 = mcLen
+    avrW(0x940E)
+    avrW(0)
+    mcAddRel(McRelCall, pOff, targetFn)
+    if argc > 0 {
+        avrIn(26, 0x3D)
+        avrIn(27, 0x3E)
+        avrLdi(18, (argc * 2) & 255)
+        avrLdi(19, ((argc * 2) >> 8) & 255)
+        avrRr(0x0C00, 26, 18)
+        avrRr(0x1C00, 27, 19)
+        avrOut(0x3E, 27)
+        avrOut(0x3D, 26)
+    }
+    avrStoreInst(id)
+}
+
+share fn avrEmitInst(id: InstId) {
+    let op: i64 = instOp(id)
+    let a: SsaRef = instA(id)
+    let b: SsaRef = instB(id)
+    let c: SsaRef = instC(id)
+    let imm: i64 = instImm(id)
+
+    when op {
+        OpNop => { return }
+        OpIConst | OpFConst => {
+            avrLdi(24, imm & 255)
+            avrLdi(25, (imm >> 8) & 255)
+            avrStoreInst(id)
+            return
+        }
+        OpSConst | OpGAddr | OpFAddr => {
+            let pOff: i64 = mcLen
+            avrLdi(24, 0)
+            avrLdi(25, 0)
+            let kind: i64 = if op == OpSConst { McRelRodata } else if op == OpGAddr { McRelData } else { McRelFaddr }
+            mcAddRel(kind, pOff, imm)
+            avrStoreInst(id)
+            return
+        }
+        OpAlloca => {
+            avrAddrY(get64(avrSlotOff + id * 8) + 2)
+            avrRr(0x2C00, 24, 30)
+            avrRr(0x2C00, 25, 31)
+            avrStoreInst(id)
+            return
+        }
+        OpCopy => {
+            avrLoadRef(24, a)
+            avrStoreInst(id)
+            return
+        }
+        OpLoad64 | OpLoad32 | OpLoad8 => {
+            avrLoadRef(30, a)
+            if op == OpLoad8 {
+                avrW(0x8000 | (24 << 4))
+                avrLdi(25, 0)
+            } else {
+                avrW(0x9001 | (24 << 4))
+                avrW(0x8000 | (25 << 4))
+            }
+            avrStoreInst(id)
+            return
+        }
+        OpStore64 | OpStore32 | OpStore8 => {
+            avrLoadRef(30, a)
+            avrLoadRef(24, b)
+            if op == OpStore8 {
+                avrW(0x8200 | (24 << 4))
+            } else {
+                avrW(0x9201 | (24 << 4))
+                avrW(0x8200 | (25 << 4))
+            }
+            return
+        }
+        OpAdd => {
+            avrEmitBin16(id, a, b, 0x0C00, 0x1C00)
+            return
+        }
+        OpSub => {
+            avrEmitBin16(id, a, b, 0x1800, 0x0800)
+            return
+        }
+        OpAnd => {
+            avrEmitBin16(id, a, b, 0x2000, 0x2000)
+            return
+        }
+        OpOr  => {
+            avrEmitBin16(id, a, b, 0x2800, 0x2800)
+            return
+        }
+        OpXor => {
+            avrEmitBin16(id, a, b, 0x2400, 0x2400)
+            return
+        }
+        OpMul => {
+            avrLoadRef(24, a)
+            avrLoadRef(22, b)
+            avrRr(0x9C00, 24, 22)
+            avrRr(0x2C00, 20, 0)
+            avrRr(0x2C00, 21, 1)
+            avrRr(0x9C00, 25, 22)
+            avrRr(0x0C00, 21, 0)
+            avrRr(0x9C00, 24, 23)
+            avrRr(0x0C00, 21, 0)
+            avrRr(0x2C00, 24, 20)
+            avrRr(0x2C00, 25, 21)
+            avrStoreInst(id)
+            return
+        }
+        OpNeg => {
+            avrLoadRef(22, a)
+            avrLdi(24, 0)
+            avrLdi(25, 0)
+            avrRr(0x1800, 24, 22)
+            avrRr(0x0800, 25, 23)
+            avrStoreInst(id)
+            return
+        }
+        OpBNot => {
+            avrLoadRef(24, a)
+            avrW(0x9580)
+            avrW(0x9590)
+            avrStoreInst(id)
+            return
+        }
+        OpLNot => {
+            avrLoadRef(24, a)
+            avrRr(0x2800, 24, 25)
+            avrLdi(24, 1)
+            avrLdi(25, 0)
+            avrW(0xF009)
+            avrLdi(24, 0)
+            avrStoreInst(id)
+            return
+        }
+        OpEq  => {
+            avrEmitCmp(id, a, b, 0xF001)
+            return
+        }
+        OpNe  => {
+            avrEmitCmp(id, a, b, 0xF401)
+            return
+        }
+        OpSLt => {
+            avrEmitCmp(id, a, b, 0xF004)
+            return
+        }
+        OpSGe => {
+            avrEmitCmp(id, a, b, 0xF404)
+            return
+        }
+        OpULt => {
+            avrEmitCmp(id, a, b, 0xF000)
+            return
+        }
+        OpSGt | OpSLe | OpULe => {
+            let brOp: i64 = if op == OpSGt { 0xF004 } else if op == OpSLe { 0xF404 } else { 0xF400 }
+            avrEmitCmp(id, b, a, brOp)
+            return
+        }
+        OpCall => {
+            avrEmitCall(id, a, b, imm)
+            return
+        }
+        OpJmp => {
+            let pOff: i64 = mcLen
+            avrW(0xC000)
+            avrRecJp(pOff, imm)
+            return
+        }
+        OpBr => {
+            avrLoadRef(24, a)
+            avrRr(0x2800, 24, 25)
+            avrW(0xF409)
+            let pElse: i64 = mcLen
+            avrW(0xC000)
+            avrRecJp(pElse, c)
+            let pThen: i64 = mcLen
+            avrW(0xC000)
+            avrRecJp(pThen, b)
+            return
+        }
+        OpRet | OpRetErr => {
+            if not isNoneRef(a) {
+                avrLoadRef(24, a)
+            } else {
+                avrLdi(24, 0)
+                avrLdi(25, 0)
+            }
+            avrOut(0x3E, 29)
+            avrOut(0x3D, 28)
+            avrPop(29)
+            avrPop(28)
+            avrW(0x9508)
+            return
+        }
+        OpTrap | OpSpawnExit => {
+            avrW(0x94F8)
+            avrW(0xCFFF)
+            return
+        }
+        _ => { return }
+    }
+}
+
+fn avrCompileFn(fnId: FnId) {
+    let bStart: BlockId = irFnBlockStart(fnId)
+    let bEnd: BlockId = bStart + irFnBlockCount(fnId)
+    mut curOff: i64 = 1
+    for blk of bStart..bEnd {
+        mut id: InstId = blockHead(blk)
+        while id != 0 {
+            let op: i64 = instOp(id)
+            if op == OpAlloca {
+                set64(avrSlotOff + id * 8, curOff)
+                mut sz: i64 = instImm(id)
+                if sz < 2 { sz = 2 }
+                curOff += 2 + sz
+            } else if not isTermOp(op) and op != OpStore64 and op != OpStore32 and
+                      op != OpStore8 and op != OpWipe and op != OpNop {
+                set64(avrSlotOff + id * 8, curOff)
+                curOff += 2
+            } else {
+                set64(avrSlotOff + id * 8, 0)
+            }
+            id = instNext(id)
+        }
+    }
+    mcSetFnOff(fnId, mcLen)
+    avrJpCnt = 0
+    avrPush(28)
+    avrPush(29)
+    avrIn(28, 0x3D)
+    avrIn(29, 0x3E)
+    if curOff > 1 {
+        avrLdi(18, curOff & 255)
+        avrLdi(19, (curOff >> 8) & 255)
+        avrRr(0x1800, 28, 18)
+        avrRr(0x0800, 29, 19)
+        avrOut(0x3E, 29)
+        avrOut(0x3D, 28)
+    }
+
+    for blk of bStart..bEnd {
+        set64(avrBlkOffs + blk * 8, mcLen)
+        mut id: InstId = blockHead(blk)
+        while id != 0 {
+            avrEmitInst(id)
+            id = instNext(id)
+        }
+    }
+
+    for pi of 0..avrJpCnt {
+        let pOff: i64 = get64(avrJpOff + pi * 8)
+        let tgt: i64 = get64(avrBlkOffs + get64(avrJpTgt + pi * 8) * 8)
+        let w: i64 = ((tgt - (pOff + 2)) >> 1) & 0x0FFF
+        set16(mcText + pOff, 0xC000 | w)
+    }
+}
+
+share fn compileAvrModule() -> bool {
+    avrInit()
+    mcReset()
+    if irEntryFn < 0 { return false }
+    avrLdi(16, 0xFF)
+    avrOut(0x3D, 16)
+    avrLdi(16, 0x08)
+    avrOut(0x3E, 16)
+    let callOff: i64 = mcLen
+    avrW(0x940E)
+    avrW(0)
+    mcAddRel(McRelCall, callOff, irEntryFn)
+    avrW(0x94F8)
+    avrW(0xCFFF)
+    for fnId of 0..irFnCount {
+        avrCompileFn(fnId)
+    }
+    return true
+}

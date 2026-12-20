@@ -1,0 +1,146 @@
+summon core/bytes
+
+share const S0_OK: i64 = 0
+share const S0_ERR_NON_S0_KW: i64 = 1008
+share const S0_ERR_UNTERM: i64 = 1009
+share const S0_ERR_RAW_SYSCALL: i64 = 2002
+share const S0_ERR_AUTH0_LEAK: i64 = 2003
+
+fn s0IsIdStart(c: i64) -> bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_'
+}
+
+fn s0IsIdCont(c: i64) -> bool {
+    return s0IsIdStart(c) or (c >= '0' and c <= '9')
+}
+
+fn isForbiddenSFullWord(src: i64, start: i64, wlen: i64) -> bool {
+    if word_eq(src, start, wlen, "struct") { return true }
+    if word_eq(src, start, wlen, "spec") { return true }
+    if word_eq(src, start, wlen, "spawn") { return true }
+    if word_eq(src, start, wlen, "bake") { return true }
+    if word_eq(src, start, wlen, "fail") { return true }
+    if word_eq(src, start, wlen, "catch") { return true }
+    if word_eq(src, start, wlen, "panic") { return true }
+    if word_eq(src, start, wlen, "none") { return true }
+    if word_eq(src, start, wlen, "f64") { return true }
+    if word_eq(src, start, wlen, "f32") { return true }
+    return false
+}
+
+fn isForbiddenStrict16Word(src: i64, start: i64, wlen: i64) -> bool {
+    if isForbiddenSFullWord(src, start, wlen) { return true }
+    if word_eq(src, start, wlen, "summon") or word_eq(src, start, wlen, "share") { return true }
+    if word_eq(src, start, wlen, "enum") or word_eq(src, start, wlen, "alias") { return true }
+    if word_eq(src, start, wlen, "when") or word_eq(src, start, wlen, "for") or word_eq(src, start, wlen, "of") { return true }
+    if word_eq(src, start, wlen, "with") or word_eq(src, start, wlen, "extent") or word_eq(src, start, wlen, "after") { return true }
+    if word_eq(src, start, wlen, "pass") or word_eq(src, start, wlen, "secret") or word_eq(src, start, wlen, "taint") { return true }
+    if word_eq(src, start, wlen, "from") or word_eq(src, start, wlen, "as") { return true }
+    return false
+}
+
+fn isAuth0ForbiddenWord(src: i64, start: i64, wlen: i64) -> bool {
+    if wlen >= 3 and mem_eq(src + start, "os_", 3) { return true }
+    if wlen >= 4 and mem_eq(src + start, "put_", 4) { return true }
+    if wlen >= 6 and mem_eq(src + start, "spawn_", 6) { return true }
+    if word_eq(src, start, wlen, "syscall") or word_eq(src, start, wlen, "unchecked") or word_eq(src, start, wlen, "say") { return true }
+    if word_eq(src, start, wlen, "read_whole_file") or word_eq(src, start, wlen, "write_whole_file") { return true }
+    if word_eq(src, start, wlen, "blake3_file_hex") or word_eq(src, start, wlen, "packBundle") { return true }
+    if word_eq(src, start, wlen, "eia_relink_files") or word_eq(src, start, wlen, "eia_run_elf_file") { return true }
+    if word_eq(src, start, wlen, "verify_fast_fd_and_exec") or word_eq(src, start, wlen, "verify_selfhost_3gen") { return true }
+    return false
+}
+
+fn scanSourceGate(src: i64, len: i64, allowRawOs: bool, mode: i64) -> i64 {
+    mut i: i64 = 0
+    while i < len {
+        let c: i64 = get8(src + i)
+
+        if c == '/' and i + 1 < len and get8(src + i + 1) == '/' {
+            i += 2
+            while i < len and get8(src + i) != '\n' { i += 1 }
+            continue
+        }
+
+        if c == '/' and i + 1 < len and get8(src + i + 1) == '*' {
+            i += 2
+            mut depth: i64 = 1
+            while i + 1 < len and depth > 0 {
+                if get8(src + i) == '/' and get8(src + i + 1) == '*' {
+                    depth += 1
+                    i += 2
+                } else if get8(src + i) == '*' and get8(src + i + 1) == '/' {
+                    depth -= 1
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            if depth != 0 { return S0_ERR_UNTERM }
+            continue
+        }
+
+        if c == '"' {
+            i += 1
+            while i < len and get8(src + i) != '"' {
+                if get8(src + i) == '\\' { i += 2 } else { i += 1 }
+            }
+            if i >= len { return S0_ERR_UNTERM }
+            i += 1
+            continue
+        }
+
+        if c == '\'' {
+            i += 1
+            while i < len and get8(src + i) != '\'' {
+                if get8(src + i) == '\\' { i += 2 } else { i += 1 }
+            }
+            if i >= len { return S0_ERR_UNTERM }
+            i += 1
+            continue
+        }
+
+        if s0IsIdStart(c) {
+            let start: i64 = i
+            i += 1
+            while i < len and s0IsIdCont(get8(src + i)) { i += 1 }
+            let wlen: i64 = i - start
+
+            if mode == 1 {
+                if isForbiddenStrict16Word(src, start, wlen) {
+                    return S0_ERR_NON_S0_KW
+                }
+            } else {
+                if isForbiddenSFullWord(src, start, wlen) {
+                    return S0_ERR_NON_S0_KW
+                }
+            }
+
+            if mode == 2 {
+                if isAuth0ForbiddenWord(src, start, wlen) {
+                    return S0_ERR_AUTH0_LEAK
+                }
+            } else if not allowRawOs {
+                if word_eq(src, start, wlen, "syscall") or word_eq(src, start, wlen, "unchecked") {
+                    return S0_ERR_RAW_SYSCALL
+                }
+            }
+            continue
+        }
+
+        i += 1
+    }
+    return S0_OK
+}
+
+share fn checkS0Source(src: i64, len: i64, allowRawOs: bool) -> i64 {
+    return scanSourceGate(src, len, allowRawOs, 0)
+}
+
+share fn checkS0Strict16(src: i64, len: i64, allowRawOs: bool) -> i64 {
+    return scanSourceGate(src, len, allowRawOs, 1)
+}
+
+share fn checkAuth0Purity(src: i64, len: i64) -> i64 {
+    return scanSourceGate(src, len, false, 2)
+}

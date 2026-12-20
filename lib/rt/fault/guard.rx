@@ -1,0 +1,311 @@
+summon {
+    bootstrap/core/bytes
+    ./unwind
+    rt/os/csl
+}
+
+// Error ring capacity (64 entries x 8 bytes = 512 bytes).
+share const RtErrRingCap:   i64 = 64
+share const RtErrRingBytes: i64 = 512
+
+mut errRingBuf: Ptr = 0
+mut errFmtScratch: Ptr = 0
+mut errRingTotal: i64 = 0
+
+share fn rtErrInit() {
+    if errRingBuf == 0 {
+        errRingBuf = mem_alloc(RtErrRingBytes)
+        errFmtScratch = mem_alloc(32)
+    }
+    mem_zero(errRingBuf, RtErrRingBytes)
+    errRingTotal = 0
+}
+
+share fn rtErrPush(modId: i64, errCode: i64, line: i64) -> i64 {
+    if errRingBuf == 0 {
+        rtErrInit()
+    }
+    let slot: i64 = errRingTotal & 63
+    let packed: i64 = ((line & 0xFFFFFF) << 24) | ((modId & 0xFF) << 16) | (errCode & 0xFFFF)
+    set64(errRingBuf + slot * 8, packed)
+    errRingTotal += 1
+    return errRingTotal
+}
+
+share fn rtErrCount() -> i64 {
+    if errRingTotal > RtErrRingCap {
+        return RtErrRingCap
+    }
+    return errRingTotal
+}
+
+share fn rtErrTotal() -> i64 {
+    return errRingTotal
+}
+
+fn errRawAt(idx: i64) -> i64 {
+    if errRingBuf == 0 {
+        return 0
+    }
+    let count: i64 = rtErrCount()
+    if idx < 0 or idx >= count {
+        return 0
+    }
+    mut oldest: i64 = 0
+    if errRingTotal > RtErrRingCap {
+        oldest = errRingTotal - RtErrRingCap
+    }
+    return get64(errRingBuf + ((oldest + idx) & 63) * 8)
+}
+
+share fn rtErrGetCode(idx: i64) -> i64 {
+    return errRawAt(idx) & 0xFFFF
+}
+
+share fn rtErrGetMod(idx: i64) -> i64 {
+    return (errRawAt(idx) >> 16) & 0xFF
+}
+
+share fn rtErrGetLine(idx: i64) -> i64 {
+    return ushr64(errRawAt(idx), 24) & 0xFFFFFF
+}
+
+share fn rtErrClear() {
+    errRingTotal = 0
+    if errRingBuf != 0 {
+        mem_zero(errRingBuf, RtErrRingBytes)
+    }
+}
+
+fn fmtUint(dst: Ptr, pos: i64, cap: ByteLen, val: i64) -> i64 {
+    if errFmtScratch == 0 {
+        rtErrInit()
+    }
+    mut outPos: i64 = pos
+    mut num: i64 = val
+    if num < 0 {
+        num = 0
+    }
+    let tmp: Ptr = errFmtScratch
+    mut digits: i64 = 0
+    if num == 0 {
+        set8(tmp, '0')
+        digits = 1
+    } else {
+        while num > 0 and digits < 22 {
+            set8(tmp + digits, '0' + (num % 10))
+            digits += 1
+            num = num / 10
+        }
+    }
+    while digits > 0 and outPos + 1 < cap {
+        digits -= 1
+        set8(dst + outPos, get8(tmp + digits))
+        outPos += 1
+    }
+    return outPos
+}
+
+share fn rtErrDump(outBuf: Ptr, cap: ByteLen) -> ByteLen {
+    if outBuf == 0 or cap <= 1 {
+        return 0
+    }
+    let count: i64 = rtErrCount()
+    mut pos: i64 = 0
+    for i of 0..count {
+        if pos + 24 >= cap {
+            break
+        }
+        set8(outBuf + pos, '#')
+        pos = fmtUint(outBuf, pos + 1, cap, i)
+        set8(outBuf + pos, ':')
+        set8(outBuf + pos + 1, 'm')
+        pos = fmtUint(outBuf, pos + 2, cap, rtErrGetMod(i))
+        set8(outBuf + pos, ':')
+        set8(outBuf + pos + 1, 'e')
+        pos = fmtUint(outBuf, pos + 2, cap, rtErrGetCode(i))
+        set8(outBuf + pos, '@')
+        pos = fmtUint(outBuf, pos + 1, cap, rtErrGetLine(i))
+        if pos + 1 < cap {
+            set8(outBuf + pos, '\n')
+            pos += 1
+        }
+    }
+    set8(outBuf + pos, 0)
+    return pos
+}
+
+// Fault envelope states.
+share const FeStateOk:        i64 = 0
+share const FeStateContained: i64 = 1
+share const FeStateAborted:   i64 = 2
+
+// Signal numbers and fault exit status.
+share const RtSigInt:    i64 = 2
+share const RtSigPipe:   i64 = 13
+share const RtSigTerm:   i64 = 15
+share const RtSigMax:    i64 = 32
+share const RtExitFault: i64 = 101
+
+// Fault envelope record layout (48 bytes).
+const FeHdrBytes:  i64 = 48
+const FeOffState:  i64 = 0
+const FeOffCode:   i64 = 8
+const FeOffLine:   i64 = 16
+const FeOffParent: i64 = 24
+const FeOffStart:  i64 = 32
+const FeOffCount:  i64 = 40
+
+share alias FaultEnv = i64
+
+mut activeFaultEnv: FaultEnv = 0
+mut sigMaskRegistered: i64 = 0
+mut sigMaskPending: i64 = 0
+
+share fn rtFaultEnvEnter() -> FaultEnv {
+    let env: FaultEnv = mem_alloc(FeHdrBytes)
+    set64(env + FeOffState, FeStateOk)
+    set64(env + FeOffCode, 0)
+    set64(env + FeOffLine, 0)
+    set64(env + FeOffParent, activeFaultEnv)
+    set64(env + FeOffStart, rtErrTotal())
+    set64(env + FeOffCount, 0)
+    activeFaultEnv = env
+    return env
+}
+
+share fn rtFaultContain(modId: i64, code: i64, line: i64) -> i64 {
+    rtErrPush(modId, code, line)
+    if activeFaultEnv == 0 {
+        return FeStateAborted
+    }
+    set64(activeFaultEnv + FeOffState, FeStateContained)
+    set64(activeFaultEnv + FeOffCode, code)
+    set64(activeFaultEnv + FeOffLine, line)
+    set64(activeFaultEnv + FeOffCount, get64(activeFaultEnv + FeOffCount) + 1)
+    return FeStateContained
+}
+
+// Leave a fault envelope, restoring its parent and returning its final state.
+share fn rtFaultEnvLeave(env: FaultEnv) -> i64 {
+    if env == 0 {
+        return FeStateOk
+    }
+    let state: i64 = get64(env + FeOffState)
+    activeFaultEnv = get64(env + FeOffParent)
+    return state
+}
+
+share fn rtFaultEnvCode(env: FaultEnv) -> i64 {
+    if env == 0 {
+        return 0
+    }
+    return get64(env + FeOffCode)
+}
+
+share fn rtSigRegister(sigNum: i64) -> i64 {
+    if sigNum <= 0 or sigNum >= RtSigMax {
+        return -1
+    }
+    sigMaskRegistered = sigMaskRegistered | (1 << sigNum)
+    return 0
+}
+
+share fn rtSigRaise(sigNum: i64) -> i64 {
+    if sigNum <= 0 or sigNum >= RtSigMax {
+        return -1
+    }
+    if (sigMaskRegistered & (1 << sigNum)) != 0 {
+        sigMaskPending = sigMaskPending | (1 << sigNum)
+        return 1
+    }
+    return 0
+}
+
+share fn rtSigTake(sigNum: i64) -> bool {
+    if sigNum <= 0 or sigNum >= RtSigMax {
+        return false
+    }
+    let bit: i64 = 1 << sigNum
+    let wasSet: bool = (sigMaskPending & bit) != 0
+    sigMaskPending = sigMaskPending & (bit ^ (-1))
+    return wasSet
+}
+
+// Look up the matching after-cleanup handler for a relative PC.
+share fn rtFindAfterHandler(entries: Ptr, count: i64, relPc: i64, isErrPath: bool) -> i64 {
+    return findAfterHandler(entries, count, relPc, isErrPath)
+}
+
+// Install a hardware-guarded alternate signal stack via mmap + PROT_NONE + sigaltstack(2).
+share fn rtFaultInstallAltStack(stackBytes: ByteLen) -> Ptr {
+    mut size: i64 = stackBytes
+    if size < 16384 {
+        size = 16384
+    }
+    let aligned: i64 = (size + PageSize - 1) & PageMask
+    let base: Ptr = os_mmap_rw(PageSize + aligned)
+    if base == 0 {
+        return 0
+    }
+    if os_mprotect_none(base, PageSize) < 0 {
+        os_munmap(base, PageSize + aligned)
+        return 0
+    }
+    let sp: Ptr = base + PageSize
+    let ss: Ptr = mem_alloc(24)
+    mem_zero(ss, 24)
+    set64(ss + 0, sp)
+    set32(ss + 8, 0)
+    set64(ss + 16, aligned)
+    if os_sigaltstack(ss, 0) < 0 {
+        os_munmap(base, PageSize + aligned)
+        return 0
+    }
+    return sp
+}
+
+share fn rtFaultQueryAltStack(outSp: Ptr, outSize: Ptr) -> i64 {
+    let oldSs: Ptr = mem_alloc(24)
+    mem_zero(oldSs, 24)
+    let rc: i64 = os_sigaltstack(0, oldSs)
+    if rc < 0 {
+        return rc
+    }
+    if outSp != 0 { set64(outSp, get64(oldSs + 0)) }
+    if outSize != 0 { set64(outSize, get64(oldSs + 16)) }
+    return 0
+}
+
+fn rtSigSetDisposition(sigNum: i64, handler: i64) -> i64 {
+    if sigNum <= 0 or sigNum >= RtSigMax {
+        return -1
+    }
+    let act: Ptr = mem_alloc(32)
+    mem_zero(act, 32)
+    set64(act + 0, handler)
+    return os_rt_sigaction(sigNum, act, 0, 8)
+}
+
+// Ignore a kernel signal (e.g. SIGPIPE) via real Linux rt_sigaction(2).
+share fn rtSigIgnoreKernel(sigNum: i64) -> i64 {
+    return rtSigSetDisposition(sigNum, 1)
+}
+
+share fn rtSigDefaultKernel(sigNum: i64) -> i64 {
+    return rtSigSetDisposition(sigNum, 0)
+}
+
+share fn rtSigSendSelf(sigNum: i64) -> i64 {
+    if sigNum <= 0 or sigNum >= RtSigMax {
+        return -1
+    }
+    return os_kill(os_getpid(), sigNum)
+}
+
+share fn rtFaultAbort(msg: Ptr) -> ExitCode {
+    cslWrite(2, "crux-fault: ", 12)
+    cslWrite(2, msg, str_len(msg))
+    cslWrite(2, "\n", 1)
+    return cslExit(RtExitFault)
+}

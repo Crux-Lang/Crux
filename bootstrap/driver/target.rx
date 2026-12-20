@@ -1,0 +1,198 @@
+summon core/bytes
+summon driver/auth
+
+// Canonical target identifiers
+share enum TargetId {
+    Unknown,
+    LinuxX64,
+    LinuxArm64,
+    LinuxRv64,
+    AndroidArm64,
+    MacosArm64,
+    Win64X64,
+    OpenbsdX64,
+    FreebsdX64,
+    WasiWasm32,
+    LinuxI386,
+    Win32I386,
+    LinuxArm32,
+    LinuxRv32,
+    Thumbv7mNone,
+    Msp430None,
+    AvrNone,
+    UefiX64,
+    MultibootI386,
+    Arm64Image,
+    Rv64Opensbi,
+    Win64Arm64,
+    C99,
+}
+
+// Output binary container kinds
+share enum FormatId {
+    None,
+    Elf64,
+    Macho64,
+    Pe32p,
+    Wasm,
+    Elf32,
+    Pe32,
+    Uefi,
+    Raw,
+    C99,
+}
+
+// Stack unwind format kinds
+share enum UnwindId {
+    None,
+    SFrame,
+    Compact,
+    Pdata,
+    Empty,
+}
+
+fn isValidId(id: i64) -> bool {
+    return id > TargetId.Unknown and id <= TargetId.C99
+}
+
+fn parseNative(triple: Ptr) -> i64 {
+    if str_eq(triple, "x86_64-linux-none") or str_eq(triple, "x86_64-linux-s0") { return TargetId.LinuxX64 }
+    if str_eq(triple, "aarch64-linux-none")   { return TargetId.LinuxArm64 }
+    if str_eq(triple, "riscv64-linux-none")   { return TargetId.LinuxRv64 }
+    if str_eq(triple, "aarch64-android-none") { return TargetId.AndroidArm64 }
+    if str_eq(triple, "aarch64-macos-none")   { return TargetId.MacosArm64 }
+    if str_eq(triple, "x86_64-windows-none")  { return TargetId.Win64X64 }
+    if str_eq(triple, "aarch64-windows-none") { return TargetId.Win64Arm64 }
+    if str_eq(triple, "x86_64-openbsd-none")  { return TargetId.OpenbsdX64 }
+    if str_eq(triple, "x86_64-freebsd-none")  { return TargetId.FreebsdX64 }
+    if str_eq(triple, "wasm32-wasi-none")     { return TargetId.WasiWasm32 }
+    if str_eq(triple, "c99") or str_eq(triple, "c99-posix-none") { return TargetId.C99 }
+    return TargetId.Unknown
+}
+
+fn parseBare(triple: Ptr) -> i64 {
+    if str_eq(triple, "i386-linux-none")    { return TargetId.LinuxI386 }
+    if str_eq(triple, "i386-windows-none")  { return TargetId.Win32I386 }
+    if str_eq(triple, "armv7-linux-none")   { return TargetId.LinuxArm32 }
+    if str_eq(triple, "riscv32-linux-none") { return TargetId.LinuxRv32 }
+    if str_eq(triple, "thumbv7m-none-eabi") { return TargetId.Thumbv7mNone }
+    if str_eq(triple, "msp430-none-elf")    { return TargetId.Msp430None }
+    if str_eq(triple, "avr-none-elf")       { return TargetId.AvrNone }
+    if str_eq(triple, "x86_64-uefi-none") or str_eq(triple, "uefi-x64")         { return TargetId.UefiX64 }
+    if str_eq(triple, "i386-multiboot-none") or str_eq(triple, "multiboot-i386") { return TargetId.MultibootI386 }
+    if str_eq(triple, "aarch64-image-none") or str_eq(triple, "arm64-image")     { return TargetId.Arm64Image }
+    if str_eq(triple, "riscv64-opensbi-none") or str_eq(triple, "rv64-opensbi")  { return TargetId.Rv64Opensbi }
+    return TargetId.Unknown
+}
+
+share fn parseTarget(triple: Ptr) -> i64 {
+    let found: i64 = parseNative(triple)
+    if found != TargetId.Unknown { return found }
+    return parseBare(triple)
+}
+
+share fn targetName(id: i64) -> Ptr {
+    when id {
+        TargetId.LinuxX64      => { return "x86_64-linux-none" }
+        TargetId.LinuxArm64    => { return "aarch64-linux-none" }
+        TargetId.LinuxRv64     => { return "riscv64-linux-none" }
+        TargetId.AndroidArm64  => { return "aarch64-android-none" }
+        TargetId.MacosArm64    => { return "aarch64-macos-none" }
+        TargetId.Win64X64      => { return "x86_64-windows-none" }
+        TargetId.OpenbsdX64    => { return "x86_64-openbsd-none" }
+        TargetId.FreebsdX64    => { return "x86_64-freebsd-none" }
+        TargetId.WasiWasm32    => { return "wasm32-wasi-none" }
+        TargetId.LinuxI386     => { return "i386-linux-none" }
+        TargetId.Win32I386     => { return "i386-windows-none" }
+        TargetId.LinuxArm32    => { return "armv7-linux-none" }
+        TargetId.LinuxRv32     => { return "riscv32-linux-none" }
+        TargetId.Thumbv7mNone  => { return "thumbv7m-none-eabi" }
+        TargetId.Msp430None    => { return "msp430-none-elf" }
+        TargetId.AvrNone       => { return "avr-none-elf" }
+        TargetId.UefiX64       => { return "x86_64-uefi-none" }
+        TargetId.MultibootI386 => { return "i386-multiboot-none" }
+        TargetId.Arm64Image    => { return "aarch64-image-none" }
+        TargetId.Rv64Opensbi   => { return "riscv64-opensbi-none" }
+        TargetId.Win64Arm64    => { return "aarch64-windows-none" }
+        TargetId.C99           => { return "c99-posix-none" }
+        _                      => { return "unknown" }
+    }
+}
+
+share fn targetBits(id: i64) -> i64 {
+    if not isValidId(id) { return 0 }
+    when id {
+        TargetId.AvrNone    => { return 8 }
+        TargetId.Msp430None => { return 16 }
+        TargetId.WasiWasm32 | TargetId.LinuxI386 | TargetId.Win32I386 | TargetId.MultibootI386 => { return 32 }
+        TargetId.LinuxArm32 | TargetId.LinuxRv32 | TargetId.Thumbv7mNone => { return 32 }
+        _ => { return 64 }
+    }
+}
+
+share fn targetPage(id: i64) -> i64 {
+    if not isValidId(id) { return 0 }
+    when id {
+        TargetId.AndroidArm64 | TargetId.MacosArm64 => { return 16384 }
+        TargetId.WasiWasm32 => { return 65536 }
+        TargetId.Msp430None | TargetId.AvrNone => { return 256 }
+        _ => { return 4096 }
+    }
+}
+
+share fn targetLine(id: i64) -> i64 {
+    if not isValidId(id) { return 0 }
+    when id {
+        TargetId.MacosArm64 => { return 128 }
+        TargetId.Msp430None | TargetId.AvrNone => { return 16 }
+        _ => { return 64 }
+    }
+}
+
+share fn targetFormat(id: i64) -> i64 {
+    if not isValidId(id) { return 0 }
+    when id {
+        TargetId.MacosArm64 => { return FormatId.Macho64 }
+        TargetId.Win64X64 | TargetId.Win64Arm64 => { return FormatId.Pe32p }
+        TargetId.UefiX64 => { return FormatId.Uefi }
+        TargetId.Win32I386 => { return FormatId.Pe32 }
+        TargetId.WasiWasm32 => { return FormatId.Wasm }
+        TargetId.C99 => { return FormatId.C99 }
+        TargetId.Arm64Image | TargetId.Rv64Opensbi => { return FormatId.Raw }
+        TargetId.MultibootI386 => { return FormatId.Elf32 }
+        10..=16 => { return FormatId.Elf32 }
+        _ => { return FormatId.Elf64 }
+    }
+}
+
+share fn targetUnwind(id: i64) -> i64 {
+    if not isValidId(id) { return UnwindId.Empty }
+    when id {
+        TargetId.MacosArm64 => { return UnwindId.Compact }
+        TargetId.Win64X64 | TargetId.Win64Arm64 | TargetId.UefiX64 => { return UnwindId.Pdata }
+        TargetId.WasiWasm32 | TargetId.C99 | TargetId.Thumbv7mNone | TargetId.Msp430None | TargetId.AvrNone | TargetId.Arm64Image | TargetId.Rv64Opensbi => { return UnwindId.Empty }
+        _ => { return UnwindId.SFrame }
+    }
+}
+
+share fn needsCodesign(id: i64) -> bool {
+    return id == TargetId.MacosArm64
+}
+
+share fn needsStackProbe(id: i64) -> bool {
+    when id {
+        TargetId.Win64X64 | TargetId.Win64Arm64 | TargetId.Win32I386 | TargetId.UefiX64 => { return true }
+        _ => { return false }
+    }
+}
+
+share fn needsPinSyscalls(id: i64) -> bool {
+    return id == TargetId.OpenbsdX64
+}
+
+share fn needsBti(id: i64) -> bool {
+    when id {
+        TargetId.LinuxArm64 | TargetId.AndroidArm64 | TargetId.MacosArm64 | TargetId.Win64Arm64 => { return true }
+        _ => { return false }
+    }
+}

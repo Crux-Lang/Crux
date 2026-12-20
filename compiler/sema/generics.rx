@@ -1,0 +1,263 @@
+// Generic spec conformance verification, type substitution, and monomorphization table.
+//
+// Instantiation entries and type-argument lists grow geometrically in `root_ext_desc`
+// SoA columns so large generic programs never hit fixed table ceilings.
+
+summon skeleton/driver
+
+const InitInstCap: i64    = 512
+const InitTypeArgCap: i64 = 2048
+
+mut genInstFns: Ptr         = 0
+mut genInstCnts: Ptr        = 0
+mut genInstOffs: Ptr        = 0
+mut genInstShapes: Ptr      = 0
+mut genInstRets: Ptr        = 0
+mut genInstIrFns: Ptr       = 0
+mut genInstCap: i64         = 0
+share mut genInstCount: i64 = 0
+
+mut typeArgPool: Ptr        = 0
+mut typeArgCap: i64         = 0
+mut typeArgCount: i64       = 0
+
+fn growGenCol(oldBuf: Ptr, count: i64, nextCap: i64) -> Ptr {
+    let nextBuf: Ptr = mem_alloc(nextCap * 8)
+    if oldBuf != 0 and count > 0 { mem_copy(nextBuf, oldBuf, count * 8) }
+    return nextBuf
+}
+
+fn ensureGenInstCap(needed: i64) {
+    if genInstFns != 0 and needed < genInstCap { return }
+    let prevExt: Extent = if root_ext_desc != 0 { extent_push_active(root_ext_desc) } else { 0 }
+    mut nextCap: i64 = if genInstCap > 0 { genInstCap } else { InitInstCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    genInstFns    = growGenCol(genInstFns, genInstCount, nextCap)
+    genInstCnts   = growGenCol(genInstCnts, genInstCount, nextCap)
+    genInstOffs   = growGenCol(genInstOffs, genInstCount, nextCap)
+    genInstShapes = growGenCol(genInstShapes, genInstCount, nextCap)
+    genInstRets   = growGenCol(genInstRets, genInstCount, nextCap)
+    genInstIrFns  = growGenCol(genInstIrFns, genInstCount, nextCap)
+    genInstCap    = nextCap
+    if prevExt != 0 { extent_pop_active(prevExt) }
+}
+
+fn ensureTypeArgCap(needed: i64) {
+    if typeArgPool != 0 and needed <= typeArgCap { return }
+    let prevExt: Extent = if root_ext_desc != 0 { extent_push_active(root_ext_desc) } else { 0 }
+    mut nextCap: i64 = if typeArgCap > 0 { typeArgCap } else { InitTypeArgCap }
+    while nextCap < needed { nextCap = nextCap * 2 }
+    typeArgPool = growGenCol(typeArgPool, typeArgCount, nextCap)
+    typeArgCap  = nextCap
+    if prevExt != 0 { extent_pop_active(prevExt) }
+}
+
+share fn resetGenerics() {
+    ensureGenInstCap(0)
+    ensureTypeArgCap(1)
+    genInstCount = 0
+    typeArgCount = 0
+}
+
+share fn structConforms(structId: StructId, specId: i64) -> bool {
+    for i of 0..skelConformCount {
+        if conformStruct(i) == structId and conformSpec(i) == specId {
+            return true
+        }
+    }
+    return false
+}
+
+fn verifySpecMethod(structId: i64, reqId: FnId, span: Span64) {
+    let name: InternId = skelFnName(reqId)
+    let implId: FnId   = findFn(name, structId)
+    if implId < 0 {
+        emitDiag(
+            "E-TYP-005", DiagExitSema, span, "struct does not implement required spec method",
+            "define matching 'fn Type.method(...)'", internPtr(name), internLen(name)
+        )
+        return
+    }
+    if (skelFnFlags(reqId) & CstFlagMut) != (skelFnFlags(implId) & CstFlagMut) {
+        emitDiag(
+            "E-TYP-005", DiagExitSema, span, "spec method receiver mutability mismatch ('fn' vs 'mut fn')", 0,
+            internPtr(name), internLen(name)
+        )
+        return
+    }
+    let paramCount: i64 = skelFnParamCount(reqId)
+    if paramCount != skelFnParamCount(implId) {
+        emitDiag(
+            "E-TYP-005", DiagExitSema, span, "spec method parameter count mismatch", 0, internPtr(name), internLen(name)
+        )
+        return
+    }
+    let reqStart: i64  = skelFnParamStart(reqId)
+    let implStart: i64 = skelFnParamStart(implId)
+    for i of 0..paramCount {
+        if not typesCompat(skelParamType(reqStart + i), skelParamType(implStart + i)) {
+            emitDiag(
+                "E-TYP-005", DiagExitSema, span, "spec method parameter type mismatch", 0, internPtr(name),
+                internLen(name)
+            )
+        }
+    }
+    if not typesCompat(skelFnRetType(reqId), skelFnRetType(implId)) {
+        emitDiag(
+            "E-TYP-005", DiagExitSema, span, "spec method return type mismatch", 0, internPtr(name), internLen(name)
+        )
+    }
+}
+
+// Look up a required method on a generic parameter's spec bound (`<T: Spec>`), or -1
+share fn findGenBoundMethod(fnId: FnId, genIdx: i64, methodName: InternId) -> FnId {
+    if fnId < 0 or genIdx < 0 or genIdx >= skelFnGenCount(fnId) { return -1 }
+    let bound: InternId = skelGenBound(skelFnGenOff(fnId) + genIdx)
+    if bound == 0 { return -1 }
+    let specId: i64 = findSpec(bound)
+    if specId < 0 { return -1 }
+    let start: i64 = specMethodStart(specId)
+    let count: i64 = specMethodCount(specId)
+    for m of 0..count {
+        if skelFnName(start + m) == methodName { return start + m }
+    }
+    return -1
+}
+
+share fn verifyAllSpecs() {
+    for i of 0..skelConformCount {
+        let structId: i64 = conformStruct(i)
+        let specId: i64   = conformSpec(i)
+        let span: Span64  = conformSpan(i)
+        let start: i64    = specMethodStart(specId)
+        let count: i64    = specMethodCount(specId)
+        for m of 0..count {
+            verifySpecMethod(structId, start + m, span)
+        }
+    }
+}
+
+share fn checkGenBounds(fnId: i64, typeArgs: Ptr, argCount: i64, span: Span64) {
+    let genOff: i64 = skelFnGenOff(fnId)
+    for i of 0..argCount {
+        let bound: InternId = skelGenBound(genOff + i)
+        if bound == 0 { continue }
+        let specId: i64 = findSpec(bound)
+        if specId < 0 { continue }
+        let argType: TypeId = stripSecType(get64(typeArgs + i * 8))
+        if isErrorType(argType) { continue }
+        if typeKind(argType) != KindStruct or not structConforms(typeP1(argType), specId) {
+            emitDiag(
+                "E-TYP-005", DiagExitSema, span, "generic type argument does not satisfy required spec bound",
+                "add ': Spec' conformance to the struct", internPtr(bound), internLen(bound)
+            )
+        }
+    }
+}
+
+// Substitute generic type parameters inside a type expression
+share fn substType(ty: TypeId, typeArgs: Ptr, argCount: i64) -> TypeId {
+    if ty == TyError or argCount <= 0 { return ty }
+    let sec: i64     = typeSec(ty)
+    let base: TypeId = stripSecType(ty)
+    let kind: i64    = typeKind(base)
+
+    if kind == KindGenParam {
+        let idx: i64 = typeP2(base)
+        if idx >= 0 and idx < argCount {
+            let sub: TypeId = get64(typeArgs + idx * 8)
+            return withSecType(sub, typeSec(sub) | sec)
+        }
+        return ty
+    }
+    if kind == KindOpt      { return withSecType(makeOptType(substType(typeP1(base), typeArgs, argCount)), sec) }
+    if kind == KindSlice    { return withSecType(makeSliceType(substType(typeP1(base), typeArgs, argCount)), sec) }
+    if kind == KindPtr      {
+        return withSecType(makePtrType(substType(typeP1(base), typeArgs, argCount), typeP2(base) != 0), sec)
+    }
+    if kind == KindArray    {
+        return withSecType(makeArrayType(substType(typeP1(base), typeArgs, argCount), typeP2(base)), sec)
+    }
+    if kind == KindFallible {
+        return withSecType(
+            makeFallibleType(substType(typeP1(base), typeArgs, argCount), substType(typeP2(base), typeArgs, argCount)),
+            sec
+        )
+    }
+    if kind == KindTuple {
+        let count: i64 = typeExtraLen(base)
+        let elems: Ptr = mem_alloc(count * 8)
+        for i of 0..count { set64(elems + i * 8, substType(typeExtraAt(base, i), typeArgs, argCount)) }
+        return withSecType(makeTupleType(elems, count), sec)
+    }
+    if kind == KindFn {
+        let count: i64  = typeExtraLen(base)
+        let params: Ptr = if count > 0 { mem_alloc(count * 8) } else { 0 }
+        for i of 0..count { set64(params + i * 8, substType(typeExtraAt(base, i), typeArgs, argCount)) }
+        let ret: TypeId = substType(typeP1(base), typeArgs, argCount)
+        return withSecType(makeFnType(params, count, ret, typeP2(base)), sec)
+    }
+    if kind == KindErrUnion {
+        let count: i64 = typeExtraLen(base)
+        let errs: Ptr  = mem_alloc(count * 8)
+        for i of 0..count { set64(errs + i * 8, substType(typeExtraAt(base, i), typeArgs, argCount)) }
+        return withSecType(makeErrUnionType(errs, count), sec)
+    }
+    return ty
+}
+
+// Look up an existing monomorphized instantiation matching `(fnId, typeArgs)`
+share fn findGenInst(fnId: i64, typeArgs: Ptr, argCount: i64) -> i64 {
+    for i of 0..genInstCount {
+        if get64(genInstFns + i * 8) == fnId and get64(genInstCnts + i * 8) == argCount {
+            let off: i64 = get64(genInstOffs + i * 8)
+            mut same: bool = true
+            for j of 0..argCount {
+                if stripSecType(get64(typeArgPool + (off + j) * 8)) != stripSecType(get64(typeArgs + j * 8)) {
+                    same = false
+                    break
+                }
+            }
+            if same { return i }
+        }
+    }
+    return -1
+}
+
+share fn instantiateFn(fnId: i64, typeArgs: Ptr, argCount: i64, retType: TypeId) -> i64 {
+    if genInstFns == 0 { resetGenerics() }
+    let existing: i64 = findGenInst(fnId, typeArgs, argCount)
+    if existing >= 0 { return existing }
+
+    ensureGenInstCap(genInstCount)
+    ensureTypeArgCap(typeArgCount + argCount)
+
+    let idx: i64 = genInstCount
+    genInstCount += 1
+    let off: i64 = typeArgCount
+    mut shapeKey: i64 = fnId * 31
+    for j of 0..argCount {
+        let argTy: TypeId = get64(typeArgs + j * 8)
+        set64(typeArgPool + typeArgCount * 8, argTy)
+        typeArgCount += 1
+        shapeKey = shapeKey * 131 + typeShape(argTy)
+    }
+
+    set64(genInstFns + idx * 8, fnId)
+    set64(genInstCnts + idx * 8, argCount)
+    set64(genInstOffs + idx * 8, off)
+    set64(genInstShapes + idx * 8, shapeKey)
+    set64(genInstRets + idx * 8, retType)
+    set64(genInstIrFns + idx * 8, -1)
+    return idx
+}
+
+// Accessors for monomorphization table entries
+share fn genInstFn(idx: i64) -> FnId       { return get64(genInstFns + idx * 8) }
+share fn genInstArgCount(idx: i64) -> i64  { return get64(genInstCnts + idx * 8) }
+share fn genInstArgsPtr(idx: i64) -> Ptr   { return typeArgPool + get64(genInstOffs + idx * 8) * 8 }
+share fn genInstRet(idx: i64) -> TypeId    { return get64(genInstRets + idx * 8) }
+share fn genInstIrFn(idx: i64) -> FnId     { return get64(genInstIrFns + idx * 8) }
+share fn setGenInstIrFn(idx: i64, irFn: FnId) {
+    set64(genInstIrFns + idx * 8, irFn)
+}

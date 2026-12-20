@@ -1,0 +1,169 @@
+summon {
+    bootstrap/core/bytes
+    rt/os/csl
+    rt/os/linux
+    std/cap
+}
+
+share enum FsErr { Denied, OpenFailed, IoFailed }
+
+// Default POSIX permissions and fallback copy buffer size.
+const FsDefaultMode: i64 = 420
+const FsDirMode:     i64 = 493
+const FsCopyChunk:   i64 = 16384
+
+share fn fsTryWrite(secretKey: Ptr, tok: CapToken, path: Ptr, data: Ptr, len: ByteLen) -> ByteLen ! FsErr {
+    let now: i64 = cslClockMonoNs()
+    if not tok.verify(secretKey, CapFlagWrite, now) {
+        fail FsErr.Denied
+    }
+    let flags: i64 = IntentWrite | IntentCreat | IntentTrunc
+    let fd: FileCap = cslOpen(path, flags, FsDefaultMode)
+    if fd < 0 {
+        fail FsErr.OpenFailed
+    }
+    after {
+        cslClose(fd)
+    }
+    let written: ByteLen = cslWrite(fd, data, len)
+    if written != len {
+        fail FsErr.IoFailed
+    }
+    return written
+}
+
+share fn fsWriteBytes(secretKey: Ptr, tok: CapToken, path: Ptr, data: Ptr, len: ByteLen) -> i64 {
+    let now: i64 = cslClockMonoNs()
+    if not tok.verify(secretKey, CapFlagWrite, now) {
+        return OsErrPerm
+    }
+    let flags: i64 = IntentWrite | IntentCreat | IntentTrunc
+    let fd: FileCap = cslOpen(path, flags, FsDefaultMode)
+    if fd < 0 {
+        return cslErrnoToOsErr(fd)
+    }
+    after {
+        cslClose(fd)
+    }
+    let written: ByteLen = cslWrite(fd, data, len)
+    if written != len {
+        return OsErrIo
+    }
+    return OsOk
+}
+
+share fn fsReadAll(secretKey: Ptr, tok: CapToken, path: Ptr, outLen: Ptr) -> Ptr {
+    set64(outLen, 0)
+    let now: i64 = cslClockMonoNs()
+    if not tok.verify(secretKey, CapFlagRead, now) {
+        return 0
+    }
+    mut statOk: bool = true
+    let meta: FileMeta = cslStatMeta(path) catch {
+        statOk = false
+        FileMeta { size: 0, mode: 0 }
+    }
+    if not statOk {
+        return 0
+    }
+    let size: ByteLen = meta.size
+    let fd: FileCap = cslOpen(path, IntentRead, 0)
+    if fd < 0 {
+        return 0
+    }
+    after {
+        cslClose(fd)
+    }
+    let buf: Ptr = mem_alloc(size + 1)
+    mut got: i64 = 0
+    while got < size {
+        let count: ByteLen = cslRead(fd, buf + got, size - got)
+        if count <= 0 {
+            break
+        }
+        got += count
+    }
+    set8(buf + got, 0)
+    set64(outLen, got)
+    return buf
+}
+
+share fn fsStat(secretKey: Ptr, tok: CapToken, path: Ptr) -> FileMeta ! FsErr {
+    let now: i64 = cslClockMonoNs()
+    if not tok.verify(secretKey, CapFlagRead, now) {
+        fail FsErr.Denied
+    }
+    mut ok: bool = true
+    let meta: FileMeta = cslStatMeta(path) catch {
+        ok = false
+        FileMeta { size: 0, mode: 0 }
+    }
+    if not ok {
+        fail FsErr.OpenFailed
+    }
+    return meta
+}
+
+share fn fsExists(secretKey: Ptr, tok: CapToken, path: Ptr) -> bool {
+    mut ok: bool = true
+    let _meta: FileMeta = fsStat(secretKey, tok, path) catch {
+        ok = false
+        FileMeta { size: 0, mode: 0 }
+    }
+    return ok
+}
+
+share fn fsUnlink(secretKey: Ptr, tok: CapToken, path: Ptr) -> i64 {
+    let now: i64 = cslClockMonoNs()
+    if not tok.verify(secretKey, CapFlagWrite, now) {
+        return OsErrPerm
+    }
+    return cslUnlink(path)
+}
+
+share fn fsMkdir(secretKey: Ptr, tok: CapToken, path: Ptr) -> i64 {
+    let now: i64 = cslClockMonoNs()
+    if not tok.verify(secretKey, CapFlagWrite, now) {
+        return OsErrPerm
+    }
+    return cslMkdir(path, FsDirMode)
+}
+
+share fn fsCopyCow(secretKey: Ptr, tok: CapToken, srcPath: Ptr, dstPath: Ptr) -> i64 {
+    let now: i64 = cslClockMonoNs()
+    if not tok.verify(secretKey, CapFlagRead | CapFlagWrite, now) {
+        return OsErrPerm
+    }
+    let srcFd: FileCap = cslOpen(srcPath, IntentRead, 0)
+    if srcFd < 0 {
+        return cslErrnoToOsErr(srcFd)
+    }
+    after {
+        cslClose(srcFd)
+    }
+    let flags: i64 = IntentWrite | IntentCreat | IntentTrunc
+    let dstFd: FileCap = cslOpen(dstPath, flags, FsDefaultMode)
+    if dstFd < 0 {
+        return cslErrnoToOsErr(dstFd)
+    }
+    after {
+        cslClose(dstFd)
+    }
+    if rtCowCloneFd(dstFd, srcFd) == OsOk {
+        return OsOk
+    }
+    let chunk: Ptr = mem_alloc(FsCopyChunk)
+    while true {
+        let count: ByteLen = cslRead(srcFd, chunk, FsCopyChunk)
+        if count < 0 {
+            return OsErrIo
+        }
+        if count == 0 {
+            break
+        }
+        if cslWrite(dstFd, chunk, count) != count {
+            return OsErrIo
+        }
+    }
+    return OsOk
+}

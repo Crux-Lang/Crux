@@ -1,0 +1,265 @@
+// SSA lowering state: skeleton-to-IR ID maps, local stack slots, loop targets, and cleanup stack.
+//
+// All lowering tables grow geometrically in SoA columns so arbitrarily large functions,
+// deeply nested loops, and large workspaces lower without static capacity ceilings.
+
+summon ssa/builders
+
+share const CleanupAfter: i64        = 0
+share const CleanupAfterFail: i64    = 1
+share const CleanupExtent: i64       = 2
+share const CleanupSecretExtent: i64 = 3
+share const CleanupSpawnJoin: i64    = 4
+
+const InitSkelMapCap: i64  = 4096
+const InitLowerLocCap: i64 = 512
+const InitLowerStkCap: i64 = 64
+
+share mut skelToIrFn: Ptr   = 0
+mut skelToIrFnCap: i64      = 0
+share mut skelToIrGlob: Ptr = 0
+mut skelToIrGlobCap: i64    = 0
+
+mut lowerLocNames: Ptr         = 0
+mut lowerLocAddrs: Ptr         = 0
+mut lowerLocTypes: Ptr         = 0
+mut lowerLocCap: i64           = 0
+share mut lowerLocalCount: i64 = 0
+
+mut lowerLoopLabels: Ptr      = 0
+mut lowerLoopConts: Ptr       = 0
+mut lowerLoopBreaks: Ptr      = 0
+mut lowerLoopAfters: Ptr      = 0
+mut lowerLoopCap: i64         = 0
+share mut lowerLoopCount: i64 = 0
+
+mut lowerAfterKinds: Ptr       = 0
+mut lowerAfterNodes: Ptr       = 0
+mut lowerAfterCaps: Ptr        = 0
+mut lowerAfterDepths: Ptr      = 0
+mut lowerAfterCap: i64         = 0
+share mut lowerAfterCount: i64 = 0
+share mut lowerScopeDepth: i64 = 0
+
+share mut lowerCurTree: Ptr         = 0
+share mut lowerCurFile: i64         = 0
+share mut lowerCurRecvSid: i64      = -1
+share mut lowerCurRecvRef: SsaRef   = 0
+share mut lowerCurRetF64: bool      = false
+share mut lowerCurRetTy: TypeId     = 12
+share mut lowerCurSretRef: SsaRef   = 0
+share mut lowerLastType: TypeId     = 12
+share mut lowerLastWideLit: bool    = false
+share mut lowerErrFlagSlot: SsaRef  = 0
+share mut lowerErrValSlot: SsaRef   = 0
+share mut lowerSpawnPids: SsaRef    = 0
+share mut lowerSpawnCnt: SsaRef     = 0
+share mut lowerLastSlotSize: i64    = 8
+share mut lowerLastLvalInline: bool = false
+
+share mut lowerFnExtentNew: i64  = -1
+share mut lowerFnExtentFree: i64 = -1
+share mut lowerFnMemAlloc: i64   = -1
+share mut lowerFnOsWrite: i64    = -1
+
+fn growLowerCol(oldBuf: Ptr, count: i64, nextCap: i64) -> Ptr {
+    let nextBuf: Ptr = mem_alloc(nextCap * 8)
+    if oldBuf != 0 and count > 0 { mem_copy(nextBuf, oldBuf, count * 8) }
+    return nextBuf
+}
+
+fn ensureSkelFnMapCap(needed: i64) {
+    if skelToIrFn != 0 and needed < skelToIrFnCap { return }
+    mut nextCap: i64 = if skelToIrFnCap > 0 { skelToIrFnCap } else { InitSkelMapCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    skelToIrFn    = growLowerCol(skelToIrFn, skelToIrFnCap, nextCap)
+    skelToIrFnCap = nextCap
+}
+
+fn ensureSkelGlobMapCap(needed: i64) {
+    if skelToIrGlob != 0 and needed < skelToIrGlobCap { return }
+    mut nextCap: i64 = if skelToIrGlobCap > 0 { skelToIrGlobCap } else { InitSkelMapCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    skelToIrGlob    = growLowerCol(skelToIrGlob, skelToIrGlobCap, nextCap)
+    skelToIrGlobCap = nextCap
+}
+
+fn ensureLowerLocCap(needed: i64) {
+    if lowerLocNames != 0 and needed < lowerLocCap { return }
+    mut nextCap: i64 = if lowerLocCap > 0 { lowerLocCap } else { InitLowerLocCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    lowerLocNames = growLowerCol(lowerLocNames, lowerLocalCount, nextCap)
+    lowerLocAddrs = growLowerCol(lowerLocAddrs, lowerLocalCount, nextCap)
+    lowerLocTypes = growLowerCol(lowerLocTypes, lowerLocalCount, nextCap)
+    lowerLocCap   = nextCap
+}
+
+fn ensureLowerLoopCap(needed: i64) {
+    if lowerLoopLabels != 0 and needed < lowerLoopCap { return }
+    mut nextCap: i64 = if lowerLoopCap > 0 { lowerLoopCap } else { InitLowerStkCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    lowerLoopLabels = growLowerCol(lowerLoopLabels, lowerLoopCount, nextCap)
+    lowerLoopConts  = growLowerCol(lowerLoopConts, lowerLoopCount, nextCap)
+    lowerLoopBreaks = growLowerCol(lowerLoopBreaks, lowerLoopCount, nextCap)
+    lowerLoopAfters = growLowerCol(lowerLoopAfters, lowerLoopCount, nextCap)
+    lowerLoopCap    = nextCap
+}
+
+fn ensureLowerAfterCap(needed: i64) {
+    if lowerAfterKinds != 0 and needed < lowerAfterCap { return }
+    mut nextCap: i64 = if lowerAfterCap > 0 { lowerAfterCap } else { InitLowerStkCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    lowerAfterKinds  = growLowerCol(lowerAfterKinds, lowerAfterCount, nextCap)
+    lowerAfterNodes  = growLowerCol(lowerAfterNodes, lowerAfterCount, nextCap)
+    lowerAfterCaps   = growLowerCol(lowerAfterCaps, lowerAfterCount, nextCap)
+    lowerAfterDepths = growLowerCol(lowerAfterDepths, lowerAfterCount, nextCap)
+    lowerAfterCap    = nextCap
+}
+
+share fn initLowerBuffers() {
+    ensureSkelFnMapCap(skelFnCount)
+    ensureSkelGlobMapCap(skelGlobalCount)
+    ensureLowerLocCap(0)
+    ensureLowerLoopCap(0)
+    ensureLowerAfterCap(0)
+}
+
+share fn irFnOfSkel(skelId: FnId) -> FnId {
+    if skelId < 0 or skelId >= skelToIrFnCap { return -1 }
+    return get64(skelToIrFn + skelId * 8)
+}
+
+share fn setIrFnOfSkel(skelId: FnId, irId: FnId) {
+    ensureSkelFnMapCap(skelId)
+    set64(skelToIrFn + skelId * 8, irId)
+}
+
+share fn irGlobOfSkel(skelId: GlobalId) -> GlobalId {
+    if skelId < 0 or skelId >= skelToIrGlobCap { return 0 }
+    return get64(skelToIrGlob + skelId * 8)
+}
+
+share fn setIrGlobOfSkel(skelId: GlobalId, irId: GlobalId) {
+    ensureSkelGlobMapCap(skelId)
+    set64(skelToIrGlob + skelId * 8, irId)
+}
+
+// Look up the innermost lowered local variable slot by name
+share fn findLowerLocal(name: InternId) -> LocalId {
+    mut i: i64 = lowerLocalCount - 1
+    while i >= 0 {
+        if get64(lowerLocNames + i * 8) == name { return i }
+        i -= 1
+    }
+    return -1
+}
+
+share fn lowerLocalAddr(id: LocalId) -> SsaRef {
+    return get64(lowerLocAddrs + id * 8)
+}
+
+share fn lowerLocalType(id: LocalId) -> TypeId {
+    return get64(lowerLocTypes + id * 8)
+}
+
+share fn addLowerLocal(name: InternId, addr: SsaRef, ty: TypeId) -> LocalId {
+    ensureLowerLocCap(lowerLocalCount)
+    let id: LocalId = lowerLocalCount
+    lowerLocalCount += 1
+    set64(lowerLocNames + id * 8, name)
+    set64(lowerLocAddrs + id * 8, addr)
+    set64(lowerLocTypes + id * 8, ty)
+    return id
+}
+
+share fn pushLowerLoop(label: InternId, contBlk: BlockId, breakBlk: BlockId) {
+    ensureLowerLoopCap(lowerLoopCount)
+    let idx: i64 = lowerLoopCount
+    set64(lowerLoopLabels + idx * 8, label)
+    set64(lowerLoopConts + idx * 8, contBlk)
+    set64(lowerLoopBreaks + idx * 8, breakBlk)
+    set64(lowerLoopAfters + idx * 8, lowerAfterCount)
+    lowerLoopCount += 1
+}
+
+share fn lowerLoopLabel(idx: i64) -> InternId { return get64(lowerLoopLabels + idx * 8) }
+share fn lowerLoopCont(idx: i64) -> BlockId   { return get64(lowerLoopConts + idx * 8) }
+share fn lowerLoopBreak(idx: i64) -> BlockId  { return get64(lowerLoopBreaks + idx * 8) }
+share fn lowerLoopAfterBase(idx: i64) -> i64  { return get64(lowerLoopAfters + idx * 8) }
+
+share fn pushLowerCleanup(kind: i64, nodeOrRef: i64, capRef: i64) {
+    ensureLowerAfterCap(lowerAfterCount)
+    let idx: i64 = lowerAfterCount
+    set64(lowerAfterKinds + idx * 8, kind)
+    set64(lowerAfterNodes + idx * 8, nodeOrRef)
+    set64(lowerAfterCaps + idx * 8, capRef)
+    set64(lowerAfterDepths + idx * 8, lowerScopeDepth)
+    lowerAfterCount += 1
+}
+
+fn lowerCleanupBody(node: CstNode) {
+    if cstKind(lowerCurTree, node) == NodeBlock { lowerBlock(lowerCurTree, node) }
+    else { lowerStmt(lowerCurTree, node) }
+}
+
+share fn emitCleanupsDownTo(baseIdx: i64, isFailExit: bool) {
+    mut i: i64 = lowerAfterCount - 1
+    while i >= baseIdx {
+        let kind: i64      = get64(lowerAfterKinds + i * 8)
+        let target: i64    = get64(lowerAfterNodes + i * 8)
+        let capRef: SsaRef = get64(lowerAfterCaps + i * 8)
+
+        if kind == CleanupAfter {
+            lowerCleanupBody(target)
+        } else if kind == CleanupAfterFail and isFailExit {
+            lowerCleanupBody(target)
+        } else if kind == CleanupExtent or kind == CleanupSecretExtent {
+            let extPtr: SsaRef = emitLoad64(target)
+            if kind == CleanupSecretExtent {
+                let basePtr: SsaRef = emitLoad64Typed(extPtr, TyI64, SecFlagVolatile)
+                emitIr(OpWipe, SecFlagVolatile, TyVoid, basePtr, capRef, RefNone, 0)
+            }
+            if lowerFnExtentFree >= 0 {
+                let args: Ptr = mem_alloc(8)
+                set64(args, extPtr)
+                emitCall(lowerFnExtentFree, TyI64, SecFlagVolatile, pushIrArgs(args, 1), 1)
+            }
+        } else if kind == CleanupSpawnJoin {
+            emitSpawnJoinLoop(target, capRef)
+        }
+        i -= 1
+    }
+}
+
+share fn secFlagsFromType(ty: TypeId) -> i64 {
+    mut sec: i64 = SecFlagNone
+    if isSecretType(ty) { sec |= SecFlagSecret }
+    if isTaintType(ty) { sec |= SecFlagTaint }
+    return sec
+}
+
+share fn lowerTypedLoad(addr: SsaRef, ty: TypeId, sec: i64, slotSize: i64) -> SsaRef {
+    let base: TypeId = stripSecType(ty)
+    let isSigned: bool = typeKind(base) == KindInt and typeP2(base) != 0
+    if slotSize == 1 {
+        let raw: SsaRef = emitIr(OpLoad8, sec, ty, addr, RefNone, RefNone, 0)
+        if isSigned {
+            return emitBinop(OpAShr, sec, ty, emitBinop(OpShl, sec, ty, raw, emitConstI64(56)), emitConstI64(56))
+        }
+        return raw
+    }
+    if slotSize == 4 {
+        let raw: SsaRef = emitIr(OpLoad32, sec, ty, addr, RefNone, RefNone, 0)
+        if isSigned {
+            return emitBinop(OpAShr, sec, ty, emitBinop(OpShl, sec, ty, raw, emitConstI64(32)), emitConstI64(32))
+        }
+        return raw
+    }
+    return emitLoad64Typed(addr, ty, sec)
+}
+
+share fn lowerTypedStore(addr: SsaRef, val: SsaRef, sec: i64, slotSize: i64) -> SsaRef {
+    if slotSize == 1 { return emitIr(OpStore8, sec, TyVoid, addr, val, RefNone, 0) }
+    if slotSize == 4 { return emitIr(OpStore32, sec, TyVoid, addr, val, RefNone, 0) }
+    return emitStore64Sec(addr, val, sec)
+}

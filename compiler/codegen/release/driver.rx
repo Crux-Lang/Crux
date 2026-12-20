@@ -1,0 +1,229 @@
+// Release x86-64 backend driver orchestrating register allocation, prologues, and block emission.
+
+summon ./emit
+summon ./tco
+
+fn relAssignStackSlots(blockStart: BlockId, blockEnd: BlockId, regParams: i64) -> i64 {
+    mut spilledAny: bool = false
+    mut curOff: i64 = relUsedCallee * 8
+    for idx of 0..regParams {
+        if get64(relParamReg + idx * 8) < 0 {
+            curOff += 8
+            set64(relParamOff + idx * 8, curOff)
+            spilledAny = true
+        }
+    }
+    for blk of blockStart..blockEnd {
+        if not blockIsLive(blk) {
+            continue
+        }
+        mut id: InstId = blockHead(blk)
+        while id != 0 {
+            let op: i64 = instOp(id)
+            if get8(relFusedSkip + id) != 0 {
+                set64(relSlotOff + id * 8, 0)
+            } else if op == OpAlloca {
+                if get8(relSlotReg + id) == RelNoReg and get8(relSlotXmm + id) == RelNoReg {
+                    curOff += 8
+                    set64(relSlotOff + id * 8, curOff)
+                    mut size: i64 = (instImm(id) + 7) & (-8)
+                    if size < 8 {
+                        size = 8
+                    }
+                    curOff += size
+                    spilledAny = true
+                }
+            } else if relInstReg(id) < 0 and relInstXmm(id) < 0 and op != OpNop and op != OpIConst and
+                      not (op == OpFConst and relRefXmm(makeInstRef(id)) >= 2) and
+                      not isTermOp(op) and op != OpStore64 and op != OpStore32 and
+                      op != OpStore8 and op != OpWipe {
+                curOff += 8
+                set64(relSlotOff + id * 8, curOff)
+                spilledAny = true
+            }
+            id = instNext(id)
+        }
+    }
+    if not spilledAny and not relCurSecret {
+        return 0
+    }
+    return (curOff + 15) & (-16)
+}
+
+fn relNextLiveBlock(afterBlk: BlockId, blockEnd: BlockId) -> BlockId {
+    mut scan: BlockId = afterBlk + 1
+    while scan < blockEnd {
+        if blockIsLive(scan) {
+            return scan
+        }
+        scan += 1
+    }
+    return -1
+}
+
+fn relEmitLiveBlocks(blockStart: BlockId, blockEnd: BlockId, prologueOff: i64) {
+    let w64Base: i64 = mcW64Cnt
+    mut liveIdx: i64 = 0
+    for blk of blockStart..blockEnd {
+        if blockIsLive(blk) {
+            set32(relBlkW64Id + blk * 4, w64Base + liveIdx)
+            liveIdx += 1
+        } else {
+            set32(relBlkW64Id + blk * 4, W64NoSucc)
+        }
+    }
+    for blk of blockStart..blockEnd {
+        if not blockIsLive(blk) {
+            continue
+        }
+        let nextLive: BlockId = relNextLiveBlock(blk, blockEnd)
+        mut blkStartOff: i64 = mcLen
+        if blk == blockStart {
+            blkStartOff = prologueOff
+        }
+        set64(relBlkOffs + blk * 8, mcLen)
+
+        mut id: InstId = blockHead(blk)
+        while id != 0 {
+            if relEmitInst(id, nextLive) {
+                break
+            }
+            id = instNext(id)
+        }
+        if mcLen == blkStartOff {
+            x64Nop()
+        }
+
+        let s0: BlockId = blockSucc0(blk)
+        let s1: BlockId = blockSucc1(blk)
+        mut ws0: i64 = W64NoSucc
+        if s0 >= blockStart and s0 < blockEnd {
+            ws0 = get32(relBlkW64Id + s0 * 4)
+        }
+        mut ws1: i64 = W64NoSucc
+        if s1 >= blockStart and s1 < blockEnd {
+            ws1 = get32(relBlkW64Id + s1 * 4)
+        }
+        mcPushW64Block(blkStartOff, mcLen - blkStartOff, ws0 == W64NoSucc and ws1 == W64NoSucc, ws0, ws1)
+    }
+}
+
+fn relPatchJumps() {
+    for idx of 0..relJumpCount {
+        let patchOff: i64 = get64(relJumpOff + idx * 8)
+        let targetOff: i64 = get64(relBlkOffs + get64(relJumpTgt + idx * 8) * 8)
+        mcPatch4(patchOff, targetOff - (patchOff + 4))
+    }
+}
+
+// Compile one function with register allocation, minimal prologue, and block emission.
+fn relCompileFn(fnId: FnId) {
+    let blockStart: BlockId = irFnBlockStart(fnId)
+    let blockEnd: BlockId = blockStart + irFnBlockCount(fnId)
+    let paramCount: i64 = irFnParamCount(fnId)
+    mut regParams: i64 = paramCount
+    if regParams > 6 {
+        regParams = 6
+    }
+
+    relCurSecret = irFnIsSecret(fnId)
+    if relCurSecret {
+        relSecWipedFns += 1
+    }
+    if relTryEmitAccTco(fnId) {
+        let off: i64 = get64(mcFnOffs + fnId * 8)
+        mcSetFnLen(fnId, mcLen - off)
+        return
+    }
+
+    relAllocRegsFn(fnId)
+    let frameSize: i64 = relAssignStackSlots(blockStart, blockEnd, regParams)
+    relCurFrame = frameSize
+    relUseRbp = frameSize > 0 or relCurSecret or paramCount > 6
+    relNeedPad = (not relUseRbp) and
+                 ((relUsedCallee > 0 and (relUsedCallee & 1) == 0) or
+                  (relUsedCallee == 0 and relFnHasCalls))
+    setIrFnFrame(fnId, frameSize)
+
+    mcSetFnOff(fnId, mcLen)
+    relJumpCount = 0
+    let prologueOff: i64 = mcLen
+    x64Endbr64()
+
+    if relUseRbp {
+        x64Push(X64Rbp)
+        x64MovRr(X64Rbp, X64Rsp)
+        if frameSize > 0 {
+            x64SubRspProbed(frameSize)
+        }
+        for idx of 0..relUsedCallee {
+            x64Store64Rbp(-((idx + 1) * 8), get64(relCalleeRegs + idx * 8))
+        }
+    } else {
+        for idx of 0..relUsedCallee {
+            x64Push(get64(relCalleeRegs + idx * 8))
+        }
+        if relNeedPad {
+            x64SubRspImm32(8)
+        }
+    }
+
+    for idx of 0..relFConstCount {
+        x64MovRi64(X64Rax, get64(relFConstBits + idx * 8))
+        x64MovqXmmR(get64(relFConstXmm + idx * 8), X64Rax)
+    }
+
+    relTcoLoopOff = mcLen
+    for idx of 0..regParams {
+        let paramReg: RegId = get64(relParamReg + idx * 8)
+        let abiReg: RegId = relArgReg(idx)
+        if paramReg >= 0 {
+            if paramReg != abiReg {
+                x64MovRr(paramReg, abiReg)
+            }
+        } else {
+            let paramOff: i64 = get64(relParamOff + idx * 8)
+            if paramOff > 0 {
+                x64Store64Rbp(-paramOff, abiReg)
+            }
+        }
+    }
+
+    relEmitLiveBlocks(blockStart, blockEnd, prologueOff)
+    relPatchJumps()
+    mcSetFnLen(fnId, mcLen - prologueOff)
+}
+
+share fn compileReleaseX64Module() -> bool {
+    relInitTables()
+    mcReset()
+    relSecWipedFns = 0
+    relStatRegHits = 0
+    relStatImmFold = 0
+    relStatFallthru = 0
+    relStatIcfSkip = 0
+    relStatGcSkip = 0
+    relStatTcoJmps = 0
+    relStatMagicDiv = 0
+    if irEntryFn < 0 {
+        return false
+    }
+    relEmitStart(irEntryFn)
+    for fnId of 0..irFnCount {
+        if not icfFnIsLive(fnId) {
+            mcSetFnOff(fnId, 0)
+            mcSetFnLen(fnId, 0)
+            relStatGcSkip += 1
+            continue
+        }
+        let canon: FnId = icfCanonOf(fnId)
+        if canon != fnId and canon >= 0 and canon < fnId {
+            mcSetFnOff(fnId, get64(mcFnOffs + canon * 8))
+            mcSetFnLen(fnId, get64(mcFnLens + canon * 8))
+            relStatIcfSkip += 1
+            continue
+        }
+        relCompileFn(fnId)
+    }
+    return true
+}

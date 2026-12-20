@@ -1,0 +1,182 @@
+// Global string interner with open-addressed hash table and geometric growth.
+//
+// Invariant: String bytes are copied into immutable slab chunks allocated in
+// `root_ext_desc`. When a chunk fills up, a new chunk is allocated so existing
+// `internPtr(id)` pointers remain valid forever without relocation.
+
+summon bootstrap/core/map
+summon core/types
+
+const InitInternCap: i64 = 16384
+const InitHashCap: i64   = 32768
+const InitSlabCap: i64   = 524288
+
+share const IdEmpty: InternId  = 0
+share const IdEnsure: InternId = 1
+share const IdCap: InternId    = 2
+share const IdSome: InternId   = 3
+share const IdMain: InternId   = 4
+share const IdIo: InternId     = 5
+share const IdFs: InternId     = 6
+share const IdNet: InternId    = 7
+share const IdClock: InternId  = 8
+share const IdRaw: InternId    = 9
+share const IdI64: InternId    = 10
+share const IdU64: InternId    = 11
+share const IdF64: InternId    = 12
+share const IdF32: InternId    = 13
+share const IdBool: InternId   = 14
+share const IdStr: InternId    = 15
+share const IdVoid: InternId   = 16
+share const IdWild: InternId   = 17
+
+mut slab: Ptr     = 0
+mut slabPos: i64  = 0
+mut slabCap: i64  = 0
+mut ptrs: Ptr     = 0
+mut lens: Ptr     = 0
+mut idCap: i64    = 0
+mut table: Ptr    = 0
+mut hashCap: i64  = 0
+mut count: i64    = 0
+mut ready: bool   = false
+
+fn allocInternSlab(minBytes: i64) {
+    let prevExt: Extent = if root_ext_desc != 0 { extent_push_active(root_ext_desc) } else { 0 }
+    mut nextCap: i64 = if slabCap > 0 { slabCap } else { InitSlabCap }
+    while nextCap < minBytes { nextCap = nextCap * 2 }
+    slab    = mem_alloc(nextCap)
+    slabPos = 0
+    slabCap = nextCap
+    if prevExt != 0 { extent_pop_active(prevExt) }
+}
+
+fn growInternTable() {
+    let prevExt: Extent = if root_ext_desc != 0 { extent_push_active(root_ext_desc) } else { 0 }
+    let nextCap: i64 = hashCap * 2
+    let nextTab: Ptr = mem_alloc(nextCap * 8)
+    mem_zero(nextTab, nextCap * 8)
+    let mask: i64 = nextCap - 1
+    for id of 0..count {
+        let p: Ptr = get64(ptrs + id * 8)
+        let n: ByteLen = get64(lens + id * 8)
+        mut slot: i64 = hash_bytes_fixed(p, n) & mask
+        while get64(nextTab + slot * 8) != 0 {
+            slot = (slot + 1) & mask
+        }
+        set64(nextTab + slot * 8, id + 1)
+    }
+    table   = nextTab
+    hashCap = nextCap
+    if prevExt != 0 { extent_pop_active(prevExt) }
+}
+
+fn ensureInternIdCap(needed: i64) {
+    if ptrs != 0 and needed < idCap { return }
+    let prevExt: Extent = if root_ext_desc != 0 { extent_push_active(root_ext_desc) } else { 0 }
+    mut nextCap: i64 = if idCap > 0 { idCap } else { InitInternCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    let nextPtrs: Ptr = mem_alloc(nextCap * 8)
+    let nextLens: Ptr = mem_alloc(nextCap * 8)
+    if ptrs != 0 and count > 0 {
+        mem_copy(nextPtrs, ptrs, count * 8)
+        mem_copy(nextLens, lens, count * 8)
+    }
+    ptrs  = nextPtrs
+    lens  = nextLens
+    idCap = nextCap
+    if prevExt != 0 { extent_pop_active(prevExt) }
+}
+
+share fn resetIntern() {
+    let prevExt: Extent = if root_ext_desc != 0 { extent_push_active(root_ext_desc) } else { 0 }
+    slabCap = InitSlabCap
+    slab    = mem_alloc(slabCap)
+    slabPos = 0
+    idCap   = InitInternCap
+    ptrs    = mem_alloc(idCap * 8)
+    lens    = mem_alloc(idCap * 8)
+    hashCap = InitHashCap
+    table   = mem_alloc(hashCap * 8)
+    mem_zero(table, hashCap * 8)
+    count = 0
+    ready = true
+    if prevExt != 0 { extent_pop_active(prevExt) }
+
+    internSlice("", 0)
+    internSlice("ensure", 6)
+    internSlice("cap", 3)
+    internSlice("some", 4)
+    internSlice("main", 4)
+    internSlice("io", 2)
+    internSlice("fs", 2)
+    internSlice("net", 3)
+    internSlice("clock", 5)
+    internSlice("raw", 3)
+    internSlice("i64", 3)
+    internSlice("u64", 3)
+    internSlice("f64", 3)
+    internSlice("f32", 3)
+    internSlice("bool", 4)
+    internSlice("str", 3)
+    internSlice("void", 4)
+    internSlice("_", 1)
+}
+
+share fn ensureIntern() {
+    if not ready { resetIntern() }
+}
+
+share fn internSlice(ptr: Ptr, len: ByteLen) -> InternId {
+    if not ready { resetIntern() }
+    let size: ByteLen = if len < 0 { 0 } else { len }
+    if count * 2 >= hashCap { growInternTable() }
+    let mask: i64 = hashCap - 1
+    mut slot: i64 = hash_bytes_fixed(ptr, size) & mask
+
+    for probe of 0..hashCap {
+        let entry: i64 = get64(table + slot * 8)
+        if entry == 0 {
+            ensureInternIdCap(count)
+            if slabPos + size + 1 > slabCap { allocInternSlab(size + 1) }
+            let id: InternId = count
+            count += 1
+            let dst: Ptr = slab + slabPos
+            if size > 0 and ptr != 0 { mem_copy(dst, ptr, size) }
+            set8(dst + size, 0)
+            slabPos += size + 1
+            set64(ptrs + id * 8, dst)
+            set64(lens + id * 8, size)
+            set64(table + slot * 8, id + 1)
+            return id
+        }
+        let id: InternId = entry - 1
+        if get64(lens + id * 8) == size and (size == 0 or mem_eq(get64(ptrs + id * 8), ptr, size)) {
+            return id
+        }
+        slot = (slot + 1) & mask
+    }
+    return IdEmpty
+}
+
+share fn internStr(text: Ptr) -> InternId {
+    if text == 0 { return IdEmpty }
+    return internSlice(text, str_len(text))
+}
+
+share fn internPtr(id: InternId) -> Ptr {
+    if not ready or id < 0 or id >= count { return "" }
+    return get64(ptrs + id * 8)
+}
+
+share fn internLen(id: InternId) -> ByteLen {
+    if not ready or id < 0 or id >= count { return 0 }
+    return get64(lens + id * 8)
+}
+
+share fn internEq(id: InternId, text: Ptr) -> bool {
+    let len: ByteLen = str_len(text)
+    if internLen(id) != len { return false }
+    if len == 0 { return true }
+    return mem_eq(internPtr(id), text, len)
+}

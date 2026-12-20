@@ -1,0 +1,234 @@
+// Portable ISO C99 transpiler driver with 0..1024-bit runtime
+
+summon ./runtime
+summon ./expr
+
+const C99OutCap: i64   = 4194304
+const C99ErrInit: i64  = 22
+const C99ErrMain: i64  = 30
+const C99ErrWrite: i64 = 73
+const C99FileMode: i64 = 420
+
+fn c99CollectGlobal(node: i64, box: i64) -> i64 {
+    let rec: i64 = emitGlobs + emitGlobCount * GlobRecSize
+    let ty: i64 = astGet(node, AstType)
+    set64(rec + GlobName, astGet(node, AstName))
+    set64(rec + GlobLen, astGet(node, AstNameLen))
+    set64(rec + GlobType, ty)
+    if astGet(node, AstExtra) != 0 {
+        if not evalConstInit(astGet(node, AstA), ty, box) { return C99ErrInit }
+        set64(rec + GlobBssOff, get64(box))
+        set64(rec + GlobFlags, 1)
+        let off: i64 = if typeWide(ty) { addRoRaw(box, 128) } else { 0 }
+        set64(rec + GlobRoOff, off)
+    } else {
+        set64(rec + GlobBssOff, 0)
+        set64(rec + GlobFlags, 0)
+        set64(rec + GlobRoOff, 0)
+    }
+    emitGlobCount += 1
+    return 0
+}
+
+fn c99CollectFn(node: i64) -> i64 {
+    let rec: i64 = emitFns + emitFnCount * FnRecSize
+    set64(rec + FnRecName, astGet(node, AstName))
+    set64(rec + FnRecLen, astGet(node, AstNameLen))
+    set64(rec + FnRecOff, 0)
+    set64(rec + FnRecParams, astGet(node, AstExtra))
+    set64(rec + FnRecRet, astGet(node, AstType))
+    set64(rec + FnRecParamNode, astGet(node, AstB))
+    emitFnCount += 1
+    return 0
+}
+
+fn c99CollectDecls(prog: i64) -> i64 {
+    let box: i64 = mem_alloc(128)
+    mut cur: i64 = prog
+    while cur != 0 {
+        when astGet(cur, AstKind) {
+            Ast.Global => {
+                let rc: i64 = c99CollectGlobal(cur, box)
+                if rc != 0 { return rc }
+            }
+            Ast.Fn => { c99CollectFn(cur) }
+            _ => {}
+        }
+        cur = astGet(cur, AstNext)
+    }
+    return 0
+}
+
+fn c99EmitFnSig(node: i64) -> i64 {
+    c99Str(if typeWide(astGet(node, AstType)) { "static rt_u1024 " } else { "static int64_t " })
+    c99Ident(astGet(node, AstName), astGet(node, AstNameLen))
+    c99Str("(")
+
+    mut param: i64 = astGet(node, AstB)
+    if param == 0 {
+        c99Str("void")
+    } else {
+        mut first: bool = true
+        while param != 0 {
+            if not first { c99Str(", ") }
+            c99Str(if typeWide(astGet(param, AstType)) { "rt_u1024 " } else { "int64_t " })
+            c99Ident(astGet(param, AstName), astGet(param, AstNameLen))
+            first = false
+            param = astGet(param, AstNext)
+        }
+    }
+    return c99Str(")")
+}
+
+fn c99EmitGlobals() -> i64 {
+    for i of 0..emitGlobCount {
+        let rec: i64 = emitGlobs + i * GlobRecSize
+        let ty: i64 = get64(rec + GlobType)
+        let imm: bool = get64(rec + GlobFlags) != 0
+        c99Str(if imm { "static RT_U const " } else { "static RT_U " })
+        c99Str(if typeWide(ty) { "rt_u1024 " } else { "int64_t " })
+        c99Ident(get64(rec + GlobName), get64(rec + GlobLen))
+
+        if imm {
+            c99Str(" = ")
+            if typeWide(ty) {
+                c99LimbsLit(emitRo + get64(rec + GlobRoOff))
+            } else {
+                c99I64Lit(get64(rec + GlobBssOff))
+            }
+        } else if typeWide(ty) {
+            c99Str(" = ")
+            c99Lbrace()
+            c99Lbrace()
+            c99Str("0ULL")
+            c99Rbrace()
+            c99Rbrace()
+        } else {
+            c99Str(" = 0LL")
+        }
+        c99Line(";")
+    }
+    return c99Nl()
+}
+
+fn c99EmitProtos(prog: i64) -> i64 {
+    mut cur: i64 = prog
+    while cur != 0 {
+        if astGet(cur, AstKind) == Ast.Fn {
+            c99EmitFnSig(cur)
+            c99Line(";")
+        }
+        cur = astGet(cur, AstNext)
+    }
+    return c99Nl()
+}
+
+fn c99EmitInitGlobals(prog: i64) -> i64 {
+    c99Str("static void rt_init_globals(void) ")
+    c99Lbrace()
+    c99Nl()
+    mut cur: i64 = prog
+    while cur != 0 {
+        if astGet(cur, AstKind) == Ast.Global and astGet(cur, AstExtra) == 0 {
+            c99Indent(1)
+            c99Ident(astGet(cur, AstName), astGet(cur, AstNameLen))
+            c99Str(" = ")
+            c99ExprAs(astGet(cur, AstA), astGet(cur, AstType))
+            c99Line(";")
+        }
+        cur = astGet(cur, AstNext)
+    }
+    c99Rbrace()
+    c99Nl()
+    return c99Nl()
+}
+
+fn c99EmitFnDef(node: i64) -> i64 {
+    emitLocCount = 0
+    emitRetType = astGet(node, AstType)
+    c99EmitFnSig(node)
+    c99Str(" ")
+    c99Lbrace()
+    c99Nl()
+
+    mut param: i64 = astGet(node, AstB)
+    while param != 0 {
+        let slot: i64 = emitLocs + emitLocCount * LocRecSize
+        set64(slot + LocName, astGet(param, AstName))
+        set64(slot + LocLen, astGet(param, AstNameLen))
+        set64(slot + LocOff, 0)
+        set64(slot + LocFlags, 0)
+        set64(slot + LocType, astGet(param, AstType))
+        emitLocCount += 1
+
+        c99Indent(1)
+        c99Str("(void)")
+        c99Ident(astGet(param, AstName), astGet(param, AstNameLen))
+        c99Line(";")
+        param = astGet(param, AstNext)
+    }
+
+    c99Stmt(astGet(node, AstA), 1)
+    c99Indent(1)
+    c99Line(if typeWide(emitRetType) { "return rt_w_from64(0LL, 0);" } else { "return 0LL;" })
+    c99Rbrace()
+    c99Nl()
+    return c99Nl()
+}
+
+fn c99EmitFns(prog: i64) -> i64 {
+    mut cur: i64 = prog
+    while cur != 0 and c99Err == 0 {
+        if astGet(cur, AstKind) == Ast.Fn { c99EmitFnDef(cur) }
+        cur = astGet(cur, AstNext)
+    }
+    return 0
+}
+
+fn c99EmitEntry(idx: i64) -> i64 {
+    let cnt: i64 = get64(emitFns + idx * FnRecSize + FnRecParams)
+    c99Str("int main(int argc, char **argv) ")
+    c99Lbrace()
+    c99Nl()
+    c99Line("    (void)argc; (void)argv;")
+    c99Line("    rt_init_globals();")
+    if cnt == 2 {
+        c99Line("    int64_t rc = cx_main((int64_t)argc, (int64_t)(intptr_t)argv);")
+    } else {
+        c99Str("    int64_t rc = cx_main(")
+        for i of 0..cnt {
+            if i > 0 { c99Str(", ") }
+            c99Str("0LL")
+        }
+        c99Line(");")
+    }
+    c99Line("    return (int)(rc & 255LL);")
+    c99Rbrace()
+    return c99Nl()
+}
+
+share fn emitC99(outPath: i64, prog: i64) -> i64 {
+    emitInit()
+    c99Cap = C99OutCap
+    c99Buf = mem_alloc(c99Cap)
+    c99Len = 0
+    c99Err = 0
+    c99Uid = 0
+
+    let rc: i64 = c99CollectDecls(prog)
+    if rc != 0 { return rc }
+
+    let idx: i64 = emitFindFn("main", 4)
+    if idx < 0 { return C99ErrMain }
+
+    c99EmitPreamble()
+    c99EmitGlobals()
+    c99EmitProtos(prog)
+    c99EmitInitGlobals(prog)
+    c99EmitFns(prog)
+    c99EmitEntry(idx)
+
+    if c99Err != 0 { return c99Err }
+    if not write_whole_file(outPath, c99Buf, c99Len, C99FileMode) { return C99ErrWrite }
+    return 0
+}

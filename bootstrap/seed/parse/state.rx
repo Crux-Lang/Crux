@@ -1,0 +1,209 @@
+summon seed/lex/loader
+summon seed/diag/report
+
+// AST node kinds
+share enum Ast {
+    None,
+    Int,
+    Str,
+    Var,
+    Unary,
+    Bin,
+    Call,
+    IfExpr,
+    Let,
+    Assign,
+    Ret,
+    If,
+    While,
+    Break,
+    Cont,
+    Block,
+    ExprStmt,
+    Fn,
+    Global,
+}
+
+// AST node field byte offsets
+share const AstKind: i64     = 0
+share const AstOp: i64       = 8
+share const AstVal: i64      = 16
+share const AstName: i64     = 24
+share const AstNameLen: i64  = 32
+share const AstA: i64        = 40
+share const AstB: i64        = 48
+share const AstC: i64        = 56
+share const AstNext: i64     = 64
+share const AstExtra: i64    = 72
+share const AstBig: i64      = 80
+share const AstType: i64     = 88
+share const AstNodeSize: i64 = 96
+
+// Type encoding constants and qualifier bit flags
+share const TyU0: i64         = 0
+share const TyBool: i64       = 1
+share const TyU64: i64        = 0x00040
+share const TyI64: i64        = 0x10040
+share const TyU128: i64       = 0x00080
+share const TyI128: i64       = 0x10080
+share const TyU256: i64       = 0x00100
+share const TyU512: i64       = 0x00200
+share const TyU1024: i64      = 0x00400
+share const TyI1024: i64      = 0x10400
+share const TyLitPos: i64     = 0x30040
+share const TyLitU64: i64     = 0x20040
+share const TySecretBit: i64  = 0x40000
+share const TyTaintBit: i64   = 0x80000
+share const TyReleaseBit: i64 = 0x1000000
+share const TyBlessBit: i64   = 0x2000000
+
+// AST pool and token cursor state
+share mut astPool: Ptr          = 0
+share mut astSpans: Ptr         = 0
+share mut astCount: i64         = 0
+share mut astCap: i64           = 0
+share mut parsePos: i64         = 0
+share mut parseErr: i64         = 0
+share mut parseWordBits: i64    = 64
+
+// Declaration symbol tables
+share mut parseEnums: Ptr       = 0
+share mut parseEnumCount: i64   = 0
+share mut parseAliases: Ptr     = 0
+share mut parseAliasCount: i64  = 0
+share mut parseConsts: Ptr      = 0
+share mut parseConstCount: i64  = 0
+share mut parseStructs: Ptr     = 0
+share mut parseStructCount: i64 = 0
+share mut parseFields: Ptr      = 0
+share mut parseFieldCount: i64  = 0
+
+// Active scope, cleanup, and hoisting state
+share mut parseAfterBuf: Ptr    = 0
+share mut parseAfterCount: i64  = 0
+share mut parseLoopAfter: Ptr   = 0
+share mut parseLoopDepth: i64   = 0
+share mut parseRetType: i64     = TyI64
+share mut parsePreHead: AstNode = 0
+share mut parsePreTail: AstNode = 0
+share mut parseHoistOk: bool    = false
+share mut parseTmpId: i64       = 0
+share mut parseStrictS0: bool   = false
+share mut parseNeedErr: bool    = false
+
+share fn parseInit(cap: i64) -> i64 {
+    astPool = mem_alloc(cap * AstNodeSize)
+    astSpans = mem_alloc(cap * 8)
+    astCount = 1
+    astCap = cap
+    parsePos = 0
+    parseErr = 0
+    parseEnums = mem_alloc(2048 * 40)
+    parseEnumCount = 0
+    parseAliases = mem_alloc(256 * 24)
+    parseAliasCount = 0
+    parseConsts = mem_alloc(1024 * 32)
+    parseConstCount = 0
+    parseAfterBuf = mem_alloc(64 * 8)
+    parseAfterCount = 0
+    parseLoopAfter = mem_alloc(64 * 8)
+    parseLoopDepth = 0
+    parseRetType = TyI64
+    parsePreHead = 0
+    parsePreTail = 0
+    parseHoistOk = false
+    parseTmpId = 0
+    parseNeedErr = false
+    parseStructs = mem_alloc(256 * 24)
+    parseStructCount = 0
+    parseFields = mem_alloc(1024 * 32)
+    parseFieldCount = 0
+    return 0
+}
+
+share fn findStruct(name: Ptr, len: ByteLen) -> i64 {
+    for i of 0..parseStructCount {
+        let entry: Ptr = parseStructs + i * 24
+        if get64(entry + 8) == len and mem_eq(get64(entry), name, len) { return i }
+    }
+    return -1
+}
+
+share fn curSpan() -> i64 {
+    if lexCount <= 0 { return 0 }
+    mut idx: i64 = parsePos
+    if idx >= lexCount { idx = lexCount - 1 }
+    if idx < 0 { idx = 0 }
+    return lexSpan(idx)
+}
+
+share fn prevSpan() -> i64 {
+    if lexCount <= 0 { return 0 }
+    mut idx: i64 = parsePos - 1
+    if idx >= lexCount { idx = lexCount - 1 }
+    if idx < 0 { idx = 0 }
+    return lexSpan(idx)
+}
+
+share fn parseFail(code: Ptr, exit: i64, span: i64, spanLen: i64, msg: Ptr, hint: Ptr, sym: Ptr, symLen: ByteLen) -> i64 {
+    if parseErr == 0 {
+        parseErr = exit
+        addDiag(code, exit, span, spanLen, msg, hint, sym, symLen)
+    }
+    return 0
+}
+
+share fn astNew(kind: i64) -> AstNode {
+    if astCount >= astCap {
+        parseFail("E-CAP-001", 70, curSpan(), 1, "AST node pool capacity exceeded", 0, 0, 0)
+        return 0
+    }
+    let id: AstNode = astCount
+    astCount += 1
+    let ptr: Ptr = astPool + id * AstNodeSize
+    mem_zero(ptr, AstNodeSize)
+    set64(ptr + AstKind, kind)
+    set64(astSpans + id * 8, curSpan())
+    return id
+}
+
+// AST node field and span accessors
+share fn astGet(id: AstNode, off: i64) -> i64             { return get64(astPool + id * AstNodeSize + off) }
+share fn astSet(id: AstNode, off: i64, val: i64) -> i64   { set64(astPool + id * AstNodeSize + off, val) return 0 }
+share fn astSpan(id: AstNode) -> i64                      { return get64(astSpans + id * 8) }
+share fn astSetSpan(id: AstNode, sp: i64) -> i64          { set64(astSpans + id * 8, sp) return 0 }
+
+share fn peekTok() -> i64 {
+    return lexKind(parsePos)
+}
+
+share fn matchTok(kind: i64) -> bool {
+    if peekTok() == kind {
+        parsePos += 1
+        return true
+    }
+    return false
+}
+
+share fn expectTok(kind: i64) -> i64 {
+    if peekTok() != kind {
+        if parseErr == 0 {
+            parseErr = 20
+            addExpectedDiag(curSpan(), kind, peekTok(), lexText(parsePos), lexLen(parsePos))
+        }
+        return parsePos
+    }
+    let idx: i64 = parsePos
+    parsePos += 1
+    return idx
+}
+
+share fn expectIdent() -> i64 {
+    let kind: i64 = peekTok()
+    if kind == Tok.Id or kind == Tok.From {
+        let idx: i64 = parsePos
+        parsePos += 1
+        return idx
+    }
+    return expectTok(Tok.Id)
+}

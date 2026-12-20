@@ -1,0 +1,181 @@
+summon ./primary
+
+fn binPrec(kind: i64) -> i64 {
+    when kind {
+        Tok.Pipe                       => { return 1 }
+        Tok.Caret                      => { return 2 }
+        Tok.Amp                        => { return 3 }
+        Tok.Shl | Tok.Shr              => { return 4 }
+        Tok.Plus | Tok.Minus           => { return 5 }
+        Tok.Star | Tok.Slash | Tok.Percent => { return 6 }
+        _                              => { return 0 }
+    }
+}
+
+fn isCompareOp(kind: i64) -> bool {
+    return kind == Tok.Eq or kind == Tok.Ne or kind == Tok.Lt or kind == Tok.Le or kind == Tok.Gt or kind == Tok.Ge
+}
+
+fn parseBitExpr(minPrec: i64) -> AstNode {
+    mut lhs: AstNode = parseUnary()
+    while parseErr == 0 {
+        let prec: i64 = binPrec(peekTok())
+        if prec < minPrec { break }
+        let op: i64 = lexKind(parsePos)
+        parsePos += 1
+        let rhs: AstNode = parseBitExpr(prec + 1)
+        lhs = foldBin(op, lhs, rhs)
+    }
+    return lhs
+}
+
+fn parseCmpExpr() -> AstNode {
+    mut lhs: AstNode = parseBitExpr(1)
+    if parseErr == 0 and isCompareOp(peekTok()) {
+        let op: i64 = lexKind(parsePos)
+        parsePos += 1
+        let rhs: AstNode = parseBitExpr(1)
+        lhs = foldBin(op, lhs, rhs)
+        if parseErr == 0 and isCompareOp(peekTok()) {
+            parseFail("E-SYN-004", 23, curSpan(), 2, "chained comparison is not allowed", "write 'a < b and b < c' instead", 0, 0)
+            return 0
+        }
+    }
+    return lhs
+}
+
+fn parseNotExpr() -> AstNode {
+    if matchTok(Tok.Not) { return makeUnary(Tok.Not, parseNotExpr()) }
+    return parseCmpExpr()
+}
+
+fn parseAndExpr() -> AstNode {
+    mut lhs: AstNode = parseNotExpr()
+    while parseErr == 0 and matchTok(Tok.And) {
+        let saved: bool = parseHoistOk
+        parseHoistOk = false
+        let rhs: AstNode = parseNotExpr()
+        parseHoistOk = saved
+        lhs = foldBin(Tok.And, lhs, rhs)
+    }
+    return lhs
+}
+
+fn parseOrExpr() -> AstNode {
+    mut lhs: AstNode = parseAndExpr()
+    while parseErr == 0 and matchTok(Tok.Or) {
+        let saved: bool = parseHoistOk
+        parseHoistOk = false
+        let rhs: AstNode = parseAndExpr()
+        parseHoistOk = saved
+        lhs = foldBin(Tok.Or, lhs, rhs)
+    }
+    return lhs
+}
+
+fn parsePipeExpr() -> AstNode {
+    mut lhs: AstNode = parseOrExpr()
+    while parseErr == 0 and matchTok(Tok.PipeGt) {
+        let fid: i64 = expectTok(Tok.Id)
+        expectTok(Tok.LParen)
+        mut head: AstNode = lhs
+        mut tail: AstNode = lhs
+        mut count: i64 = 1
+        astSet(lhs, AstNext, 0)
+        if not matchTok(Tok.RParen) {
+            while parseErr == 0 {
+                let arg: AstNode = parseExpr()
+                astSet(tail, AstNext, arg)
+                tail = arg
+                count += 1
+                if matchTok(Tok.Comma) {
+                    if matchTok(Tok.RParen) { break }
+                    continue
+                }
+                expectTok(Tok.RParen)
+                break
+            }
+        }
+        let call: AstNode = astNew(Ast.Call)
+        astSet(call, AstName, lexText(fid))
+        astSet(call, AstNameLen, lexLen(fid))
+        astSet(call, AstA, head)
+        astSet(call, AstExtra, count)
+        lhs = call
+    }
+    return lhs
+}
+
+// Desugar 'lhs ?? rhs' using inline select or hoisted temp
+fn desugarCoalesce(lhs: AstNode, rhs: AstNode) -> AstNode {
+    let kind: i64 = astGet(lhs, AstKind)
+    if kind == Ast.Var or kind == Ast.Int {
+        let cond: AstNode = makeBin(Tok.Ne, cloneNode(lhs), makeInt(0))
+        let sel: AstNode = astNew(Ast.IfExpr)
+        astSet(sel, AstA, cond)
+        astSet(sel, AstB, lhs)
+        astSet(sel, AstC, rhs)
+        return sel
+    }
+    if not parseHoistOk {
+        parseFail("E-SYN-006", 25, curSpan(), 2, "'??' on expression with side effects inside short-circuit operand", "bind the left-hand side to a local variable first", 0, 0)
+        return 0
+    }
+    let tmp: Ptr = freshTempName()
+    let tlen: ByteLen = freshLen
+    emitPre(makeLetMut(tmp, tlen, TyI64, lhs, 1))
+    let cond: AstNode = makeBin(Tok.Eq, makeVar(tmp, tlen), makeInt(0))
+    emitPre(makeIf(cond, makeBlock(makeAssign(tmp, tlen, rhs)), 0))
+    return makeVar(tmp, tlen)
+}
+
+fn parseCoalesceExpr() -> AstNode {
+    mut lhs: AstNode = parsePipeExpr()
+    while parseErr == 0 and matchTok(Tok.Coalesce) {
+        let saved: bool = parseHoistOk
+        parseHoistOk = false
+        let rhs: AstNode = parsePipeExpr()
+        parseHoistOk = saved
+        lhs = desugarCoalesce(lhs, rhs)
+    }
+    return lhs
+}
+
+// Desugar 'lhs catch fallback' using hoisted error flag check
+fn desugarCatch(lhs: AstNode, fb: AstNode) -> AstNode {
+    if not parseHoistOk {
+        parseFail("E-SYN-006", 25, curSpan(), 5, "'catch' cannot appear inside short-circuit or branch expression", "bind the call with 'let x = f() catch fb' first", 0, 0)
+        return 0
+    }
+    let tmp: Ptr = freshTempName()
+    let tlen: ByteLen = freshLen
+    emitPre(makeAssign("__crux_err_flag", 15, makeInt(0)))
+    emitPre(makeAssign("__crux_err_code", 15, makeInt(0)))
+    emitPre(makeLetMut(tmp, tlen, TyI64, lhs, 1))
+
+    let cond: AstNode = makeBin(Tok.Ne, makeVar("__crux_err_flag", 15), makeInt(0))
+    let clrFlag: AstNode = makeAssign("__crux_err_flag", 15, makeInt(0))
+    let clrCode: AstNode = makeAssign("__crux_err_code", 15, makeInt(0))
+    let setFb: AstNode = makeAssign(tmp, tlen, fb)
+    astSet(clrFlag, AstNext, clrCode)
+    astSet(clrCode, AstNext, setFb)
+    emitPre(makeIf(cond, makeBlock(clrFlag), 0))
+    return makeVar(tmp, tlen)
+}
+
+share fn parseExpr() -> AstNode {
+    mut lhs: AstNode = parseCoalesceExpr()
+    while parseErr == 0 and matchTok(Tok.Catch) {
+        if parseStrictS0 {
+            parseFail("E-SYN-002", 21, curSpan(), 5, "'catch' is not allowed in strict S0 target", 0, 0, 0)
+            return 0
+        }
+        parseNeedErr = true
+        let saved: bool = parseHoistOk
+        parseHoistOk = false
+        let fb: AstNode = parseCoalesceExpr()
+        parseHoistOk = saved
+        lhs = desugarCatch(lhs, fb)
+    }
+    return lhs
+}

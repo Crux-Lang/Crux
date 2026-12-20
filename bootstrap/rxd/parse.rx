@@ -1,0 +1,153 @@
+summon ./number
+
+// Enforce maximum nesting depth and record peak
+fn trackDepth(depth: i64) -> bool {
+    if depth > RxdMaxDepth {
+        rxdErr = RxdErrDepth
+        return false
+    }
+    if depth > rxdPeakDepth { rxdPeakDepth = depth }
+    return true
+}
+
+fn hasBlobPrefix(tag: Ptr) -> bool {
+    if rxdPos + 4 > rxdLen { return false }
+    return mem_eq(rxdSrc + rxdPos, tag, 3) and get8(rxdSrc + rxdPos + 3) == '"'
+}
+
+fn parseKeyword() -> i64 {
+    let start: i64 = rxdPos
+    while rxdPos < rxdLen and isIdCont(get8(rxdSrc + rxdPos)) { rxdPos += 1 }
+    let len: i64 = rxdPos - start
+    if word_eq(rxdSrc, start, len, "true")  { return rxdMakeLeaf(RxdKind.Bool, 1, 0) }
+    if word_eq(rxdSrc, start, len, "false") { return rxdMakeLeaf(RxdKind.Bool, 0, 0) }
+    if word_eq(rxdSrc, start, len, "none")  { return rxdNewNode(RxdKind.None) }
+    return rxdFail(RxdErrSyntax)
+}
+
+share fn parseValue(depth: i64) -> i64 {
+    if rxdErr != RxdOk or not trackDepth(depth) { return 0 }
+    skipSpaces()
+    if rxdErr != RxdOk or rxdPos >= rxdLen { return rxdFail(RxdErrEof) }
+
+    let ch: i64 = get8(rxdSrc + rxdPos)
+    if ch == '"' { return parseQuotedString() }
+    if ch == '[' { return parseArray(depth + 1) }
+    if ch == '{' { return parseShape(depth + 1, true) }
+    if ch == '-' or (ch >= '0' and ch <= '9') { return parseNumber() }
+    if hasBlobPrefix("hex") { return parseHexBlob() }
+    if hasBlobPrefix("b64") { return parseBase64Blob() }
+    if isIdStart(ch) { return parseKeyword() }
+    return rxdFail(RxdErrSyntax)
+}
+
+fn skipComma() -> i64 {
+    skipSpaces()
+    if rxdPos < rxdLen and get8(rxdSrc + rxdPos) == ',' { rxdPos += 1 }
+    return 0
+}
+
+share fn parseArray(depth: i64) -> i64 {
+    if not trackDepth(depth) { return 0 }
+    rxdPos += 1
+
+    let arr: i64 = rxdNewNode(RxdKind.Array)
+    if arr == 0 { return 0 }
+    mut head: i64 = 0
+    mut tail: i64 = 0
+    mut count: i64 = 0
+
+    while rxdErr == RxdOk {
+        skipSpaces()
+        if rxdErr != RxdOk { return 0 }
+        if rxdPos >= rxdLen { return rxdFail(RxdErrEof) }
+        if get8(rxdSrc + rxdPos) == ']' {
+            rxdPos += 1
+            break
+        }
+        let item: i64 = parseValue(depth)
+        if rxdErr != RxdOk or item == 0 { return 0 }
+        if head == 0 { head = item } else { set64(rxdNodePtr(tail) + NodeNext, item) }
+        tail = item
+        count += 1
+        skipComma()
+    }
+
+    let ptr: Ptr = rxdNodePtr(arr)
+    set64(ptr + NodeLen, count)
+    set64(ptr + NodeFirst, head)
+    return arr
+}
+
+fn hasDuplicateKey(head: i64, ptr: Ptr, len: i64) -> bool {
+    mut cur: i64 = head
+    while cur != 0 {
+        let nd: Ptr = rxdNodePtr(cur)
+        if get64(nd + NodeKeyLen) == len and mem_eq(get64(nd + NodeKeyPtr), ptr, len) {
+            return true
+        }
+        cur = get64(nd + NodeNext)
+    }
+    return false
+}
+
+fn parseFieldKey(lenBox: Ptr) -> i64 {
+    let start: i64 = rxdPos
+    if not isIdStart(get8(rxdSrc + rxdPos)) {
+        rxdErr = RxdErrSyntax
+        return -1
+    }
+    while rxdPos < rxdLen and isIdCont(get8(rxdSrc + rxdPos)) { rxdPos += 1 }
+    set64(lenBox, rxdPos - start)
+    return start
+}
+
+share fn parseShape(depth: i64, braced: bool) -> i64 {
+    if not trackDepth(depth) { return 0 }
+    if braced { rxdPos += 1 }
+
+    let shape: i64 = rxdNewNode(RxdKind.Shape)
+    if shape == 0 { return 0 }
+    let lenBox: Ptr = mem_alloc(8)
+    mut head: i64 = 0
+    mut tail: i64 = 0
+    mut count: i64 = 0
+
+    while rxdErr == RxdOk {
+        skipSpaces()
+        if rxdErr != RxdOk { return 0 }
+        if rxdPos >= rxdLen {
+            if braced { return rxdFail(RxdErrEof) }
+            break
+        }
+        if braced and get8(rxdSrc + rxdPos) == '}' {
+            rxdPos += 1
+            break
+        }
+
+        let start: i64 = parseFieldKey(lenBox)
+        if start < 0 { return 0 }
+        let klen: i64 = get64(lenBox)
+        if hasDuplicateKey(head, rxdSrc + start, klen) { return rxdFail(RxdErrSyntax) }
+
+        skipSpaces()
+        if rxdErr != RxdOk or rxdPos >= rxdLen { return rxdFail(RxdErrEof) }
+        let sep: i64 = get8(rxdSrc + rxdPos)
+        if sep == ':' or sep == '=' { rxdPos += 1 }
+
+        let val: i64 = parseValue(depth)
+        if rxdErr != RxdOk or val == 0 { return 0 }
+        let vnd: Ptr = rxdNodePtr(val)
+        set64(vnd + NodeKeyPtr, rxdSrc + start)
+        set64(vnd + NodeKeyLen, klen)
+        if head == 0 { head = val } else { set64(rxdNodePtr(tail) + NodeNext, val) }
+        tail = val
+        count += 1
+        skipComma()
+    }
+
+    let ptr: Ptr = rxdNodePtr(shape)
+    set64(ptr + NodeLen, count)
+    set64(ptr + NodeFirst, head)
+    return shape
+}

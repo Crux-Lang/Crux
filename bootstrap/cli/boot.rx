@@ -1,0 +1,322 @@
+summon {
+    ./common
+    core/blake3
+    core/sha256
+    rxd/selfcheck
+    verify {
+        w128/attacks
+        proof
+        ddc
+    }
+    seed/out/rxdb
+}
+
+const DvamTestBytes: ByteLen = 4096
+
+// Run W128 and W64 witness attack gates
+fn checkWitnessGates() -> bool {
+    let w128: i64 = w128Run12Attacks()
+    if w128 != 12 { errRatio("w128 selfcheck", w128, 12) return false }
+    let w64: i64 = w64Run10Attacks()
+    if w64 != 10 { errRatio("w64 selfcheck", w64, 10) return false }
+    return true
+}
+
+fn checkRxdbTamper() -> bool {
+    let key: Ptr = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let unit: Ptr = rxdbBuildUnit(key, 1, 1, "ABCD", 4)
+    let len: ByteLen = rxdOutLen
+    if rxdbVerifyUnit(unit, len) != RxdbOk {
+        errMsg("rxdb unit verify failed")
+        return false
+    }
+    set8(unit + 64, get8(unit + 64) ^ 1)
+    if rxdbVerifyUnit(unit, len) != RxdbErrHash {
+        errMsg("rxdb tamper check failed")
+        return false
+    }
+    return true
+}
+
+fn checkFaultSuite() -> bool {
+    let caught: i64 = runFaultInjections()
+    if caught != 6 { errRatio("fault localization", caught, 6) return false }
+    return true
+}
+
+// Verify BLAKE3-256 and SHA-256 known vectors
+fn checkCryptoKats() -> bool {
+    let hex: Ptr = mem_alloc(Hex64BufLen)
+    blake3_hex("abc", 3, hex)
+    if not str_eq(hex, "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85") {
+        errMsg("blake3-256 test vector mismatch")
+        return false
+    }
+    sha256_hex("abc", 3, hex)
+    if not str_eq(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") {
+        errMsg("sha-256 test vector mismatch")
+        return false
+    }
+    return true
+}
+
+// Verify dual-mapped W^X JIT memory (memfd RW write alias -> sealed RX view).
+fn checkDvamMapping() -> bool {
+    let dvam: Ptr = mem_alloc(24)
+    if not os_dvam_create(DvamTestBytes, dvam) {
+        errMsg("dvam mapping create failed")
+        return false
+    }
+    let rwView: Ptr = get64(dvam + 0)
+    let rxView: Ptr = get64(dvam + 8)
+    let memfd: FileDesc = get64(dvam + 16)
+
+    set8(rwView + 0, 0xB8)
+    set8(rwView + 1, 42)
+    set8(rwView + 2, 0)
+    set8(rwView + 3, 0)
+    set8(rwView + 4, 0)
+    set8(rwView + 5, 0xC3)
+    os_dvam_finish(rwView, memfd, DvamTestBytes)
+
+    let ok: bool = get8(rxView + 0) == 0xB8 and get8(rxView + 1) == 42 and get8(rxView + 5) == 0xC3
+    os_munmap(rxView, DvamTestBytes)
+    if not ok {
+        errMsg("dvam rx view mismatch")
+        return false
+    }
+    return true
+}
+
+share fn runSelfcheck() -> ExitCode {
+    if not checkWitnessGates() { return ExitFail }
+    if not checkRxdbTamper() { return ExitFail }
+    if not checkFaultSuite() { return ExitFail }
+    if not checkCryptoKats() { return ExitFail }
+    if not rxdSelfcheck() {
+        errMsg("rxd manifest selfcheck failed")
+        return ExitFail
+    }
+    if not checkDvamMapping() { return ExitFail }
+    put_str("selfcheck ok\n")
+    return ExitOk
+}
+
+// Read x86-64 BLAKE3 hash from lockfile
+fn readLockHash(lockPath: Ptr) -> Ptr {
+    let src: Ptr = read_whole_file(lockPath)
+    if src == 0 {
+        jsonDiagEmit(false, "boot-fast", ExitIo, "cannot read lockfile", 0)
+        return 0
+    }
+    let plate: RxdPlate = compileRxdText(src, io_last_len)
+    if plate == 0 or verifyPlate(plate, rxdOutLen) != RxdOk {
+        jsonDiagEmit(false, "boot-fast", ExitRxd, "invalid lockfile rxd", 0)
+        return 0
+    }
+    let targets: Ptr = plateFindRoot(plate, "targets")
+    let entry: Ptr = if targets != 0 { plateFindField(plate, targets, "x86_64_linux_none") } else { 0 }
+    let slot: Ptr = if entry != 0 { plateFindField(plate, entry, "blake3_256") } else { 0 }
+    if slot == 0 or slotLen(slot) != 64 {
+        jsonDiagEmit(false, "boot-fast", ExitRxd, "missing target blake3_256 in lockfile", 0)
+        return 0
+    }
+    let out: Ptr = mem_alloc(Hex64BufLen)
+    mem_copy(out, slotPtr(plate, slot), 64)
+    set8(out + 64, 0)
+    return out
+}
+
+fn tryRollback(rollbackPath: Ptr, childArgv: Ptr) -> bool {
+    if rollbackPath == 0 { return false }
+    set64(childArgv + 0, rollbackPath)
+    if verifyFastFdAndExec(rollbackPath, 0, childArgv) == ExitOk {
+        jsonDiagEmit(true, "boot-rollback", ExitOk, rollbackPath, 0)
+        return true
+    }
+    return false
+}
+
+// Fast boot with hash check and optional rollback
+fn runBootFast(argc: i64, argv: Ptr) -> ExitCode {
+    if argc < 5 {
+        put_err("usage: bootstrap boot --mode=fast (<bin> <expected_b3_hex> | --lock=<lock.rxd> <bin> [--rollback=<prev_bin>])\n")
+        return ExitUsage
+    }
+    mut binPath: Ptr = get64(argv + 24)
+    mut expectedHex: Ptr = get64(argv + 32)
+    mut rollbackPath: Ptr = 0
+
+    if str_starts_with(binPath, "--lock=") {
+        let lockPath: Ptr = binPath + 7
+        binPath = get64(argv + 32)
+        if argc >= 6 and str_starts_with(get64(argv + 40), "--rollback=") {
+            rollbackPath = get64(argv + 40) + 11
+        }
+        expectedHex = readLockHash(lockPath)
+        if expectedHex == 0 { return ExitRxd }
+    }
+
+    let childArgv: Ptr = mem_alloc(24)
+    set64(childArgv + 0, binPath)
+    set64(childArgv + 8, "selfcheck")
+    set64(childArgv + 16, 0)
+
+    let rc: ExitCode = verifyFastFdAndExec(binPath, expectedHex, childArgv)
+    if rc < 0 {
+        if tryRollback(rollbackPath, childArgv) { return ExitOk }
+        jsonDiagEmit(false, "boot-fast", rc, "fast fd check failed; fallback to sovereign required", 0)
+        return ExitRxd
+    }
+    jsonDiagEmit(true, "boot-fast", rc, binPath, expectedHex)
+    return rc
+}
+
+// Chain and emit sovereign boot lineage digest
+fn sealBootLineage(manifestHex: Ptr, selfHex: Ptr, fixedHex: Ptr) -> i64 {
+    let l1: Ptr = mem_alloc(Hex64BufLen)
+    let l2: Ptr = mem_alloc(Hex64BufLen)
+    let l3: Ptr = mem_alloc(Hex64BufLen)
+    lineageInitHex(manifestHex, selfHex, l1)
+    lineageStepHex(l1, "C2", fixedHex, l2)
+    lineageStepHex(l2, "C3", fixedHex, l3)
+    jsonDiagEmit(true, "boot-sovereign", ExitOk, "lineage sealed", l3)
+    return 0
+}
+
+fn runBootSovereign(selfExe: Ptr, rootDir: Ptr) -> ExitCode {
+    let c2Tmp: Ptr = makeTempPath("/tmp/crux_c2_")
+    let c3Tmp: Ptr = makeTempPath("/tmp/crux_c3_")
+    if c2Tmp == 0 or c3Tmp == 0 {
+        jsonDiagEmit(false, "boot-sovereign", ExitInternal, "csprng temp path failed", 0)
+        return ExitInternal
+    }
+    after {
+        os_unlink(c2Tmp)
+        os_unlink(c3Tmp)
+    }
+
+    let selfHex: Ptr = mem_alloc(Hex64BufLen)
+    if not blake3_file_hex(selfExe, selfHex) {
+        jsonDiagEmit(false, "boot-sovereign", ExitIo, "cannot hash self executable for lineage", 0)
+        return ExitIo
+    }
+
+    let fixedHex: Ptr = mem_alloc(Hex64BufLen)
+    let rc: i64 = verifySelfhost3gen(selfExe, rootDir, c2Tmp, c3Tmp, fixedHex)
+    if rc != SH_OK {
+        jsonDiagEmit(false, "boot-sovereign", rc, "sovereign selfhost failed", 0)
+        return ExitSelfhost
+    }
+
+    let manifestHex: Ptr = mem_alloc(Hex64BufLen)
+    if not blake3_file_hex(join_path(rootDir, "crux.boot.rxd"), manifestHex) {
+        mem_copy(manifestHex, selfHex, Hex64BufLen)
+    }
+    sealBootLineage(manifestHex, selfHex, fixedHex)
+    return ExitOk
+}
+
+fn buildAndVerifyStage1(selfExe: Ptr, s1Tmp: Ptr, compilerDir: Ptr, outHex: Ptr) -> bool {
+    if spawnBootstrapBuild(selfExe, s1Tmp, compilerDir) != 0 {
+        jsonDiagEmit(false, "boot-stage1", SH_ERR_C2_BUILD, "failed to compile stage-1 compiler", 0)
+        return false
+    }
+    let img: Ptr = read_whole_file(s1Tmp)
+    let len: ByteLen = io_last_len
+    if img == 0 or w128VerifyElfBuf(img, len) != W128_OK or eiaVerifyContainer(img, len) != EIA_OK {
+        jsonDiagEmit(false, "boot-stage1", SH_ERR_W128_C2, "S1 W128/UEIA verification failed", 0)
+        return false
+    }
+    blake3_hex(img, len, outHex)
+    return true
+}
+
+// Chain and emit stage-1 lineage digest
+fn sealStage1Lineage(c2Hex: Ptr, s1Hex: Ptr, fixedHex: Ptr) -> i64 {
+    let l1: Ptr = mem_alloc(Hex64BufLen)
+    let l2: Ptr = mem_alloc(Hex64BufLen)
+    let l3: Ptr = mem_alloc(Hex64BufLen)
+    let l4: Ptr = mem_alloc(Hex64BufLen)
+    lineageInitHex(c2Hex, s1Hex, l1)
+    lineageStepHex(l1, "S1", s1Hex, l2)
+    lineageStepHex(l2, "S2", fixedHex, l3)
+    lineageStepHex(l3, "S3", fixedHex, l4)
+    jsonDiagEmit(true, "boot-stage1", ExitOk, "bootstrap->S1->S2==S3 lineage sealed", l4)
+    return 0
+}
+
+// Run bootstrap -> S1 -> S2 == S3 verification
+fn runBootStage1(selfExe: Ptr, compilerDir: Ptr) -> ExitCode {
+    let s1Tmp: Ptr = makeTempPath("/tmp/crux_s1_")
+    let s2Tmp: Ptr = makeTempPath("/tmp/crux_s2_")
+    let s3Tmp: Ptr = makeTempPath("/tmp/crux_s3_")
+    if s1Tmp == 0 or s2Tmp == 0 or s3Tmp == 0 {
+        jsonDiagEmit(false, "boot-stage1", ExitInternal, "csprng temp path failed", 0)
+        return ExitInternal
+    }
+    after {
+        os_unlink(s1Tmp)
+        os_unlink(s2Tmp)
+        os_unlink(s3Tmp)
+    }
+
+    let c2Hex: Ptr = mem_alloc(Hex64BufLen)
+    if not blake3_file_hex(selfExe, c2Hex) {
+        jsonDiagEmit(false, "boot-stage1", ExitIo, "cannot hash bootstrap executable", 0)
+        return ExitIo
+    }
+
+    let s1Hex: Ptr = mem_alloc(Hex64BufLen)
+    if not buildAndVerifyStage1(selfExe, s1Tmp, compilerDir, s1Hex) {
+        return ExitSelfhost
+    }
+
+    let fixedHex: Ptr = mem_alloc(Hex64BufLen)
+    let rc: i64 = verifySelfhost3gen(s1Tmp, compilerDir, s2Tmp, s3Tmp, fixedHex)
+    if rc != SH_OK {
+        jsonDiagEmit(false, "boot-stage1", rc, "stage-1 S2==S3 fixed point failed", 0)
+        return ExitSelfhost
+    }
+    sealStage1Lineage(c2Hex, s1Hex, fixedHex)
+    return ExitOk
+}
+
+share fn runBoot(selfExe: Ptr, argc: i64, argv: Ptr) -> ExitCode {
+    let mode: Ptr = get64(argv + 16)
+    if str_eq(mode, "--mode=fast") {
+        return runBootFast(argc, argv)
+    }
+    if str_eq(mode, "--mode=sovereign") and argc >= 4 {
+        return runBootSovereign(selfExe, get64(argv + 24))
+    }
+    if str_eq(mode, "--mode=stage1") and argc >= 4 {
+        return runBootStage1(selfExe, get64(argv + 24))
+    }
+    put_err("usage: bootstrap boot --mode=sovereign <root_dir> | --mode=stage1 <compiler_dir> | --mode=fast <bin> <b3_hex>\n")
+    return ExitUsage
+}
+
+share fn runSelfhost(selfExe: Ptr, rootDir: Ptr) -> ExitCode {
+    let c2Tmp: Ptr = makeTempPath("/tmp/crux_sh2_")
+    let c3Tmp: Ptr = makeTempPath("/tmp/crux_sh3_")
+    if c2Tmp == 0 or c3Tmp == 0 {
+        errMsg("failed to allocate temp path")
+        return ExitInternal
+    }
+    after {
+        os_unlink(c2Tmp)
+        os_unlink(c3Tmp)
+    }
+
+    let fixedHex: Ptr = mem_alloc(Hex64BufLen)
+    let rc: i64 = verifySelfhost3gen(selfExe, rootDir, c2Tmp, c3Tmp, fixedHex)
+    if rc != SH_OK {
+        errCode("3-gen self-host failed", rc)
+        return ExitSelfhost
+    }
+    put_str("selfhost ok: ")
+    put_str(fixedHex)
+    put_str("\n")
+    return ExitOk
+}

@@ -1,0 +1,90 @@
+summon core/bytes
+
+// Hygiene and bundle status codes
+share const CleanOk: i64      = 0
+share const ErrUtf8: i64      = 1001
+share const ErrBidi: i64      = 1006
+share const ErrInvisible: i64 = 1007
+share const ErrBadPath: i64   = 1024
+share const ErrBundleIo: i64  = 1025
+share const ErrDupPath: i64   = 1026
+
+fn utf8Len(lead: i64) -> i64 {
+    if (lead & 224) == 192 { return 2 }
+    if (lead & 240) == 224 { return 3 }
+    if (lead & 248) == 240 { return 4 }
+    return 0
+}
+
+fn decodeUtf8(buf: Ptr, pos: i64, len: ByteLen, width: i64) -> i64 {
+    if pos + width > len { return -1 }
+    let lead: i64 = get8(buf + pos)
+    let mask: i64 = when width {
+        2 => 31
+        3 => 15
+        _ => 7
+    }
+    mut point: i64 = lead & mask
+
+    for step of 1..width {
+        let byte: i64 = get8(buf + pos + step)
+        if (byte & 192) != 128 { return -1 }
+        point = (point << 6) | (byte & 63)
+    }
+    if width == 2 and point < 128 { return -1 }
+    if width == 3 and point < 2048 { return -1 }
+    if width == 4 and point < 65536 { return -1 }
+    if (point >= 55296 and point <= 57343) or point > 1114111 { return -1 }
+    return point
+}
+
+fn isBidi(point: i64) -> bool {
+    return (point >= 8234 and point <= 8238) or
+           (point >= 8294 and point <= 8297) or
+           point == 8206 or point == 8207 or point == 1564
+}
+
+fn isInvisible(point: i64) -> bool {
+    return (point >= 8203 and point <= 8205) or
+           point == 8288 or point == 65279 or point == 173
+}
+
+share fn checkHygiene(buf: Ptr, len: ByteLen) -> i64 {
+    mut pos: i64 = 0
+    while pos < len {
+        let lead: i64 = get8(buf + pos)
+        if lead == 0 { return ErrInvisible }
+        if lead < 128 {
+            pos += 1
+            continue
+        }
+        let width: i64 = utf8Len(lead)
+        if width == 0 { return ErrUtf8 }
+        let point: i64 = decodeUtf8(buf, pos, len, width)
+        if point < 0 { return ErrUtf8 }
+        if isBidi(point) { return ErrBidi }
+        if isInvisible(point) { return ErrInvisible }
+        pos += width
+    }
+    return CleanOk
+}
+
+fn isParentDot(path: Ptr, pos: i64, len: ByteLen) -> bool {
+    if get8(path + pos) != '.' or pos + 1 >= len or get8(path + pos + 1) != '.' {
+        return false
+    }
+    let left: bool = pos == 0 or get8(path + pos - 1) == '/'
+    let right: bool = pos + 2 == len or get8(path + pos + 2) == '/'
+    return left and right
+}
+
+// Reject empty, absolute, backslash, or parent-escape paths
+share fn isSafePath(path: Ptr) -> bool {
+    let len: ByteLen = str_len(path)
+    if len == 0 or get8(path) == '/' { return false }
+    for pos of 0..len {
+        if get8(path + pos) == '\\' { return false }
+        if isParentDot(path, pos, len) { return false }
+    }
+    return true
+}

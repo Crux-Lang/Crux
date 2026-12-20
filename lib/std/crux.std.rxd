@@ -1,0 +1,20 @@
+// Crux Standard Library Manifest (RXD v1)
+
+pkg: {
+    name: "@crux/std"
+    version: "0.1.0"
+    edition: "2026"
+    license: "MIT"
+}
+
+modules: {
+    core: ["prelude", "text.bytes", "text.utf8", "math", "cap"]
+    collections: ["collections.vec", "collections.map", "collections.sort"]
+    fmt_net: ["fmt.json", "fmt.regex", "net.http", "net.tcp"]
+    os_io: ["io", "fs"]
+    crypto: ["crypto.chacha20", "crypto.poly1305", "crypto.sha512", "crypto.ed25519", "crypto.rand"]
+}
+
+limits: {
+    foreign_files: 0
+}

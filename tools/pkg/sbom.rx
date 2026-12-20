@@ -1,0 +1,187 @@
+summon ./lockfile
+
+fn sbomPushKvStr(sb: Ptr, key: Ptr, val: Ptr, comma: bool) {
+    sbPushJsonCstr(sb, key)
+    sbPushCstr(sb, ": ")
+    sbPushJsonCstr(sb, val)
+    if comma {
+        sbPushCstr(sb, ", ")
+    }
+}
+
+fn sbomPushKvInt(sb: Ptr, key: Ptr, val: i64, comma: bool) {
+    sbPushJsonCstr(sb, key)
+    sbPushCstr(sb, ": ")
+    sbPushInt(sb, val)
+    if comma {
+        sbPushCstr(sb, ", ")
+    }
+}
+
+fn sbomPushPurl(sb: Ptr, name: Ptr, ver: Ptr) {
+    let tmp: Ptr = sbNew(128)
+    sbPushCstr(tmp, "pkg:crux/")
+    sbPushCstr(tmp, name)
+    sbPushByte(tmp, '@')
+    sbPushCstr(tmp, ver)
+    sbPushJsonStr(sb, sbPtr(tmp), sbLen(tmp))
+}
+
+share fn sbomEmitCyclonedx(lf: Lockfile, appName: Ptr, appVer: Ptr, outSb: Ptr) -> i64 {
+    let count: i64 = lf.count
+
+    sbPushLbrace(outSb)
+    sbPushByte(outSb, '\n')
+    sbPushCstr(outSb, "  ")
+    sbomPushKvStr(outSb, "bomFormat", "CycloneDX", true)
+    sbPushByte(outSb, '\n')
+    sbPushCstr(outSb, "  ")
+    sbomPushKvStr(outSb, "specVersion", "1.5", true)
+    sbPushByte(outSb, '\n')
+    sbPushCstr(outSb, "  ")
+    sbomPushKvInt(outSb, "version", 1, true)
+    sbPushByte(outSb, '\n')
+
+    sbPushCstr(outSb, "  \"metadata\": ")
+    sbPushLbrace(outSb)
+    sbPushCstr(outSb, "\"component\": ")
+    sbPushLbrace(outSb)
+    sbomPushKvStr(outSb, "type", "application", true)
+    sbomPushKvStr(outSb, "name", appName, true)
+    sbomPushKvStr(outSb, "version", appVer, false)
+    sbPushRbrace(outSb)
+    sbPushRbrace(outSb)
+    sbPushCstr(outSb, ",\n  \"components\": [\n")
+
+    for i of 0..count {
+        let pkg: LockPkg = lf.at(i)
+
+        sbPushCstr(outSb, "    ")
+        sbPushLbrace(outSb)
+        sbomPushKvStr(outSb, "type", "library", true)
+        sbomPushKvStr(outSb, "name", pkg.name, true)
+        sbomPushKvStr(outSb, "version", pkg.ver, true)
+        sbPushCstr(outSb, "\"purl\": ")
+        sbomPushPurl(outSb, pkg.name, pkg.ver)
+        sbPushCstr(outSb, ", \"hashes\": [")
+        sbPushLbrace(outSb)
+        sbomPushKvStr(outSb, "alg", "BLAKE3", true)
+        sbomPushKvStr(outSb, "content", pkg.srcHash, false)
+        sbPushRbrace(outSb)
+        sbPushCstr(outSb, "], \"properties\": [")
+        sbPushLbrace(outSb)
+        sbomPushKvStr(outSb, "name", "crux:auth_mask", true)
+        let authSb: Ptr = sbNew(32)
+        sbPushInt(authSb, pkg.authMask)
+        sbomPushKvStr(outSb, "value", sbFinish(authSb), false)
+        sbPushRbrace(outSb)
+        sbPushCstr(outSb, "]")
+        sbPushRbrace(outSb)
+        if i + 1 < count {
+            sbPushByte(outSb, ',')
+        }
+        sbPushByte(outSb, '\n')
+    }
+
+    sbPushCstr(outSb, "  ]\n")
+    sbPushRbrace(outSb)
+    sbPushByte(outSb, '\n')
+    return count
+}
+
+share fn sbomEmitSpdx(lf: Lockfile, appName: Ptr, appVer: Ptr, outSb: Ptr) -> i64 {
+    let count: i64 = lf.count
+
+    sbPushLbrace(outSb)
+    sbPushByte(outSb, '\n')
+    sbPushCstr(outSb, "  ")
+    sbomPushKvStr(outSb, "spdxVersion", "SPDX-2.3", true)
+    sbPushByte(outSb, '\n')
+    sbPushCstr(outSb, "  ")
+    sbomPushKvStr(outSb, "dataLicense", "CC0-1.0", true)
+    sbPushByte(outSb, '\n')
+    sbPushCstr(outSb, "  ")
+    sbomPushKvStr(outSb, "SPDXID", "SPDXRef-DOCUMENT", true)
+    sbPushByte(outSb, '\n')
+    sbPushCstr(outSb, "  ")
+    sbomPushKvStr(outSb, "name", appName, true)
+    sbPushByte(outSb, '\n')
+    sbPushCstr(outSb, "  ")
+    sbomPushKvStr(outSb, "documentVersion", appVer, true)
+    sbPushCstr(outSb, "\n  \"packages\": [\n")
+
+    for i of 0..count {
+        let pkg: LockPkg = lf.at(i)
+
+        sbPushCstr(outSb, "    ")
+        sbPushLbrace(outSb)
+        let spdxId: Ptr = sbNew(48)
+        sbPushCstr(spdxId, "SPDXRef-Pkg-")
+        sbPushInt(spdxId, i)
+        sbomPushKvStr(outSb, "SPDXID", sbFinish(spdxId), true)
+        sbomPushKvStr(outSb, "name", pkg.name, true)
+        sbomPushKvStr(outSb, "versionInfo", pkg.ver, true)
+        sbomPushKvInt(outSb, "cruxAuthMask", pkg.authMask, true)
+        sbPushCstr(outSb, "\"checksums\": [")
+        sbPushLbrace(outSb)
+        sbomPushKvStr(outSb, "algorithm", "BLAKE3", true)
+        sbomPushKvStr(outSb, "checksumValue", pkg.srcHash, false)
+        sbPushRbrace(outSb)
+        sbPushCstr(outSb, "]")
+        sbPushRbrace(outSb)
+        if i + 1 < count {
+            sbPushByte(outSb, ',')
+        }
+        sbPushByte(outSb, '\n')
+    }
+
+    sbPushCstr(outSb, "  ]\n")
+    sbPushRbrace(outSb)
+    sbPushByte(outSb, '\n')
+    return count
+}
+
+share fn sbomVerifyJson(buf: Ptr, len: ByteLen) -> bool {
+    if buf == 0 or len < 2 {
+        return false
+    }
+    mut braces: i64 = 0
+    mut brackets: i64 = 0
+    mut inStr: bool = false
+    mut sawBrace: bool = false
+    mut pos: i64 = 0
+    while pos < len {
+        let ch: i64 = get8(buf + pos)
+        if inStr {
+            if ch == '\\' {
+                pos += 2
+                continue
+            }
+            if ch == '"' {
+                inStr = false
+            }
+            pos += 1
+            continue
+        }
+        if ch == '"' {
+            inStr = true
+        } else if ch == '{' {
+            braces += 1
+            sawBrace = true
+        } else if ch == '}' {
+            braces -= 1
+            if braces < 0 {
+                return false
+            }
+        } else if ch == '[' {
+            brackets += 1
+        } else if ch == ']' {
+            brackets -= 1
+            if brackets < 0 {
+                return false
+            }
+        }
+        pos += 1
+    }
+    return sawBrace and not inStr and braces == 0 and brackets == 0
+}

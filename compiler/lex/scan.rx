@@ -1,0 +1,43 @@
+summon bootstrap/core/bytes
+
+const SpaceWord: i64 = 0x2020202020202020
+const NlWord: i64    = 0x0A0A0A0A0A0A0A0A
+const LoBytes: i64   = 0x0101010101010101
+const HiBytes: i64   = -9187201950435737472
+
+share fn skipSpacesWord(buf: Ptr, pos: i64, len: ByteLen) -> i64 {
+    mut i: i64 = pos
+    while i + 8 <= len {
+        if get64(buf + i) == SpaceWord {
+            i += 8
+            continue
+        }
+        break
+    }
+    while i < len {
+        let ch: i64 = get8(buf + i)
+        if ch == ' ' or ch == '\t' or ch == '\r' {
+            i += 1
+            continue
+        }
+        break
+    }
+    return i
+}
+
+share fn findNewlineWord(buf: Ptr, pos: i64, len: ByteLen) -> i64 {
+    mut i: i64 = pos
+    while i + 8 <= len {
+        let x: i64 = get64(buf + i) ^ NlWord
+        if ((x - LoBytes) & (~x) & HiBytes) != 0 { break }
+        i += 8
+    }
+    while i < len and get8(buf + i) != '\n' { i += 1 }
+    return i
+}
+
+// Return true if all 8 bytes of `word` are printable ASCII (0x20..0x7F)
+share fn isPrintableAsciiWord(word: i64) -> bool {
+    if (word & HiBytes) != 0 { return false }
+    return ((word - SpaceWord) & (~word) & HiBytes) == 0
+}

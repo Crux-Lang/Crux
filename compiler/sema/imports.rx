@@ -1,0 +1,755 @@
+// Normalized `summon` IR, dynamic edge storage, AST expansion, and transitive reachability.
+//
+// Grouped and nested `summon` declarations are lowered into a flat table of `NormImport`
+// records so downstream visibility, capability-ceiling, and CLI graph passes share one
+// canonical representation. Backing arrays double geometrically instead of silently dropping
+// records on large workspaces.
+
+summon {
+    skeleton/access
+    core/target
+}
+
+share enum ImportKind {
+    Whole,
+    Selective,
+    ModuleNs
+}
+
+// Automatic dependency classification bitmask (populated during typechecking).
+share const DepClassNone: i64    = 0
+share const DepClassDecl: i64    = 1
+share const DepClassRuntime: i64 = 2
+share const DepClassInit: i64    = 4
+
+share struct NormImport {
+    owner:      i64,
+    target:     i64,
+    origPath:   Ptr,
+    pathFlags:  i64,
+    sym:        InternId,
+    varName:    InternId,
+    localName:  InternId,
+    kind:       ImportKind,
+    isShare:    bool,
+    capGrant:   i64,
+    hasCap:     bool,
+    blockCap:   i64,
+    condActive: bool,
+    span:       Span64,
+    used:       bool,
+    depClass:   i64
+}
+
+share struct FormattedPath {
+    path:  Ptr,
+    flags: i64
+}
+
+const InitNormImportCap: i64 = 4096
+const InitResEdgeCap: i64    = 4096
+const InitFileNameCap: i64   = 512
+
+mut impOwners: Ptr             = 0
+mut impTargets: Ptr            = 0
+mut impOrigPaths: Ptr          = 0
+mut impPathFlags: Ptr          = 0
+mut impSyms: Ptr               = 0
+mut impVars: Ptr               = 0
+mut impLocals: Ptr             = 0
+mut impKinds: Ptr              = 0
+mut impShares: Ptr             = 0
+mut impCapGrants: Ptr          = 0
+mut impHasCaps: Ptr            = 0
+mut impBlockCaps: Ptr          = 0
+mut impActives: Ptr            = 0
+mut impSpans: Ptr              = 0
+mut impUseds: Ptr              = 0
+mut impDepClasses: Ptr         = 0
+mut normImportCap: i64         = 0
+share mut normImportCount: i64 = 0
+share mut lastResolvedImp: i64 = -1
+
+mut resOwners: Ptr     = 0
+mut resNodes: Ptr      = 0
+mut resTargets: Ptr    = 0
+mut resPaths: Ptr      = 0
+mut resFlags: Ptr      = 0
+mut resActives: Ptr    = 0
+mut resEdgeCap: i64    = 0
+mut resEdgeCount: i64  = 0
+
+mut fileNames: Ptr     = 0
+mut fileNameCap: i64   = 0
+
+mut impDistMat: Ptr    = 0
+mut impDistStride: i64 = 0
+mut impReachFiles: i64 = 0
+
+fn importKindToInt(kind: ImportKind) -> i64 {
+    when kind {
+        ImportKind.Selective => { return 1 }
+        ImportKind.ModuleNs  => { return 2 }
+        _                    => { return 0 }
+    }
+    return 0
+}
+
+fn importKindFromInt(tag: i64) -> ImportKind {
+    if tag == 1 { return ImportKind.Selective }
+    if tag == 2 { return ImportKind.ModuleNs }
+    return ImportKind.Whole
+}
+
+fn growImpCol(oldBuf: Ptr, count: i64, nextCap: i64) -> Ptr {
+    let nextBuf: Ptr = mem_alloc(nextCap * 8)
+    mem_zero(nextBuf, nextCap * 8)
+    if oldBuf != 0 and count > 0 { mem_copy(nextBuf, oldBuf, count * 8) }
+    return nextBuf
+}
+
+fn ensureNormImportCap(needed: i64) {
+    if impOwners != 0 and needed < normImportCap {
+        return
+    }
+    let prevExt: Extent = if root_ext_desc != 0 { extent_push_active(root_ext_desc) } else { 0 }
+    mut nextCap: i64 = if normImportCap > 0 { normImportCap } else { InitNormImportCap }
+    while nextCap <= needed {
+        nextCap = nextCap * 2
+    }
+    impOwners     = growImpCol(impOwners, normImportCount, nextCap)
+    impTargets    = growImpCol(impTargets, normImportCount, nextCap)
+    impOrigPaths  = growImpCol(impOrigPaths, normImportCount, nextCap)
+    impPathFlags  = growImpCol(impPathFlags, normImportCount, nextCap)
+    impSyms       = growImpCol(impSyms, normImportCount, nextCap)
+    impVars       = growImpCol(impVars, normImportCount, nextCap)
+    impLocals     = growImpCol(impLocals, normImportCount, nextCap)
+    impKinds      = growImpCol(impKinds, normImportCount, nextCap)
+    impShares     = growImpCol(impShares, normImportCount, nextCap)
+    impCapGrants  = growImpCol(impCapGrants, normImportCount, nextCap)
+    impHasCaps    = growImpCol(impHasCaps, normImportCount, nextCap)
+    impBlockCaps  = growImpCol(impBlockCaps, normImportCount, nextCap)
+    impActives    = growImpCol(impActives, normImportCount, nextCap)
+    impSpans      = growImpCol(impSpans, normImportCount, nextCap)
+    impUseds      = growImpCol(impUseds, normImportCount, nextCap)
+    impDepClasses = growImpCol(impDepClasses, normImportCount, nextCap)
+    normImportCap = nextCap
+    if prevExt != 0 { extent_pop_active(prevExt) }
+}
+
+fn ensureResEdgeCap(needed: i64) {
+    if resOwners != 0 and needed < resEdgeCap {
+        return
+    }
+    let prevExt: Extent = if root_ext_desc != 0 { extent_push_active(root_ext_desc) } else { 0 }
+    mut nextCap: i64 = if resEdgeCap > 0 { resEdgeCap } else { InitResEdgeCap }
+    while nextCap <= needed {
+        nextCap = nextCap * 2
+    }
+    resOwners  = growImpCol(resOwners, resEdgeCount, nextCap)
+    resNodes   = growImpCol(resNodes, resEdgeCount, nextCap)
+    resTargets = growImpCol(resTargets, resEdgeCount, nextCap)
+    resPaths   = growImpCol(resPaths, resEdgeCount, nextCap)
+    resFlags   = growImpCol(resFlags, resEdgeCount, nextCap)
+    resActives = growImpCol(resActives, resEdgeCount, nextCap)
+    resEdgeCap = nextCap
+    if prevExt != 0 { extent_pop_active(prevExt) }
+}
+
+fn ensureFileNameCap(needed: i64) {
+    if fileNames != 0 and needed < fileNameCap { return }
+    let prevExt: Extent = if root_ext_desc != 0 { extent_push_active(root_ext_desc) } else { 0 }
+    mut nextCap: i64 = if fileNameCap > 0 { fileNameCap } else { InitFileNameCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    fileNames   = growImpCol(fileNames, fileNameCap, nextCap)
+    fileNameCap = nextCap
+    if prevExt != 0 { extent_pop_active(prevExt) }
+}
+
+// Zero-allocation hot-path field readers used inside O(V*E) graph traversals.
+share fn normImpActive(idx: i64) -> bool {
+    return get64(impActives + idx * 8) != 0
+}
+
+share fn normImpOwner(idx: i64) -> i64 {
+    return get64(impOwners + idx * 8)
+}
+
+share fn normImpTarget(idx: i64) -> i64 {
+    return get64(impTargets + idx * 8)
+}
+
+share fn normImpLocal(idx: i64) -> InternId {
+    return get64(impLocals + idx * 8)
+}
+
+share fn normImpKind(idx: i64) -> ImportKind {
+    return importKindFromInt(get64(impKinds + idx * 8))
+}
+
+share fn normImpIsShare(idx: i64) -> bool {
+    return get64(impShares + idx * 8) != 0
+}
+
+share fn normImportAt(idx: i64) -> NormImport {
+    if impOwners == 0 or idx < 0 or idx >= normImportCount {
+        return NormImport {
+            owner: -1, target: -1, origPath: 0, pathFlags: 0,
+            sym: 0, varName: 0, localName: 0, kind: ImportKind.Whole,
+            isShare: false, capGrant: AuthNone, hasCap: false, blockCap: AuthNone,
+            condActive: false, span: 0, used: false, depClass: DepClassNone
+        }
+    }
+    return NormImport {
+        owner:      get64(impOwners + idx * 8),
+        target:     get64(impTargets + idx * 8),
+        origPath:   get64(impOrigPaths + idx * 8),
+        pathFlags:  get64(impPathFlags + idx * 8),
+        sym:        get64(impSyms + idx * 8),
+        varName:    get64(impVars + idx * 8),
+        localName:  get64(impLocals + idx * 8),
+        kind:       importKindFromInt(get64(impKinds + idx * 8)),
+        isShare:    get64(impShares + idx * 8) != 0,
+        capGrant:   get64(impCapGrants + idx * 8),
+        hasCap:     get64(impHasCaps + idx * 8) != 0,
+        blockCap:   get64(impBlockCaps + idx * 8),
+        condActive: get64(impActives + idx * 8) != 0,
+        span:       get64(impSpans + idx * 8),
+        used:       get64(impUseds + idx * 8) != 0,
+        depClass:   get64(impDepClasses + idx * 8)
+    }
+}
+
+share fn resetResolvedEdges() {
+    ensureResEdgeCap(0)
+    ensureFileNameCap(0)
+    resEdgeCount = 0
+    mem_zero(fileNames, fileNameCap * 8)
+}
+
+share fn registerModuleName(file: i64, path: Ptr) {
+    if file < 0 { return }
+    ensureFileNameCap(file)
+    set64(fileNames + file * 8, path)
+}
+
+share fn moduleDisplayName(file: i64) -> Ptr {
+    if fileNames != 0 and file >= 0 and file < fileNameCap {
+        let p: Ptr = get64(fileNames + file * 8)
+        if p != 0 { return p }
+    }
+    return "<module>"
+}
+
+share fn registerResolvedModEdge(
+    owner: i64, nodeId: CstNode, target: i64,
+    canonPath: Ptr, pathFlags: i64, active: bool
+) -> i64 {
+    ensureResEdgeCap(resEdgeCount)
+    let idx: i64 = resEdgeCount
+    set64(resOwners + idx * 8, owner)
+    set64(resNodes + idx * 8, nodeId)
+    set64(resTargets + idx * 8, target)
+    set64(resPaths + idx * 8, canonPath)
+    set64(resFlags + idx * 8, pathFlags)
+    set64(resActives + idx * 8, if active { 1 } else { 0 })
+    resEdgeCount += 1
+    return idx
+}
+
+fn findResolvedEdge(owner: i64, nodeId: CstNode) -> i64 {
+    for i of 0..resEdgeCount {
+        if get64(resOwners + i * 8) == owner and get64(resNodes + i * 8) == nodeId {
+            return i
+        }
+    }
+    return -1
+}
+
+share fn resetNormImports() {
+    ensureNormImportCap(0)
+    normImportCount = 0
+    lastResolvedImp = -1
+    impReachFiles = 0
+}
+
+// Structured path joiner for CST `ModPath` nodes (preserves `@`, `./`, `../`, `/`, and legacy `.`).
+share fn formatModPathNode(tree: Ptr, pathNode: CstNode, prefix: Ptr, prefixFlags: i64) -> FormattedPath {
+    let tokens: Ptr = cstTokens(tree)
+    let pflags: i64 = cstFlags(tree, pathNode)
+    let out: Ptr = mem_alloc(512)
+    mut pos: i64 = 0
+
+    // Bare `.` inside a nested prefix group references the parent module itself.
+    if (pflags & PathFlagSelf) != 0 {
+        if prefix != 0 {
+            let plen: i64 = str_len(prefix)
+            if plen > 0 and plen < 500 {
+                mem_copy(out, prefix, plen)
+                pos = plen
+            }
+        }
+        set8(out + pos, 0)
+        return FormattedPath { path: out, flags: prefixFlags }
+    }
+
+    let effFlags: i64 = if prefix != 0 and str_len(prefix) > 0 {
+        prefixFlags | PathFlagSlash
+    } else {
+        pflags
+    }
+
+    if prefix != 0 and str_len(prefix) > 0 {
+        let plen: i64 = str_len(prefix)
+        if plen < 480 {
+            mem_copy(out, prefix, plen)
+            pos = plen
+            set8(out + pos, '/')
+            pos += 1
+        }
+    } else if (pflags & PathFlagScoped) != 0 {
+        set8(out + pos, '@')
+        pos += 1
+    } else if (pflags & PathFlagRelCur) != 0 {
+        set8(out + pos, '.')
+        set8(out + pos + 1, '/')
+        pos += 2
+    }
+
+    let tok: TokenId = cstTok(tree, pathNode)
+    let sep: i64 = if (effFlags & PathFlagSlash) != 0 { '/' } else { '.' }
+
+    if (pflags & PathFlagRelParent) != 0 {
+        set8(out + pos, '.')
+        set8(out + pos + 1, '.')
+        pos += 2
+    } else {
+        let head: InternId = streamVal(tokens, tok)
+        let hlen: i64 = internLen(head)
+        if pos + hlen < 500 {
+            mem_copy(out + pos, internPtr(head), hlen)
+            pos += hlen
+        }
+    }
+
+    mut seg: CstNode = cstFirst(tree, pathNode)
+    while seg != 0 {
+        if pos + 1 < 500 {
+            set8(out + pos, sep)
+            pos += 1
+        }
+        let stok: TokenId = cstTok(tree, seg)
+        if streamKind(tokens, stok) == TokDotDot {
+            if pos + 2 < 500 {
+                set8(out + pos, '.')
+                set8(out + pos + 1, '.')
+                pos += 2
+            }
+        } else {
+            let sid: InternId = streamVal(tokens, stok)
+            let slen: i64 = internLen(sid)
+            if pos + slen < 500 {
+                mem_copy(out + pos, internPtr(sid), slen)
+                pos += slen
+            }
+        }
+        seg = cstNext(tree, seg)
+    }
+
+    set8(out + pos, 0)
+    return FormattedPath { path: out, flags: effFlags }
+}
+
+share fn lastPathSegmentId(pathStr: Ptr) -> InternId {
+    if pathStr == 0 { return IdEmpty }
+    let len: i64 = str_len(pathStr)
+    mut lastSep: i64 = -1
+    for i of 0..len {
+        let ch: i64 = get8(pathStr + i)
+        if ch == '/' or ch == '.' { lastSep = i }
+    }
+    let start: i64 = lastSep + 1
+    if start >= len { return IdEmpty }
+    return internSlice(pathStr + start, len - start)
+}
+
+fn pushNormImport(imp: NormImport) -> i64 {
+    ensureNormImportCap(normImportCount)
+    let idx: i64 = normImportCount
+    normImportCount += 1
+    set64(impOwners + idx * 8, imp.owner)
+    set64(impTargets + idx * 8, imp.target)
+    set64(impOrigPaths + idx * 8, imp.origPath)
+    set64(impPathFlags + idx * 8, imp.pathFlags)
+    set64(impSyms + idx * 8, imp.sym)
+    set64(impVars + idx * 8, imp.varName)
+    set64(impLocals + idx * 8, imp.localName)
+    set64(impKinds + idx * 8, importKindToInt(imp.kind))
+    set64(impShares + idx * 8, if imp.isShare { 1 } else { 0 })
+    set64(impCapGrants + idx * 8, imp.capGrant)
+    set64(impHasCaps + idx * 8, if imp.hasCap { 1 } else { 0 })
+    set64(impBlockCaps + idx * 8, imp.blockCap)
+    set64(impActives + idx * 8, if imp.condActive { 1 } else { 0 })
+    set64(impSpans + idx * 8, imp.span)
+    set64(impUseds + idx * 8, if imp.used { 1 } else { 0 })
+    set64(impDepClasses + idx * 8, imp.depClass)
+    return idx
+}
+
+share fn appendBoundedText(buf: Ptr, pos: i64, cap: i64, text: Ptr) -> i64 {
+    if text == 0 { return pos }
+    let tlen: ByteLen = str_len(text)
+    mut take: i64 = tlen
+    if pos + take >= cap { take = cap - pos - 1 }
+    if take <= 0 { return pos }
+    mem_copy(buf + pos, text, take)
+    return pos + take
+}
+
+fn normalizeEntryNode(
+    file: i64, tree: Ptr, entry: CstNode, prefix: Ptr, prefixFlags: i64,
+    isShare: bool, blockCap: i64, hasBlockCap: bool, active: bool
+) {
+    let tokens: Ptr = cstTokens(tree)
+    mut pathNode: CstNode = 0
+    mut aliasId: InternId = 0
+    mut aliasSpan: Span64 = cstSpan(tree, entry)
+    mut pickList: CstNode = 0
+    mut subGroup: CstNode = 0
+    mut entryCap: i64 = AuthNone
+    mut hasEntryCap: bool = false
+    mut entryCapSpan: Span64 = cstSpan(tree, entry)
+
+    mut child: CstNode = cstFirst(tree, entry)
+    while child != 0 {
+        let kind: i64 = cstKind(tree, child)
+        if kind == NodeModPath {
+            pathNode = child
+        } else if kind == NodeIdent {
+            aliasId = streamVal(tokens, cstTok(tree, child))
+            aliasSpan = cstSpan(tree, child)
+        } else if kind == NodeSummonList {
+            pickList = child
+        } else if kind == NodeSummonGroup {
+            subGroup = child
+        } else if kind == NodeWithClause {
+            entryCap |= parseWithClauseMask(tree, child)
+            hasEntryCap = true
+            entryCapSpan = cstSpan(tree, child)
+        }
+        child = cstNext(tree, child)
+    }
+
+    if pathNode == 0 { return }
+    let formatted: FormattedPath = formatModPathNode(tree, pathNode, prefix, prefixFlags)
+    let fullPath: Ptr = formatted.path
+    let effFlags: i64 = formatted.flags
+
+    // Enforce monotonic capability narrowing: a nested dependency cannot escalate past its enclosing block.
+    if active and hasBlockCap and hasEntryCap and (entryCap & blockCap) != entryCap {
+        let missing: Ptr = formatCapMask(entryCap & (~blockCap))
+        let avail: Ptr = formatCapMask(blockCap)
+        let msgCap: i64 = 256
+        let msg: Ptr = mem_alloc(msgCap)
+        mut pos: i64 = appendBoundedText(
+            msg, 0, msgCap,
+            "dependency requests capability beyond enclosing summon block ceiling (missing: "
+        )
+        pos = appendBoundedText(msg, pos, msgCap, missing)
+        pos = appendBoundedText(msg, pos, msgCap, ", block allows: ")
+        pos = appendBoundedText(msg, pos, msgCap, avail)
+        pos = appendBoundedText(msg, pos, msgCap, ")")
+        set8(msg + pos, 0)
+        emitDiag(
+            "E-MOD-003", DiagExitSema, entryCapSpan, msg,
+            "grant the capability in the enclosing 'summon with' block or restrict the dependency",
+            fullPath, str_len(fullPath)
+        )
+    }
+
+    let effHasCap: bool = hasBlockCap or hasEntryCap
+    let effCap: i64 = if hasBlockCap and hasEntryCap {
+        blockCap & entryCap
+    } else if hasEntryCap {
+        entryCap
+    } else if hasBlockCap {
+        blockCap
+    } else {
+        AuthNone
+    }
+
+    if subGroup != 0 {
+        mut sub: CstNode = cstFirst(tree, subGroup)
+        while sub != 0 {
+            if cstKind(tree, sub) == NodeSummonEntry {
+                normalizeEntryNode(file, tree, sub, fullPath, effFlags, isShare, effCap, effHasCap, active)
+            }
+            sub = cstNext(tree, sub)
+        }
+        return
+    }
+
+    let edgeIdx: i64 = findResolvedEdge(file, entry)
+    let targetFile: i64 = if edgeIdx >= 0 {
+        get64(resTargets + edgeIdx * 8)
+    } else {
+        -1
+    }
+
+    if pickList != 0 {
+        if aliasId != 0 {
+            pushNormImport(NormImport {
+                owner: file, target: targetFile, origPath: fullPath, pathFlags: effFlags,
+                sym: 0, varName: 0, localName: aliasId, kind: ImportKind.ModuleNs,
+                isShare: isShare, capGrant: effCap, hasCap: effHasCap, blockCap: blockCap,
+                condActive: active, span: aliasSpan, used: false, depClass: DepClassNone
+            })
+        }
+        mut pick: CstNode = cstFirst(tree, pickList)
+        while pick != 0 {
+            let origSym: InternId = streamVal(tokens, cstTok(tree, pick))
+            mut varName: InternId = 0
+            mut localName: InternId = origSym
+            mut pchild: CstNode = cstFirst(tree, pick)
+            while pchild != 0 {
+                if cstKind(tree, pchild) == NodeSummonVar {
+                    varName = streamVal(tokens, cstTok(tree, pchild))
+                    localName = varName
+                } else if cstKind(tree, pchild) == NodeIdent {
+                    localName = streamVal(tokens, cstTok(tree, pchild))
+                }
+                pchild = cstNext(tree, pchild)
+            }
+            pushNormImport(NormImport {
+                owner: file, target: targetFile, origPath: fullPath, pathFlags: effFlags,
+                sym: origSym, varName: varName, localName: localName, kind: ImportKind.Selective,
+                isShare: isShare, capGrant: effCap, hasCap: effHasCap, blockCap: blockCap,
+                condActive: active, span: cstSpan(tree, pick), used: false, depClass: DepClassNone
+            })
+            pick = cstNext(tree, pick)
+        }
+        return
+    }
+
+    let nsName: InternId = if aliasId != 0 { aliasId } else { lastPathSegmentId(fullPath) }
+    let kind: ImportKind = if aliasId != 0 or (effFlags & PathFlagSlash) != 0 {
+        ImportKind.ModuleNs
+    } else {
+        ImportKind.Whole
+    }
+    let span: Span64 = if aliasId != 0 { aliasSpan } else { cstSpan(tree, pathNode) }
+    pushNormImport(NormImport {
+        owner: file, target: targetFile, origPath: fullPath, pathFlags: effFlags,
+        sym: 0, varName: 0, localName: nsName, kind: kind,
+        isShare: isShare, capGrant: effCap, hasCap: effHasCap, blockCap: blockCap,
+        condActive: active, span: span, used: false, depClass: DepClassNone
+    })
+}
+
+// Expand all `summon` and `share summon` declarations in `tree` into flat `NormImport` records.
+share fn normalizeFileSummons(file: i64, tree: Ptr) {
+    let tokens: Ptr = cstTokens(tree)
+    mut item: CstNode = cstFirst(tree, 1)
+    while item != 0 {
+        if cstKind(tree, item) == NodeSummon {
+            let isShare: bool = (cstFlags(tree, item) & CstFlagShare) != 0
+            mut active: bool = true
+            mut blockCap: i64 = AuthNone
+            mut hasBlockCap: bool = false
+            mut hasLegacy: bool = false
+            mut legList: CstNode = 0
+            mut legPath: CstNode = 0
+            mut legAlias: InternId = 0
+
+            mut child: CstNode = cstFirst(tree, item)
+            while child != 0 {
+                let kind: i64 = cstKind(tree, child)
+                if kind == NodeSummonCond {
+                    active = evalSummonCond(tree, child)
+                } else if kind == NodeWithClause {
+                    blockCap |= parseWithClauseMask(tree, child)
+                    hasBlockCap = true
+                } else if kind == NodeSummonGroup {
+                    mut entry: CstNode = cstFirst(tree, child)
+                    while entry != 0 {
+                        if cstKind(tree, entry) == NodeSummonEntry {
+                            normalizeEntryNode(file, tree, entry, 0, 0, isShare, blockCap, hasBlockCap, active)
+                        }
+                        entry = cstNext(tree, entry)
+                    }
+                } else if kind == NodeSummonEntry {
+                    normalizeEntryNode(file, tree, child, 0, 0, isShare, blockCap, hasBlockCap, active)
+                } else if kind == NodeSummonList {
+                    hasLegacy = true
+                    legList = child
+                } else if kind == NodeModPath {
+                    hasLegacy = true
+                    legPath = child
+                } else if kind == NodeIdent {
+                    hasLegacy = true
+                    legAlias = streamVal(tokens, cstTok(tree, child))
+                }
+                child = cstNext(tree, child)
+            }
+
+            if hasLegacy and legPath != 0 {
+                let formatted: FormattedPath = formatModPathNode(tree, legPath, 0, 0)
+                let pathStr: Ptr = formatted.path
+                let pflags: i64 = formatted.flags
+                let edgeIdx: i64 = findResolvedEdge(file, item)
+                let targetFile: i64 = if edgeIdx >= 0 {
+                    get64(resTargets + edgeIdx * 8)
+                } else {
+                    -1
+                }
+                if legAlias != 0 {
+                    pushNormImport(NormImport {
+                        owner: file, target: targetFile, origPath: pathStr, pathFlags: pflags,
+                        sym: 0, varName: 0, localName: legAlias, kind: ImportKind.ModuleNs,
+                        isShare: isShare, capGrant: blockCap, hasCap: hasBlockCap, blockCap: blockCap,
+                        condActive: active, span: cstSpan(tree, item), used: false, depClass: DepClassNone
+                    })
+                }
+                if legList != 0 {
+                    mut pick: CstNode = cstFirst(tree, legList)
+                    while pick != 0 {
+                        let sym: InternId = streamVal(tokens, cstTok(tree, pick))
+                        pushNormImport(NormImport {
+                            owner: file, target: targetFile, origPath: pathStr, pathFlags: pflags,
+                            sym: sym, varName: 0, localName: sym, kind: ImportKind.Selective,
+                            isShare: isShare, capGrant: blockCap, hasCap: hasBlockCap, blockCap: blockCap,
+                            condActive: active, span: cstSpan(tree, pick), used: false, depClass: DepClassNone
+                        })
+                        pick = cstNext(tree, pick)
+                    }
+                } else if legAlias == 0 {
+                    pushNormImport(NormImport {
+                        owner: file, target: targetFile, origPath: pathStr, pathFlags: pflags,
+                        sym: 0, varName: 0, localName: lastPathSegmentId(pathStr), kind: ImportKind.Whole,
+                        isShare: isShare, capGrant: blockCap, hasCap: hasBlockCap, blockCap: blockCap,
+                        condActive: active, span: cstSpan(tree, legPath), used: false, depClass: DepClassNone
+                    })
+                }
+            }
+        }
+        item = cstNext(tree, item)
+    }
+}
+
+// Mark an import edge used and merge its dependency class (`DepClassDecl` / `DepClassRuntime` / `DepClassInit`).
+share fn markImportUsed(impIdx: i64, depClass: i64) {
+    if impIdx < 0 or impIdx >= normImportCount { return }
+    set64(impUseds + impIdx * 8, 1)
+    set64(impDepClasses + impIdx * 8, get64(impDepClasses + impIdx * 8) | depClass)
+}
+
+// Precompute shortest-hop reachability (1..254; 0 = unreachable) between loaded modules.
+share fn buildImportReachability(fileCount: i64) {
+    impReachFiles = if fileCount > 0 { fileCount } else { 0 }
+    if impDistMat == 0 or impReachFiles > impDistStride {
+        let prevExt: Extent = if root_ext_desc != 0 { extent_push_active(root_ext_desc) } else { 0 }
+        mut nextStride: i64 = if impDistStride > 0 { impDistStride } else { InitFileNameCap }
+        while nextStride < impReachFiles { nextStride = nextStride * 2 }
+        impDistMat    = mem_alloc(nextStride * nextStride)
+        impDistStride = nextStride
+        if prevExt != 0 { extent_pop_active(prevExt) }
+    }
+    if impReachFiles <= 0 { return }
+    mem_zero(impDistMat, impDistStride * impDistStride)
+
+    let queue: Ptr = mem_alloc(impReachFiles * 8)
+    for src of 0..impReachFiles {
+        let row: Ptr = impDistMat + src * impDistStride
+        mut qHead: i64 = 0
+        mut qTail: i64 = 0
+        for i of 0..normImportCount {
+            if not normImpActive(i) or normImpOwner(i) != src { continue }
+            let tgt: i64 = normImpTarget(i)
+            if tgt >= 0 and tgt < impReachFiles and tgt != src and get8(row + tgt) == 0 {
+                set8(row + tgt, 1)
+                set64(queue + qTail * 8, tgt)
+                qTail += 1
+            }
+        }
+        while qHead < qTail {
+            let u: i64 = get64(queue + qHead * 8)
+            qHead += 1
+            let dist: i64 = get8(row + u)
+            if dist >= 250 { continue }
+            for i of 0..normImportCount {
+                if not normImpActive(i) or normImpOwner(i) != u { continue }
+                let v: i64 = normImpTarget(i)
+                if v >= 0 and v < impReachFiles and v != src and get8(row + v) == 0 {
+                    set8(row + v, dist + 1)
+                    set64(queue + qTail * 8, v)
+                    qTail += 1
+                }
+            }
+        }
+    }
+}
+
+// Mark the direct (or shortest transitive whole-module) import edge bringing `defFile` into `callerFile`.
+share fn markImportChainUsed(callerFile: i64, defFile: i64, depClass: i64) -> i64 {
+    if callerFile < 0 or defFile < 0 or callerFile == defFile { return -1 }
+
+    for i of 0..normImportCount {
+        if not normImpActive(i) { continue }
+        if normImpOwner(i) == callerFile and normImpTarget(i) == defFile and
+           normImpKind(i) != ImportKind.Selective {
+            markImportUsed(i, depClass)
+            return i
+        }
+    }
+
+    if impDistMat != 0 and defFile < impReachFiles {
+        mut bestImp: i64 = -1
+        mut bestDist: i64 = 999
+        for i of 0..normImportCount {
+            if not normImpActive(i) or normImpOwner(i) != callerFile { continue }
+            if normImpKind(i) == ImportKind.Selective { continue }
+            let mid: i64 = normImpTarget(i)
+            if mid < 0 or mid >= impReachFiles { continue }
+            let dist: i64 = get8(impDistMat + mid * impDistStride + defFile)
+            if dist > 0 and dist < bestDist {
+                bestDist = dist
+                bestImp = i
+            }
+        }
+        if bestImp >= 0 {
+            markImportUsed(bestImp, depClass)
+            mut cur: i64 = normImpTarget(bestImp)
+            mut guard: i64 = 0
+            while cur >= 0 and cur != defFile and cur < impReachFiles and guard < 32 {
+                guard += 1
+                let curDist: i64 = get8(impDistMat + cur * impDistStride + defFile)
+                mut hopImp: i64 = -1
+                mut hopNext: i64 = -1
+                mut hopDist: i64 = curDist
+                for i of 0..normImportCount {
+                    if not normImpActive(i) or normImpOwner(i) != cur { continue }
+                    if normImpKind(i) == ImportKind.Selective { continue }
+                    let nxt: i64 = normImpTarget(i)
+                    if nxt == defFile {
+                        hopImp = i
+                        hopNext = nxt
+                        break
+                    }
+                    if nxt >= 0 and nxt < impReachFiles {
+                        let nd: i64 = get8(impDistMat + nxt * impDistStride + defFile)
+                        if nd > 0 and nd < hopDist {
+                            hopDist = nd
+                            hopImp = i
+                            hopNext = nxt
+                        }
+                    }
+                }
+                if hopImp < 0 { break }
+                markImportUsed(hopImp, depClass)
+                cur = hopNext
+            }
+            return bestImp
+        }
+    }
+    return -1
+}

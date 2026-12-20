@@ -1,0 +1,193 @@
+summon ./state
+
+// Length of most recently generated temporary name
+share mut freshLen: ByteLen = 0
+
+share fn emitPre(stmt: AstNode) -> i64 {
+    if stmt == 0 { return 0 }
+    if parsePreHead == 0 { parsePreHead = stmt }
+    else { astSet(parsePreTail, AstNext, stmt) }
+    parsePreTail = stmt
+    while astGet(parsePreTail, AstNext) != 0 {
+        parsePreTail = astGet(parsePreTail, AstNext)
+    }
+    return 0
+}
+
+// Prepend queued hoisted statements before stmt
+share fn wrapPre(stmt: AstNode) -> AstNode {
+    if parsePreHead == 0 { return stmt }
+    let head: AstNode = parsePreHead
+    let tail: AstNode = parsePreTail
+    parsePreHead = 0
+    parsePreTail = 0
+    if stmt != 0 { astSet(tail, AstNext, stmt) }
+    return head
+}
+
+share fn appendStmt(first: AstNode, second: AstNode) -> AstNode {
+    if first == 0 { return second }
+    if second == 0 { return first }
+    mut tail: AstNode = first
+    while astGet(tail, AstNext) != 0 { tail = astGet(tail, AstNext) }
+    astSet(tail, AstNext, second)
+    return first
+}
+
+share fn wrapStmtBlock(stmt: AstNode) -> AstNode {
+    if stmt != 0 and astGet(stmt, AstNext) != 0 { return makeBlock(stmt) }
+    return stmt
+}
+
+share fn freshTempName() -> Ptr {
+    let id: i64 = parseTmpId
+    parseTmpId += 1
+    let buf: Ptr = mem_alloc(20)
+    set8(buf + 0, '_')
+    set8(buf + 1, '_')
+    set8(buf + 2, 't')
+
+    let rev: Ptr = mem_alloc(16)
+    mut count: i64 = 0
+    mut num: i64 = id
+    if num == 0 {
+        set8(rev, '0')
+        count = 1
+    } else {
+        while num > 0 {
+            set8(rev + count, '0' + (num % 10))
+            num = num / 10
+            count += 1
+        }
+    }
+
+    mut out: i64 = 3
+    mut idx: i64 = count - 1
+    while idx >= 0 {
+        set8(buf + out, get8(rev + idx))
+        out += 1
+        idx -= 1
+    }
+    set8(buf + out, 0)
+    freshLen = out
+    return buf
+}
+
+share fn makeInt(val: i64) -> AstNode {
+    let node: AstNode = astNew(Ast.Int)
+    astSet(node, AstVal, val)
+    astSet(node, AstType, TyLitPos)
+    return node
+}
+
+share fn makeVar(name: Ptr, len: ByteLen) -> AstNode {
+    let node: AstNode = astNew(Ast.Var)
+    astSet(node, AstName, name)
+    astSet(node, AstNameLen, len)
+    return node
+}
+
+share fn makeUnary(op: i64, sub: AstNode) -> AstNode {
+    let node: AstNode = astNew(Ast.Unary)
+    astSet(node, AstOp, op)
+    astSet(node, AstA, sub)
+    return node
+}
+
+share fn makeBin(op: i64, lhs: AstNode, rhs: AstNode) -> AstNode {
+    let node: AstNode = astNew(Ast.Bin)
+    astSet(node, AstOp, op)
+    astSet(node, AstA, lhs)
+    astSet(node, AstB, rhs)
+    return node
+}
+
+share fn makeLetMut(name: Ptr, len: ByteLen, ty: i64, init: AstNode, mutable: i64) -> AstNode {
+    let node: AstNode = astNew(Ast.Let)
+    astSet(node, AstName, name)
+    astSet(node, AstNameLen, len)
+    astSet(node, AstA, init)
+    astSet(node, AstExtra, mutable)
+    astSet(node, AstType, ty)
+    return node
+}
+
+share fn makeLet(name: Ptr, len: ByteLen, ty: i64, init: AstNode) -> AstNode {
+    return makeLetMut(name, len, ty, init, 0)
+}
+
+share fn makeAssign(name: Ptr, len: ByteLen, val: AstNode) -> AstNode {
+    let node: AstNode = astNew(Ast.Assign)
+    astSet(node, AstName, name)
+    astSet(node, AstNameLen, len)
+    astSet(node, AstA, val)
+    return node
+}
+
+share fn makeExprStmt(expr: AstNode) -> AstNode {
+    let node: AstNode = astNew(Ast.ExprStmt)
+    astSet(node, AstA, expr)
+    return node
+}
+
+share fn makeCall(name: Ptr, args: AstNode, argc: i64) -> AstNode {
+    let node: AstNode = astNew(Ast.Call)
+    astSet(node, AstName, name)
+    astSet(node, AstNameLen, str_len(name))
+    astSet(node, AstA, args)
+    astSet(node, AstExtra, argc)
+    return node
+}
+
+share fn makeIf(cond: AstNode, yes: AstNode, alt: AstNode) -> AstNode {
+    let node: AstNode = astNew(Ast.If)
+    astSet(node, AstA, cond)
+    astSet(node, AstB, yes)
+    astSet(node, AstC, alt)
+    return node
+}
+
+share fn makeBlock(first: AstNode) -> AstNode {
+    let node: AstNode = astNew(Ast.Block)
+    astSet(node, AstA, first)
+    return node
+}
+
+// Deep-clone linked list of sibling AST nodes
+fn cloneList(head: AstNode) -> AstNode {
+    mut outHead: AstNode = 0
+    mut outTail: AstNode = 0
+    mut cur: AstNode = head
+    while cur != 0 {
+        let copy: AstNode = cloneNode(cur)
+        if outHead == 0 { outHead = copy } else { astSet(outTail, AstNext, copy) }
+        outTail = copy
+        cur = astGet(cur, AstNext)
+    }
+    return outHead
+}
+
+// Deep-clone one AST node and all children
+share fn cloneNode(node: AstNode) -> AstNode {
+    if node == 0 { return 0 }
+    let kind: i64 = astGet(node, AstKind)
+    let copy: AstNode = astNew(kind)
+    if copy == 0 { return 0 }
+    astSetSpan(copy, astSpan(node))
+    astSet(copy, AstOp, astGet(node, AstOp))
+    astSet(copy, AstVal, astGet(node, AstVal))
+    astSet(copy, AstName, astGet(node, AstName))
+    astSet(copy, AstNameLen, astGet(node, AstNameLen))
+    astSet(copy, AstExtra, astGet(node, AstExtra))
+    astSet(copy, AstBig, astGet(node, AstBig))
+    astSet(copy, AstType, astGet(node, AstType))
+
+    if kind == Ast.Block or kind == Ast.Call {
+        astSet(copy, AstA, cloneList(astGet(node, AstA)))
+    } else {
+        astSet(copy, AstA, cloneNode(astGet(node, AstA)))
+    }
+    astSet(copy, AstB, cloneNode(astGet(node, AstB)))
+    astSet(copy, AstC, cloneNode(astGet(node, AstC)))
+    return copy
+}

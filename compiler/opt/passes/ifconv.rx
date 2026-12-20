@@ -1,0 +1,209 @@
+summon ssa/builders
+summon opt/stats
+
+fn isPureArmOp(op: i64) -> bool {
+    return op == OpNop or op == OpIConst or op == OpCopy or op == OpAdd or op == OpSub or
+           op == OpMul or op == OpAnd or op == OpOr or op == OpXor or op == OpShl or
+           op == OpLShr or op == OpAShr or op == OpNeg or op == OpBNot or op == OpLNot or
+           op == OpEq or op == OpNe or op == OpSLt or op == OpSLe or op == OpSGt or
+           op == OpSGe or op == OpULt or op == OpULe or op == OpCtSelect
+}
+
+struct DiamondArm {
+    mergeBlk: BlockId,
+    slotRef:  SsaRef,
+    valRef:   SsaRef,
+    storeId:  InstId,
+    jmpId:    InstId
+}
+
+fn invalidDiamondArm() -> DiamondArm {
+    return DiamondArm { mergeBlk: -1, slotRef: RefNone, valRef: RefNone, storeId: 0, jmpId: 0 }
+}
+
+fn checkDiamondArm(armBlk: BlockId) -> DiamondArm {
+    mut count: i64 = 0
+    mut storeId: InstId = 0
+    mut slotRef: SsaRef = RefNone
+    mut valRef: SsaRef = RefNone
+    mut id: InstId = blockHead(armBlk)
+
+    while id != 0 {
+        let op: i64 = instOp(id)
+        if (instSec(id) & (SecFlagVolatile | SecFlagTrap)) != 0 { return invalidDiamondArm() }
+        if op == OpJmp {
+            if instNext(id) != 0 or storeId == 0 { return invalidDiamondArm() }
+            return DiamondArm {
+                mergeBlk: instImm(id),
+                slotRef:  slotRef,
+                valRef:   valRef,
+                storeId:  storeId,
+                jmpId:    id
+            }
+        }
+        count += 1
+        if count > 10 { return invalidDiamondArm() }
+        if op == OpStore64 {
+            if storeId != 0 { return invalidDiamondArm() }
+            let addr: SsaRef = instA(id)
+            if refTag(addr) != RefTagInst or instOp(refIdx(addr)) != OpAlloca { return invalidDiamondArm() }
+            if instImm(refIdx(addr)) > 8 { return invalidDiamondArm() }
+            storeId = id
+            slotRef = addr
+            valRef = instB(id)
+        } else if op == OpLoad64 {
+            let addr: SsaRef = instA(id)
+            if refTag(addr) != RefTagInst or instOp(refIdx(addr)) != OpAlloca { return invalidDiamondArm() }
+            if storeId != 0 { return invalidDiamondArm() }
+        } else if not isPureArmOp(op) {
+            return invalidDiamondArm()
+        }
+        id = instNext(id)
+    }
+    return invalidDiamondArm()
+}
+
+// Splice instructions from `srcBlk` (excluding `skipA`/`skipB`) right before `beforeId`
+fn spliceInstsBefore(dstBlk: BlockId, beforeId: InstId, srcBlk: BlockId, skipA: InstId, skipB: InstId) {
+    mut prev: InstId = 0
+    mut scan: InstId = blockHead(dstBlk)
+    while scan != 0 and scan != beforeId {
+        prev = scan
+        scan = instNext(scan)
+    }
+
+    mut cur: InstId = blockHead(srcBlk)
+    while cur != 0 {
+        let next: InstId = instNext(cur)
+        if cur != skipA and cur != skipB {
+            setInstBlock(cur, dstBlk)
+            setInstNext(cur, beforeId)
+            if prev == 0 { setBlockHead(dstBlk, cur) }
+            else { setInstNext(prev, cur) }
+            prev = cur
+        }
+        cur = next
+    }
+}
+
+fn insertOneBefore(dstBlk: BlockId, beforeId: InstId, node: InstId) {
+    mut prev: InstId = 0
+    mut scan: InstId = blockHead(dstBlk)
+    while scan != 0 and scan != beforeId {
+        prev = scan
+        scan = instNext(scan)
+    }
+    setInstBlock(node, dstBlk)
+    setInstNext(node, beforeId)
+    if prev == 0 { setBlockHead(dstBlk, node) }
+    else { setInstNext(prev, node) }
+}
+
+share fn runIfConvPass(fnId: FnId, mut stats: OptStats) -> i64 {
+    let start: BlockId = irFnBlockStart(fnId)
+    let blkCount: i64 = irFnBlockCount(fnId)
+    if blkCount < 4 or blkCount > 2048 { return 0 }
+
+    let preds: Ptr = mem_alloc(blkCount * 4)
+    mem_zero(preds, blkCount * 4)
+    for bi of 0..blkCount {
+        let s0: BlockId = blockSucc0(start + bi)
+        let s1: BlockId = blockSucc1(start + bi)
+        if s0 >= start and s0 < start + blkCount {
+            set32(preds + (s0 - start) * 4, get32(preds + (s0 - start) * 4) + 1)
+        }
+        if s1 >= start and s1 < start + blkCount {
+            set32(preds + (s1 - start) * 4, get32(preds + (s1 - start) * 4) + 1)
+        }
+    }
+
+    mut converted: i64 = 0
+
+    for bi of 0..blkCount {
+        let blk: BlockId = start + bi
+        let brId: InstId = blockTail(blk)
+        if brId == 0 or instOp(brId) != OpBr { continue }
+        let cond: SsaRef = instA(brId)
+        let thenBlk: BlockId = instB(brId)
+        let elseBlk: BlockId = instC(brId)
+        if thenBlk == elseBlk or thenBlk < start or elseBlk < start or thenBlk >= start + blkCount or
+            elseBlk >= start + blkCount {
+            continue
+        }
+        if get32(preds + (thenBlk - start) * 4) != 1 or get32(preds + (elseBlk - start) * 4) != 1 { continue }
+
+        let tArm: DiamondArm = checkDiamondArm(thenBlk)
+        if tArm.mergeBlk < 0 { continue }
+        let fArm: DiamondArm = checkDiamondArm(elseBlk)
+        if fArm.mergeBlk != tArm.mergeBlk { continue }
+        if tArm.slotRef != fArm.slotRef { continue }
+
+        let mergeBlk: BlockId = tArm.mergeBlk
+        let trueVal: SsaRef = tArm.valRef
+        let falseVal: SsaRef = fArm.valRef
+        let trueStore: InstId = tArm.storeId
+        let falseStore: InstId = fArm.storeId
+        let trueJmp: InstId = tArm.jmpId
+        let falseJmp: InstId = fArm.jmpId
+
+        spliceInstsBefore(blk, brId, thenBlk, trueStore, trueJmp)
+        spliceInstsBefore(blk, brId, elseBlk, falseStore, falseJmp)
+
+        setInstOp(falseStore, OpCtSelect)
+        setInstA(falseStore, trueVal)
+        setInstB(falseStore, falseVal)
+        setInstC(falseStore, cond)
+        setInstImm(falseStore, 0)
+        insertOneBefore(blk, brId, falseStore)
+
+        setInstB(trueStore, makeInstRef(falseStore))
+        insertOneBefore(blk, brId, trueStore)
+
+        setBlockHead(thenBlk, trueJmp)
+        setBlockTail(thenBlk, trueJmp)
+        setInstNext(trueJmp, 0)
+        setBlockHead(elseBlk, falseJmp)
+        setBlockTail(elseBlk, falseJmp)
+        setInstNext(falseJmp, 0)
+
+        let mergeRel: i64 = mergeBlk - start
+        if mergeBlk != blk and mergeBlk != start and mergeRel >= 0 and mergeRel < blkCount and
+           get32(preds + mergeRel * 4) == 2 and blockHead(mergeBlk) != 0 and instOp(blockHead(mergeBlk)) != OpPhi {
+            let ms0: BlockId = blockSucc0(mergeBlk)
+            let ms1: BlockId = blockSucc1(mergeBlk)
+            spliceInstsBefore(blk, brId, mergeBlk, 0, 0)
+            mut prev: InstId = 0
+            mut scan: InstId = blockHead(blk)
+            while scan != 0 and scan != brId {
+                prev = scan
+                scan = instNext(scan)
+            }
+            if prev != 0 {
+                setInstNext(prev, 0)
+                setBlockTail(blk, prev)
+            }
+            setBlockSuccs(blk, ms0, ms1)
+            setInstOp(brId, OpJmp)
+            setInstA(brId, RefNone)
+            setInstB(brId, RefNone)
+            setInstC(brId, RefNone)
+            setInstImm(brId, mergeBlk)
+            setInstNext(brId, 0)
+            setInstBlock(brId, mergeBlk)
+            setBlockHead(mergeBlk, brId)
+            setBlockTail(mergeBlk, brId)
+            setBlockSuccs(mergeBlk, mergeBlk, -1)
+        } else {
+            setInstOp(brId, OpJmp)
+            setInstA(brId, RefNone)
+            setInstB(brId, RefNone)
+            setInstC(brId, RefNone)
+            setInstImm(brId, mergeBlk)
+            setBlockSuccs(blk, mergeBlk, -1)
+        }
+
+        converted += 1
+        stats.ifConverted += 1
+    }
+    return converted
+}

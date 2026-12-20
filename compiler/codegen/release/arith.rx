@@ -1,0 +1,140 @@
+summon ./mem
+
+fn relAluImmExt(op: i64) -> i64 {
+    if op == OpAdd { return X64AluExtAdd }
+    if op == OpSub { return X64AluExtSub }
+    if op == OpAnd { return X64AluExtAnd }
+    if op == OpOr  { return X64AluExtOr }
+    return X64AluExtXor
+}
+
+fn relEmitRrOp(op: i64, dst: RegId, rhs: RegId) {
+    if op == OpAdd {
+        x64AddRr(dst, rhs)
+        return
+    }
+    if op == OpSub {
+        x64SubRr(dst, rhs)
+        return
+    }
+    if op == OpAnd {
+        x64AndRr(dst, rhs)
+        return
+    }
+    if op == OpOr {
+        x64OrRr(dst, rhs)
+        return
+    }
+    x64XorRr(dst, rhs)
+}
+
+fn relLeaScale(mulVal: i64) -> i64 {
+    if mulVal == 3 { return 1 }
+    if mulVal == 5 { return 2 }
+    return 3
+}
+
+share fn relEmitBinAlu(id: InstId, op: i64, a: SsaRef, b: SsaRef, homeReg: RegId, dst: RegId) {
+    if op == OpAdd and refTag(a) == RefTagInst and get8(relFusedSkip + refIdx(a)) == 3 {
+        let mulId: InstId = refIdx(a)
+        let scale: i64 = relLeaScale(instImm(refIdx(instB(mulId))))
+        let rawReg: RegId = relRefReg(instA(mulId))
+        mut baseReg: RegId = rawReg
+        if rawReg < 0 or (rawReg & 7) == 4 {
+            relLoadRef(X64Rcx, instA(mulId))
+            baseReg = X64Rcx
+        }
+        x64LeaMulAdd(dst, baseReg, scale, instImm(refIdx(b)))
+        relStatImmFold += 1
+        relCommitSpilled(id, homeReg, dst)
+        return
+    }
+
+    let regA: RegId = relRefReg(a)
+    if (op == OpAdd or op == OpSub) and regA >= 0 and regA != dst and (regA & 7) != 4 and relIsSmallImm(b) {
+        let immVal: i64 = instImm(refIdx(b))
+        if op == OpAdd or immVal != -2147483648 {
+            mut disp: i64 = -immVal
+            if op == OpAdd {
+                disp = immVal
+            }
+            x64LeaDisp(dst, regA, disp)
+            relStatImmFold += 1
+            relCommitSpilled(id, homeReg, dst)
+            return
+        }
+    }
+
+    relLoadRef(dst, a)
+    if relIsSmallImm(b) {
+        x64AluRi32(relAluImmExt(op), dst, instImm(refIdx(b)))
+        relStatImmFold += 1
+    } else {
+        let rhs: RegId = relEnsureReg(b, X64Rcx)
+        relEmitRrOp(op, dst, rhs)
+    }
+    relCommitSpilled(id, homeReg, dst)
+}
+
+share fn relEmitMul(id: InstId, a: SsaRef, b: SsaRef, homeReg: RegId, dst: RegId) {
+    if relIsSmallImm(b) {
+        let mulVal: i64 = instImm(refIdx(b))
+        let shift: i64 = exactLog2(mulVal)
+        if shift > 0 {
+            relLoadRef(dst, a)
+            x64ShiftRi8(X64ShiftShl, dst, shift)
+            relStatImmFold += 1
+            relCommitSpilled(id, homeReg, dst)
+            return
+        }
+        if mulVal == 3 or mulVal == 5 or mulVal == 9 {
+            let rawReg: RegId = relRefReg(a)
+            mut baseReg: RegId = rawReg
+            if rawReg < 0 or (rawReg & 7) == 4 {
+                relLoadRef(X64Rcx, a)
+                baseReg = X64Rcx
+            }
+            x64LeaMulAdd(dst, baseReg, relLeaScale(mulVal), 0)
+            relStatImmFold += 1
+            relCommitSpilled(id, homeReg, dst)
+            return
+        }
+    }
+    relLoadRef(dst, a)
+    let rhs: RegId = relEnsureReg(b, X64Rcx)
+    x64ImulRr(dst, rhs)
+    relCommitSpilled(id, homeReg, dst)
+}
+
+share fn relEmitDivRem(id: InstId, op: i64, a: SsaRef, b: SsaRef) {
+    if op == OpSDiv or op == OpSRem {
+        relLoadRef(X64Rax, a)
+        relLoadRef(X64Rcx, b)
+        x64TrapIfZero(X64Rcx)
+        x64TrapIfSdivOvf(X64Rax, X64Rcx)
+        x64Cqo()
+        x64IdivR(X64Rcx)
+        mut outReg: RegId = X64Rdx
+        if op == OpSDiv {
+            outReg = X64Rax
+        }
+        relStoreInst(id, outReg)
+        return
+    }
+    relLoadRef(X64Rax, a)
+    if (instSec(id) & SecFlagSecret) == 0 and refTag(b) == RefTagInst and instOp(refIdx(b)) == OpIConst {
+        if relTryMagicUdiv(op, instImm(refIdx(b))) {
+            relStoreInst(id, X64Rax)
+            return
+        }
+    }
+    relLoadRef(X64Rcx, b)
+    x64TrapIfZero(X64Rcx)
+    x64MovRi32Sext(X64Rdx, 0)
+    x64DivR(X64Rcx)
+    mut outReg: RegId = X64Rdx
+    if op == OpUDiv {
+        outReg = X64Rax
+    }
+    relStoreInst(id, outReg)
+}

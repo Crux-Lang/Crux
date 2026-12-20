@@ -1,0 +1,112 @@
+summon {
+    ./seal
+    abi/patch
+    abi/contract/entry
+}
+
+share mut eiaPatchFlags: i64 = 0
+share mut eiaRelinkBuf: i64  = 0
+
+fn eiaMapAbiErr(rc: i64) -> i64 {
+    if rc == ABI_ERR_OK { return EIA_OK }
+    if rc == ABI_ERR_HOLE_RANGE { return EIA_ERR_HOLE_RANGE }
+    if rc == ABI_ERR_HOLE_ALIGN { return EIA_ERR_HOLE_ALIGN }
+    if rc == ABI_ERR_BAD_INSN { return EIA_ERR_BAD_INSN }
+    if rc == ABI_ERR_RELOC_OVERLAP { return EIA_ERR_RELOC_OVERLAP }
+    if rc == ABI_ERR_FIELD_NOT_FOUND { return EIA_ERR_MISSING_FIELD }
+    if rc == ABI_ERR_NARROWING { return EIA_ERR_NARROW }
+    return EIA_ERR_BAD_FORMAT
+}
+
+share fn eiaPatchIsa(code: i64, clen: i64, off: i64, pkind: i64, val: i64) -> i64 {
+    let flBox: i64 = mem_alloc(8)
+    set64(flBox, eiaPatchFlags)
+    let rc: i64 = patchHole(code, clen, off, pkind, val, flBox, -1)
+    eiaPatchFlags = get64(flBox)
+    return eiaMapAbiErr(rc)
+}
+
+fn eiaHdrPolicyCheck(cEh: i64, pEh: i64) -> i64 {
+    if get16(cEh + HeaderMajor) != get16(pEh + HeaderMajor) { return EIA_ERR_MAJOR }
+    if get32(cEh + HeaderIsa) != get32(pEh + HeaderIsa) { return EIA_ERR_BAD_FORMAT }
+    if get64(pEh + HeaderEpoch) < get64(cEh + HeaderEpoch) { return EIA_ERR_EPOCH }
+    let cAuth: i64 = get64(cEh + HeaderAuth)
+    let pAuth: i64 = get64(pEh + HeaderAuth)
+    if (pAuth & (-1 - cAuth)) != 0 { return EIA_ERR_AUTH }
+    return EIA_OK
+}
+
+fn eiaResolveHole(pEh: i64, hrec: i64, valOut: i64) -> i64 {
+    let insnOff: i64 = holeOffset(hrec)
+    let pkind: i64 = holeKind(hrec)
+    let reqSz: i64 = holeRequired(hrec)
+    let th: i64 = holeType(hrec)
+    let fh: i64 = holeField(hrec)
+
+    if pkind == PATCH_X64_CALL32 or pkind == PATCH_ARM64_BL26 or pkind == PATCH_RV64_JAL20 {
+        let srec: i64 = findSymbol(pEh, th)
+        if srec == 0 { return EIA_ERR_MISSING_FIELD }
+        let targetOff: i64 = symbolOffset(srec)
+        let disp: i64 = if pkind == PATCH_X64_CALL32 { targetOff - (insnOff + 4) } else { targetOff - insnOff }
+        set64(valOut, disp)
+        return EIA_OK
+    }
+
+    let pe: i64 = findField(pEh, th, fh)
+    if pe == 0 { return EIA_ERR_MISSING_FIELD }
+    let provSz: i64 = fieldSize(pe)
+    if provSz < reqSz { return EIA_ERR_NARROW }
+    let val: i64 = if pkind == PATCH_SIZEOF_IMM or pkind == PATCH_X64_FRAME_SZ { provSz } else { fieldOffset(pe) }
+    set64(valOut, val)
+    return EIA_OK
+}
+
+share fn eiaRelinkBuffers(client: i64, csz: i64, prov: i64, psz: i64) -> i64 {
+    eiaRelinkBuf = 0
+    let vc: i64 = eiaVerifyContainer(client, csz)
+    if vc != EIA_OK { return vc }
+    let vp: i64 = eiaVerifyContainer(prov, psz)
+    if vp != EIA_OK { return vp }
+
+    let cinfo: i64 = mem_alloc(40)
+    let pinfo: i64 = mem_alloc(40)
+    eiaFindInContainer(client, csz, cinfo)
+    eiaFindInContainer(prov, psz, pinfo)
+
+    let cEoff: i64 = get64(cinfo + 8)
+    let pEoff: i64 = get64(pinfo + 8)
+    let pol: i64 = eiaHdrPolicyCheck(client + cEoff, prov + pEoff)
+    if pol != EIA_OK { return pol }
+
+    let out: i64 = mem_alloc(csz)
+    mem_copy(out, client, csz)
+    let oEh: i64 = out + cEoff
+    let pEh: i64 = prov + pEoff
+
+    let cCoff: i64 = get64(cinfo + 24)
+    let cClen: i64 = get64(cinfo + 32)
+    let cHcnt: i64 = get32(oEh + HeaderHoles)
+    let hbase: i64 = contractHoles(oEh)
+    eiaPatchFlags = get32(oEh + HeaderFlags)
+
+    let hv: i64 = validateHoles(hbase, cHcnt, cClen)
+    if hv != ABI_ERR_OK { return eiaMapAbiErr(hv) }
+
+    let valBox: i64 = mem_alloc(8)
+    for hi of 0..cHcnt {
+        let hrec: i64 = hbase + hi * HoleBytes
+        let rrc: i64 = eiaResolveHole(pEh, hrec, valBox)
+        if rrc != EIA_OK { return rrc }
+        let prc: i64 = eiaPatchIsa(out + cCoff, cClen, holeOffset(hrec), holeKind(hrec), get64(valBox))
+        if prc != EIA_OK { return prc }
+    }
+
+    set32(oEh + HeaderFlags, eiaPatchFlags)
+    set64(oEh + HeaderEpoch, get64(pEh + HeaderEpoch))
+    if get64(cinfo + 0) == CONT_ELF64 { eiaRefreshElfW64(out, csz) }
+    let src: i64 = eiaSealContainer(out, csz)
+    if src != EIA_OK { return src }
+    if get64(cinfo + 0) == CONT_ELF64 { eiaRefreshElfW128(out, csz) }
+    eiaRelinkBuf = out
+    return EIA_OK
+}

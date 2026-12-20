@@ -1,0 +1,64 @@
+summon bootstrap/core/bytes
+
+share const WideLimbs: i64 = 16
+share const WideBytes: i64 = 128
+
+// Fixed-width 1024-bit unsigned integer stored as 16 little-endian 64-bit limbs.
+share struct Wide1024 {
+    limbs: [i64; 16]
+}
+
+share fn wideZero() -> Wide1024 {
+    return Wide1024 { limbs: [0; 16] }
+}
+
+share fn wideFromU64(val: i64) -> Wide1024 {
+    mut w: Wide1024 = wideZero()
+    w.limbs[0] = val
+    return w
+}
+
+share fn wideFromPtr(src: Ptr) -> Wide1024 {
+    mut w: Wide1024 = wideZero()
+    for i of 0..WideLimbs {
+        w.limbs[i] = get64(src + i * 8)
+    }
+    return w
+}
+
+share fn Wide1024.limb(idx: i64) -> i64 {
+    if idx < 0 or idx >= WideLimbs { return 0 }
+    return .limbs[idx]
+}
+
+share fn Wide1024.add(other: Wide1024) -> Wide1024 {
+    mut out: Wide1024 = wideZero()
+    mut carry: i64 = 0
+    for i of 0..WideLimbs {
+        let limbA: i64 = .limbs[i]
+        let limbB: i64 = other.limbs[i]
+        let sum1: i64  = limbA + limbB
+        let c1: i64    = if ult64(sum1, limbA) { 1 } else { 0 }
+        let sum2: i64  = sum1 + carry
+        let c2: i64    = if ult64(sum2, sum1) { 1 } else { 0 }
+        out.limbs[i] = sum2
+        carry = c1 | c2
+    }
+    return out
+}
+
+share fn Wide1024.sub(other: Wide1024) -> Wide1024 {
+    mut out: Wide1024 = wideZero()
+    mut borrow: i64 = 0
+    for i of 0..WideLimbs {
+        let limbA: i64 = .limbs[i]
+        let limbB: i64 = other.limbs[i]
+        let diff1: i64 = limbA - limbB
+        let b1: i64    = if ult64(limbA, limbB) { 1 } else { 0 }
+        let diff2: i64 = diff1 - borrow
+        let b2: i64    = if ult64(diff1, borrow) { 1 } else { 0 }
+        out.limbs[i] = diff2
+        borrow = b1 | b2
+    }
+    return out
+}

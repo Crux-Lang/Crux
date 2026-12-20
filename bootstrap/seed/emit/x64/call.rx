@@ -1,0 +1,435 @@
+summon ./say
+
+share fn x64NormNarrow(ty: i64) -> i64 {
+    let bits: i64 = typeBits(ty)
+    if bits == 0 {
+        x64ZeroRax()
+        return 0
+    }
+    if bits < 64 {
+        if typeSigned(ty) == 1 {
+            let sh: i64 = 64 - bits
+            emitByte(0x48) emitByte(0xC1) emitByte(0xE0) emitByte(sh) // shl rax, sh
+            emitByte(0x48) emitByte(0xC1) emitByte(0xF8) emitByte(sh) // sar rax, sh (sign-extend)
+        } else {
+            x64MovRcx((1 << bits) - 1)
+            emitByte(0x48) emitByte(0x21) emitByte(0xC8)              // and rax, rcx (zero-extend)
+        }
+    }
+    return 0
+}
+
+share fn x64NormWide(ty: i64) -> i64 {
+    let bits: i64 = typeBits(ty)
+    if bits == 1024 { return 0 }
+    x64MovRdiRsp()
+    x64MovRsiImm32(bits)
+    x64MovRdxImm32(typeSigned(ty))
+    x64CallHelper(X64Helper.Norm1024)
+    return 0
+}
+
+share fn x64Convert(src: i64, dst: i64) -> i64 {
+    let sw: bool = typeWide(src)
+    let dw: bool = typeWide(dst)
+    if not sw and dw {
+        if typeBits(src) == 0 { x64ZeroRax() }
+        x64SubRsp(128)
+        x64MovRdiRsp()
+        emitByte(0x48) emitByte(0x89) emitByte(0xC6)           // mov rsi, rax
+        x64MovRdxImm32(typeSigned(src))
+        x64CallHelper(X64Helper.Widen1024)
+        x64NormWide(dst)
+        return 0
+    }
+    if sw and not dw {
+        emitByte(0x48) emitByte(0x8B) emitByte(0x04) emitByte(0x24) // mov rax, [rsp]
+        x64AddRsp(128)
+        x64NormNarrow(dst)
+        return 0
+    }
+    if sw and dw {
+        if typeConcrete(src) != typeConcrete(dst) { x64NormWide(dst) }
+        return 0
+    }
+    if typeConcrete(src) != typeConcrete(dst) or typeBits(dst) == 0 {
+        x64NormNarrow(dst)
+    }
+    return 0
+}
+
+share fn x64TestTruthy(ty: i64) -> i64 {
+    if typeWide(ty) {
+        x64MovRdiRsp()
+        x64CallHelper(X64Helper.Truthy1024)
+        x64AddRsp(128)
+    }
+    x64TestRax()
+    return 0
+}
+
+share fn x64EmitExprAs(node: i64, dst: i64) -> i64 {
+    let src: i64 = emitExprType(node)
+    x64EmitExpr(node)
+    x64Convert(src, dst)
+    return 0
+}
+
+fn x64LoadNarrow(args: i64, bytes: i64) -> i64 {
+    x64EmitExpr(args)
+    when bytes {
+        1 => { emitByte(0x48) emitByte(0x0F) emitByte(0xB6) emitByte(0x00) } // movzx rax, byte [rax]
+        2 => { emitByte(0x48) emitByte(0x0F) emitByte(0xB7) emitByte(0x00) } // movzx rax, word [rax]
+        4 => { emitByte(0x8B) emitByte(0x00) }                               // mov eax, [rax]
+        _ => { emitByte(0x48) emitByte(0x8B) emitByte(0x00) }                // mov rax, [rax]
+    }
+    return 0
+}
+
+fn x64StoreNarrow(args: i64, bytes: i64) -> i64 {
+    x64EmitExpr(args)
+    emitByte(0x50)                                                           // push rax (addr)
+    x64EmitExprAs(astGet(args, AstNext), TyI64)
+    emitByte(0x59)                                                           // pop rcx (addr)
+    when bytes {
+        1 => { emitByte(0x88) emitByte(0x01) }                               // mov [rcx], al
+        2 => { emitByte(0x66) emitByte(0x89) emitByte(0x01) }                // mov [rcx], ax
+        4 => { emitByte(0x89) emitByte(0x01) }                               // mov [rcx], eax
+        _ => { emitByte(0x48) emitByte(0x89) emitByte(0x01) }                // mov [rcx], rax
+    }
+    return 0
+}
+
+fn x64LoadWide(args: i64, bytes: i64) -> i64 {
+    x64EmitExpr(args)
+    x64SubRsp(128)
+    emitByte(0x50)                                             // push rax (src addr)
+    if bytes < 128 {
+        emitByte(0x48) emitByte(0x8D) emitByte(0x7C) emitByte(0x24) emitByte(0x08) // lea rdi, [rsp+8]
+        emitByte(0x48) emitByte(0x31) emitByte(0xF6)           // xor rsi, rsi (zero fill)
+        emitByte(0x48) emitByte(0x31) emitByte(0xD2)           // xor rdx, rdx (unsigned)
+        x64CallHelper(X64Helper.Widen1024)
+    }
+    emitByte(0x5E)                                             // pop rsi (src addr)
+    x64MovRdiRsp()
+    x64MovRdxImm32(bytes)
+    x64CallHelper(X64Helper.CopyBytes)
+    return 0
+}
+
+fn x64StoreWide(args: i64, bytes: i64, ty: i64) -> i64 {
+    x64EmitExpr(args)
+    emitByte(0x50)                                             // push rax (dst addr)
+    x64EmitExprAs(astGet(args, AstNext), ty)
+    emitByte(0x48) emitByte(0x8B) emitByte(0xBC) emitByte(0x24) emitU32(128) // mov rdi, [rsp+128]
+    x64MovRsiRsp()
+    x64MovRdxImm32(bytes)
+    x64CallHelper(X64Helper.CopyBytes)
+    x64AddRsp(136)
+    x64ZeroRax()
+    return 0
+}
+
+fn x64TryMemBuiltin(name: i64, len: i64, args: i64) -> bool {
+    if word_eq(name, 0, len, "load8")     { x64LoadNarrow(args, 1) return true }
+    if word_eq(name, 0, len, "load16")    { x64LoadNarrow(args, 2) return true }
+    if word_eq(name, 0, len, "load32")    { x64LoadNarrow(args, 4) return true }
+    if word_eq(name, 0, len, "load64")    { x64LoadNarrow(args, 8) return true }
+    if word_eq(name, 0, len, "load128")   { x64LoadWide(args, 16) return true }
+    if word_eq(name, 0, len, "load256")   { x64LoadWide(args, 32) return true }
+    if word_eq(name, 0, len, "load512")   { x64LoadWide(args, 64) return true }
+    if word_eq(name, 0, len, "load1024")  { x64LoadWide(args, 128) return true }
+    if word_eq(name, 0, len, "store8")    { x64StoreNarrow(args, 1) return true }
+    if word_eq(name, 0, len, "store16")   { x64StoreNarrow(args, 2) return true }
+    if word_eq(name, 0, len, "store32")   { x64StoreNarrow(args, 4) return true }
+    if word_eq(name, 0, len, "store64")   { x64StoreNarrow(args, 8) return true }
+    if word_eq(name, 0, len, "store128")  { x64StoreWide(args, 16, TyU128) return true }
+    if word_eq(name, 0, len, "store256")  { x64StoreWide(args, 32, TyU256) return true }
+    if word_eq(name, 0, len, "store512")  { x64StoreWide(args, 64, TyU512) return true }
+    if word_eq(name, 0, len, "store1024") { x64StoreWide(args, 128, TyU1024) return true }
+    return false
+}
+
+// Emit write syscall for string literal say()
+fn x64EmitSayStr(node: i64) -> i64 {
+    let len: i64 = astGet(node, AstNameLen)
+    let tmp: i64 = mem_alloc(len + 2)
+    mem_copy(tmp, astGet(node, AstName), len)
+    set8(tmp + len, 10)
+    let ro: i64 = addRoString(tmp, len + 1)
+    x64MovRaxImm32(X64LinuxWrite)
+    x64MovRdiImm32(1)
+    x64MovRsiPatch(X64Helper.RoAddr, ro)
+    x64MovRdxImm32(len + 1)
+    x64EmitOsSyscall()
+    return 0
+}
+
+fn x64EmitSay(args: i64) -> i64 {
+    emitOsMask |= 2
+    if args != 0 and astGet(args, AstKind) == Ast.Str {
+        return x64EmitSayStr(args)
+    }
+    let ty: i64 = emitExprType(args)
+    if typeWide(ty) or (typeBits(ty) == 64 and typeSigned(ty) == 0) {
+        if typeWide(ty) { x64EmitExpr(args) } else { x64EmitExprAs(args, TyU1024) }
+        x64MovRdiRsp()
+        x64MovRsiImm32(typeSigned(ty))
+        x64CallHelper(X64Helper.Say1024)
+        x64AddRsp(128)
+        return 0
+    }
+    x64EmitExpr(args)
+    emitByte(0x48) emitByte(0x89) emitByte(0xC7)               // mov rdi, rax
+    x64CallHelper(X64Helper.Say64)
+    return 0
+}
+
+// Emit Linux-ABI syscall() builtin with up to 6 arguments
+fn x64EmitSyscallCall(args: i64) -> i64 {
+    let arr: i64 = mem_alloc(8 * 8)
+    mut cnt: i64 = 0
+    mut cur: i64 = args
+    while cur != 0 and cnt < 8 {
+        set64(arr + cnt * 8, cur)
+        cur = astGet(cur, AstNext)
+        cnt += 1
+    }
+    for i of 0..cnt {
+        x64EmitExprAs(get64(arr + i * 8), TyI64)
+        emitByte(0x50)                                         // push rax (syscall arg)
+    }
+    mut idx: i64 = cnt - 1
+    while idx >= 0 {
+        when idx {
+            6 => { emitByte(0x41) emitByte(0x59) } // pop r9  (arg6)
+            5 => { emitByte(0x41) emitByte(0x58) } // pop r8  (arg5)
+            4 => { emitByte(0x41) emitByte(0x5A) } // pop r10 (arg4, Linux syscall ABI)
+            3 => { emitByte(0x5A) }                // pop rdx (arg3)
+            2 => { emitByte(0x5E) }                // pop rsi (arg2)
+            1 => { emitByte(0x5F) }                // pop rdi (arg1)
+            _ => { emitByte(0x58) }                // pop rax (syscall nr)
+        }
+        idx -= 1
+    }
+    if emitX64Os == X64Os.Linux {
+        x64Syscall()
+    } else {
+        emitOsMask |= 7
+        x64CallHelper(X64Helper.OsSyscall)
+    }
+    return 0
+}
+
+fn x64TryBuiltinCall(name: i64, len: i64, args: i64) -> bool {
+    if x64TryMemBuiltin(name, len, args) { return true }
+    if word_eq(name, 0, len, "say")     { x64EmitSay(args) return true }
+    if word_eq(name, 0, len, "syscall") { x64EmitSyscallCall(args) return true }
+    if word_eq(name, 0, len, "os_mem_alloc_rw") and emitFindFn(name, len) < 0 {
+        x64EmitSyscallCall(cslAllocArgs(args))
+        return true
+    }
+    if word_eq(name, 0, len, "os_mem_free") and emitFindFn(name, len) < 0 {
+        x64EmitSyscallCall(cslFreeArgs(args))
+        return true
+    }
+    return false
+}
+
+fn x64PopCallRegs(cnt: i64) -> i64 {
+    mut idx: i64 = cnt - 1
+    while idx >= 0 {
+        when idx {
+            5 => { emitByte(0x41) emitByte(0x59) } // pop r9
+            4 => { emitByte(0x41) emitByte(0x58) } // pop r8
+            3 => { emitByte(0x59) }                // pop rcx
+            2 => { emitByte(0x5A) }                // pop rdx
+            1 => { emitByte(0x5E) }                // pop rsi
+            _ => { emitByte(0x5F) }                // pop rdi
+        }
+        idx -= 1
+    }
+    return 0
+}
+
+fn x64EmitUserCall(idx: i64, args: i64) -> i64 {
+    let rec: i64 = emitFns + idx * FnRecSize
+    let sret: bool = typeWide(get64(rec + FnRecRet))
+    let arr: i64 = mem_alloc(16 * 8)
+    let tys: i64 = mem_alloc(16 * 8)
+    mut cnt: i64 = 0
+    mut cur: i64 = args
+    mut param: i64 = get64(rec + FnRecParamNode)
+    mut wide: i64 = 0
+    while cur != 0 and cnt < 16 {
+        set64(arr + cnt * 8, cur)
+        mut pty: i64 = TyI64
+        if param != 0 {
+            pty = astGet(param, AstType)
+            param = astGet(param, AstNext)
+        }
+        set64(tys + cnt * 8, pty)
+        if typeWide(pty) { wide += 1 }
+        cur = astGet(cur, AstNext)
+        cnt += 1
+    }
+    if cur != 0 {
+        emitErr = 70
+        return 0
+    }
+
+    mut slots: i64 = cnt
+    if sret { slots += 1 }
+    let extra: i64 = if slots > 6 { slots - 6 } else { 0 }
+    let sbytes: i64 = alignUp(extra * 8, 16)
+    let wbytes: i64 = wide * 128
+
+    if sret { x64SubRsp(128) }
+    if wbytes + sbytes > 0 { x64SubRsp(wbytes + sbytes) }
+
+    mut pushed: i64 = 0
+    mut slot: i64 = 0
+    if sret {
+        emitByte(0x48) emitByte(0x8D) emitByte(0x84) emitByte(0x24) emitU32(sbytes + wbytes) // lea rax, [rsp+sret]
+        emitByte(0x50)                                         // push rax (sret ptr)
+        pushed = 1
+        slot = 1
+    }
+
+    mut widx: i64 = 0
+    for i of 0..cnt {
+        let pty: i64 = get64(tys + i * 8)
+        if typeWide(pty) {
+            x64EmitExprAs(get64(arr + i * 8), pty)
+            x64LeaRdiRsp(128 + pushed * 8 + sbytes + widx * 128)
+            x64MovRsiRsp()
+            x64CallHelper(X64Helper.Copy128)
+            x64AddRsp(128)
+            emitByte(0x48) emitByte(0x8D) emitByte(0x84) emitByte(0x24) emitU32(pushed * 8 + sbytes + widx * 128) // lea rax, [rsp+wideArg]
+            widx += 1
+        } else {
+            x64EmitExprAs(get64(arr + i * 8), pty)
+        }
+        if slot < 6 {
+            emitByte(0x50)                                     // push rax (reg arg)
+            pushed += 1
+        } else {
+            emitByte(0x48) emitByte(0x89) emitByte(0x84) emitByte(0x24) emitU32((pushed + slot - 6) * 8) // mov [rsp+slot], rax
+        }
+        slot += 1
+    }
+
+    x64PopCallRegs(pushed)
+    x64CallFn(idx)
+    if wbytes + sbytes > 0 { x64AddRsp(wbytes + sbytes) }
+    return 0
+}
+
+share fn x64EmitCall(node: i64) -> i64 {
+    let name: i64 = astGet(node, AstName)
+    let len: i64 = astGet(node, AstNameLen)
+    let args: i64 = astGet(node, AstA)
+    if x64TryBuiltinCall(name, len, args) { return 0 }
+    let idx: i64 = emitFindFn(name, len)
+    if idx < 0 {
+        emitErr = 30
+        return 0
+    }
+    return x64EmitUserCall(idx, args)
+}
+
+fn x64WideShift(op: i64, ty: i64, lhs: i64, rhs: i64) -> i64 {
+    x64EmitExprAs(lhs, ty)
+    let rty: i64 = emitExprType(rhs)
+    x64EmitExpr(rhs)
+    if typeWide(rty) {
+        emitByte(0x48) emitByte(0x8B) emitByte(0x04) emitByte(0x24) // mov rax, [rsp] (low shift limb)
+        x64AddRsp(128)
+    }
+    x64MovRdiRsp()
+    emitByte(0x48) emitByte(0x89) emitByte(0xC6)               // mov rsi, rax (shift count)
+    mut mode: i64 = WideShift.Left
+    if op == Tok.Shr {
+        mode = if typeSigned(ty) == 1 { WideShift.RightSigned } else { WideShift.RightUnsigned }
+    }
+    x64MovRdxImm32(mode)
+    x64CallHelper(X64Helper.Shift1024)
+    x64NormWide(ty)
+    return 0
+}
+
+fn x64WideAlu(op: i64, ty: i64) -> i64 {
+    mut alu: i64 = WideAlu.Add
+    when op {
+        Tok.Minus => { alu = WideAlu.Sub }
+        Tok.Amp   => { alu = WideAlu.And }
+        Tok.Pipe  => { alu = WideAlu.Or }
+        Tok.Caret => { alu = WideAlu.Xor }
+        _         => {}
+    }
+    x64LeaRdiRsp(128)
+    x64MovRsiRsp()
+    x64MovRdxImm32(alu)
+    x64CallHelper(X64Helper.Alu1024)
+    x64AddRsp(128)
+    x64NormWide(ty)
+    return 0
+}
+
+fn x64WideDiv(op: i64, ty: i64) -> i64 {
+    x64SubRsp(128)
+    x64LeaRdiRsp(256)
+    x64LeaRsiRsp(128)
+    x64MovRdxRsp()
+    if typeSigned(ty) == 1 { x64CallHelper(X64Helper.Sdiv1024) }
+    else { x64CallHelper(X64Helper.Udiv1024) }
+    if op == Tok.Percent {
+        x64LeaRdiRsp(256)
+        x64MovRsiRsp()
+        x64CallHelper(X64Helper.Copy128)
+    }
+    x64AddRsp(256)
+    x64NormWide(ty)
+    return 0
+}
+
+fn x64WideCmp(op: i64, ty: i64) -> i64 {
+    x64LeaRdiRsp(128)
+    x64MovRsiRsp()
+    x64MovRdxImm32(typeSigned(ty))
+    x64CallHelper(X64Helper.Cmp1024)
+    x64AddRsp(256)
+    x64CmpRaxImm8(0)
+    mut cc: i64 = X64SetEq
+    when op {
+        Tok.Ne => { cc = X64SetNe }
+        Tok.Lt => { cc = X64SetLt }
+        Tok.Le => { cc = X64SetLe }
+        Tok.Gt => { cc = X64SetGt }
+        Tok.Ge => { cc = X64SetGe }
+        _      => {}
+    }
+    x64SetccAl(cc)
+    return 0
+}
+
+share fn x64EmitWideBin(op: i64, ty: i64, lhs: i64, rhs: i64) -> i64 {
+    if op == Tok.Shl or op == Tok.Shr {
+        return x64WideShift(op, ty, lhs, rhs)
+    }
+    x64EmitExprAs(lhs, ty)
+    x64EmitExprAs(rhs, ty)
+    when op {
+        Tok.Plus | Tok.Minus | Tok.Amp | Tok.Pipe | Tok.Caret => { return x64WideAlu(op, ty) }
+        Tok.Star => {
+            x64LeaRdiRsp(128)
+            x64MovRsiRsp()
+            x64CallHelper(X64Helper.Mul1024)
+            x64AddRsp(128)
+            x64NormWide(ty)
+            return 0
+        }
+        Tok.Slash | Tok.Percent => { return x64WideDiv(op, ty) }
+        _ => { return x64WideCmp(op, ty) }
+    }
+}

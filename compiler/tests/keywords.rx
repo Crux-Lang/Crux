@@ -1,0 +1,124 @@
+summon {
+    ./harness
+    ssa/lower/module
+    ssa/verify
+    opt/pipeline
+    codegen/release/driver
+    link/elf64
+}
+
+fn kwCompileAndRun(tmpl: Ptr, binPath: Ptr) -> i64 {
+    resetDiags()
+    let src: Ptr = makeCode(tmpl)
+    registerDiagFile(0, "kw_test.rx", src, str_len(src))
+    let ts: Ptr = lexSource(0, src, str_len(src), true)
+    let tree: Ptr = parseModule(ts)
+    if hasDiagErrors() { return -1001 }
+    let trees: Ptr = mem_alloc(8)
+    let fids: Ptr = mem_alloc(8)
+    set64(trees, tree)
+    set64(fids, 0)
+    if not typeCheckProgram(trees, fids, 1) { return -1002 }
+    lowerProgram()
+    if verifyIrModule() != 0 { return -1003 }
+    runReleaseOptPipeline()
+    if not compileReleaseX64Module() { return -1004 }
+    let img: Ptr = linkElf64(ElfArchX64)
+    if img == 0 { return -1005 }
+    write_whole_file(binPath, img, elfOutLen, 493)
+    let rc: i64 = runBinary(binPath)
+    os_unlink(binPath)
+    return rc
+}
+
+fn kwCheckRejected(tmpl: Ptr) -> bool {
+    resetDiags()
+    let src: Ptr = makeCode(tmpl)
+    registerDiagFile(0, "kw_neg.rx", src, str_len(src))
+    let ts: Ptr = lexSource(0, src, str_len(src), true)
+    let tree: Ptr = parseModule(ts)
+    if hasDiagErrors() { return true }
+    let trees: Ptr = mem_alloc(8)
+    let fids: Ptr = mem_alloc(8)
+    set64(trees, tree)
+    set64(fids, 0)
+    return not typeCheckProgram(trees, fids, 1) or hasDiagErrors()
+}
+
+share fn runKeywordTests() -> i64 {
+    put_str("[Keywords] End-to-end 39-keyword live execution and negative gates\n")
+
+    let buf: Ptr = mem_alloc(4096)
+    mut pos: i64 = 0
+    pos = appendText(buf, pos, "share alias Score = i64\nshare const Bonus: Score = 10\n")
+    pos = appendText(buf, pos, "share spec Measurable $ fn measure() -> i64 `\n")
+    pos = appendText(buf, pos, "share struct Item: Measurable $ val: i64 `\n")
+    pos = appendText(buf, pos, "share fn Item.measure() -> i64 $ return .val * 2 `\n")
+    pos = appendText(buf, pos, "share fn measureAny<T: Measurable>(x: T) -> i64 $ return x.measure() `\n")
+    pos = appendText(buf, pos, "share enum Kind $ Empty, Full(i64) `\n")
+    pos = appendText(
+        buf, pos, "share bake fn tri(n: i64) -> i64 $ mut s: i64 = 0\n for i of 1..=n $ s += i `\n return s `\n"
+    )
+    pos = appendText(buf, pos, "fn mayFail(b: bool) -> i64 ! i64 $ if b $ fail 7 `\n return 20 `\n")
+    pos = appendText(buf, pos, "fn takeMoved(x: i64) -> i64 $ return x + 1 `\n")
+    pos = appendText(buf, pos, "fn spWork(sh: i64) -> i64 $ unchecked $ store64(sh, 11) `\n return 0 `\n")
+    pos = appendText(buf, pos, "fn runAfter(sh: i64) -> i64 $ after $ unchecked $ store64(sh, 5) ` `\n return 1 `\n")
+    pos = appendText(buf, pos, "fn main() -> i64 $\n")
+    pos = appendText(buf, pos, "  let b: i64 = bake $ tri(4) `\n  mut tot: Score = Bonus + b\n")
+    pos = appendText(buf, pos, "  let it = Item $ val: 6 `\n  tot += measureAny(it)\n")
+    pos = appendText(buf, pos, "  let k: Kind = Kind.Full(4)\n")
+    pos = appendText(buf, pos, "  let kv: i64 = when k $ Kind.Empty => 0, Kind.Full(n) => n, _ => 0 `\n")
+    pos = appendText(buf, pos, "  if (true and not false) or false $ tot += kv ` else $ tot -= 50 `\n")
+    pos = appendText(
+        buf, pos, "  mut ls: i64 = 0\n  for i of 0..6 $ if i == 2 $ continue `\n if i == 5 $ break `\n ls += i `\n"
+    )
+    pos = appendText(buf, pos, "  mut w: i64 = 0\n  while w < 3 $ w += 1 `\n  tot += ls + w\n")
+    pos = appendText(buf, pos, "  let own: i64 = 8\n  tot += takeMoved(pass own)\n")
+    pos = appendText(buf, pos, "  let opt: i64? = none\n  tot += opt ?? 4\n")
+    pos = appendText(
+        buf, pos,
+        "  let r1: i64 = mayFail(false) catch 0\n  let r2: i64 = mayFail(true) catch e $ e + 1 `\n  tot += r1 + r2\n"
+    )
+    pos = appendText(buf, pos, "  let sc: secret i64 = ct_select(true, 6, 99)\n  tot += release_secret(sc)\n")
+    pos = appendText(buf, pos, "  let dt: taint i64 = 3\n  tot += bless_clean(dt)\n")
+    pos = appendText(buf, pos,
+        str_join(
+            "  mut sh: i64 = 0\n  unchecked $ sh = syscall(9, 0, 4096, 3, 33, -1, 0)\n",
+            " store64(sh, 0)\n store64(sh + 8, 0) `\n"
+        ))
+    pos = appendText(buf, pos, "  with secret extent ext(512) $ tot += runAfter(sh + 8) `\n")
+    pos = appendText(buf, pos, "  with $ spawn spWork(sh) `\n")
+    pos = appendText(buf, pos, "  mut sv: i64 = 0\n  mut av: i64 = 0\n")
+    pos = appendText(buf, pos, "  unchecked $ sv = load64(sh)\n av = load64(sh + 8)\n syscall(11, sh, 4096) `\n")
+    pos = appendText(buf, pos, "  if false $ panic(\"no\") `\n")
+    pos = appendText(buf, pos, "  return tot + sv + av `\n")
+
+    checkEq("all core keywords + <T: Spec> method live exec == 114", kwCompileAndRun(buf, "/tmp/kw39_live"), 114)
+
+    checkTrue("pass use-after-move rejected", kwCheckRejected(
+        str_join(
+            "fn f(x: i64) -> i64 $ return x `\nfn main() -> i64 $ let a: i64 = 1\n",
+            " let b: i64 = f(pass a)\n return a + b `\n"
+        )))
+    checkTrue(
+        "secret branch leak rejected",
+        kwCheckRejected("fn main() -> i64 $ let s: secret i64 = 1\n if s == 1 $ return 1 `\n return 0 `\n")
+    )
+    checkTrue("taint sink leak rejected", kwCheckRejected(
+        str_join(
+            "fn take(x: i64) -> i64 $ return x `\nfn main() -> i64 $ let t: taint i64 = 5\n",
+            " return take(t) `\n"
+        )))
+    checkTrue("unchecked gate enforced", kwCheckRejected("fn main() -> i64 $ return load64(0) `\n"))
+    checkTrue("fail in infallible fn rejected", kwCheckRejected("fn main() -> i64 $ fail 1 `\n"))
+    checkTrue(
+        "spawn outside with rejected",
+        kwCheckRejected("fn w() -> i64 $ return 0 `\nfn main() -> i64 $ spawn w()\n return 0 `\n")
+    )
+    checkTrue("as cast forbidden in expr", kwCheckRejected("fn main() -> i64 $ let x: i64 = 1\n return x as i32 `\n"))
+    checkTrue(
+        "spec missing method rejected",
+        kwCheckRejected("spec S $ fn go() -> i64 `\nstruct Bad: S $ x: i64 `\nfn main() -> i64 $ return 0 `\n")
+    )
+    return 0
+}

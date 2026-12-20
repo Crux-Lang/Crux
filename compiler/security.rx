@@ -1,0 +1,82 @@
+summon codegen/release/driver
+
+share const CertOk: i64         = 0
+share const CertErrBranch: i64  = 1
+share const CertErrDiv: i64     = 2
+share const CertErrWipe: i64    = 3
+share const CertErrWitness: i64 = 4
+share const CertErrElf: i64     = 5
+
+const ElfPtLoad: i64  = 1
+const ElfWxMask: i64  = 3
+
+fn isSecretRef(ref: SsaRef) -> bool {
+    return refTag(ref) == RefTagInst and (instSec(refIdx(ref)) & SecFlagSecret) != 0
+}
+
+// Return true if the optimizer populated a non-zero 256-bit witness digest
+share fn hasOptWitness() -> bool {
+    if optWitnessHash == 0 { return false }
+    return get64(optWitnessHash) != 0 or get64(optWitnessHash + 8) != 0 or get64(optWitnessHash + 16) != 0 or
+        get64(optWitnessHash + 24) != 0
+}
+
+// Verify constant-time rules across live IR instructions and secret wipes
+share fn certifyIr(checkRelease: bool, wipesOk: bool) -> i64 {
+    if checkRelease and not wipesOk {
+        return CertErrWipe
+    }
+    if checkRelease and not hasOptWitness() {
+        return CertErrWitness
+    }
+
+    mut secretFns: i64 = 0
+    for fnId of 0..irFnCount {
+        if checkRelease and not icfFnIsLive(fnId) { continue }
+        if irFnIsSecret(fnId) { secretFns += 1 }
+        let start: BlockId = irFnBlockStart(fnId)
+        let end: BlockId   = start + irFnBlockCount(fnId)
+        for blk of start..end {
+            if checkRelease and not blockIsLive(blk) { continue }
+            mut id: InstId = blockHead(blk)
+            while id != 0 {
+                let op: i64 = instOp(id)
+                if op == OpBr and isSecretRef(instA(id)) { return CertErrBranch }
+                if op == OpSDiv or op == OpSRem or op == OpUDiv or op == OpURem {
+                    if isSecretRef(instA(id)) or isSecretRef(instB(id)) {
+                        return CertErrDiv
+                    }
+                }
+                id = instNext(id)
+            }
+        }
+    }
+
+    if checkRelease and relSecWipedFns != secretFns {
+        return CertErrWitness
+    }
+    return CertOk
+}
+
+// Verify ELF64 program headers obey W^X (no writable+executable PT_LOAD) and W64 invariants
+share fn certifyElf64(img: Ptr, len: ByteLen) -> i64 {
+    if img == 0 or len < 120 { return CertErrElf }
+    let phoff: i64 = get64(img + 32)
+    let phent: i64 = get16(img + 54)
+    let phnum: i64 = get16(img + 56)
+    if phoff < 0 or phent < 8 or phoff + phnum * phent > len { return CertErrElf }
+    for i of 0..phnum {
+        let ph: Ptr    = img + phoff + i * phent
+        let ptype: i64 = get32(ph + 0)
+        let flags: i64 = get32(ph + 4)
+        if ptype == ElfPtLoad and (flags & ElfWxMask) == ElfWxMask {
+            return CertErrElf
+        }
+    }
+
+    for i of 0..mcW64Cnt {
+        let rec: Ptr = mcW64Buf + i * 64
+        if get64(rec + 56) != 0 or get32(rec + 12) != 0 { return CertErrElf }
+    }
+    return CertOk
+}

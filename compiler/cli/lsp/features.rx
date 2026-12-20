@@ -1,0 +1,534 @@
+// LSP feature response builders: symbols, hover, definition, completion, formatting,
+// lexer-backed semantic tokens, and plain-English diagnostic entries.
+
+summon {
+    ./index
+    tools/fmt
+}
+
+// Semantic token types matching vscode-crux TOKEN_TYPES (github.com/Crux-Lang/vscode-crux).
+const SemFn: i64      = 0
+const SemStruct: i64  = 1
+const SemEnum: i64    = 2
+const SemVar: i64     = 3
+const SemParam: i64   = 4
+const SemKeyword: i64 = 5
+const SemNumber: i64  = 6
+const SemString: i64  = 7
+const SemComment: i64 = 8
+const SemOp: i64      = 9
+const SemType: i64    = 10
+
+// Semantic token modifier bitmasks matching TOKEN_MODIFIERS in providers.js.
+const ModDecl: i64       = 1
+const ModReadonly: i64   = 2
+const ModSecret: i64     = 4
+const ModTainted: i64    = 8
+const ModUnchecked: i64  = 16
+const ModBakePure: i64   = 32
+const ModOsContract: i64 = 64
+
+fn isAlphaCh(ch: i64) -> bool {
+    return (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or ch == '_'
+}
+
+fn isDigitCh(ch: i64) -> bool {
+    return ch >= '0' and ch <= '9'
+}
+
+fn isIdentCh(ch: i64) -> bool {
+    return isAlphaCh(ch) or isDigitCh(ch)
+}
+
+fn wireRange(line0: i64, colStart: i64, colEnd: i64) {
+    wireOpen()
+    wireStr("\"start\":")
+    wireOpen()
+    wireStr("\"line\":")
+    wireInt(line0)
+    wireStr(",\"character\":")
+    wireInt(colStart)
+    wireClose()
+    wireStr(",\"end\":")
+    wireOpen()
+    wireStr("\"line\":")
+    wireInt(line0)
+    wireStr(",\"character\":")
+    wireInt(colEnd)
+    wireClose()
+    wireClose()
+}
+
+fn wordAtPos(src: Ptr, len: ByteLen, line0: i64, col0: i64) -> Ptr {
+    mut curLine: i64 = 0
+    mut idx: i64 = 0
+    while idx < len and curLine < line0 {
+        if get8(src + idx) == '\n' { curLine += 1 }
+        idx += 1
+    }
+    let pos: i64 = idx + col0
+    if pos < 0 or pos >= len { return 0 }
+    mut start: i64 = pos
+    mut endPos: i64 = pos
+    while start > idx and isIdentCh(get8(src + start - 1)) { start -= 1 }
+    while endPos < len and isIdentCh(get8(src + endPos)) { endPos += 1 }
+    if endPos <= start { return 0 }
+    return dupSlice(src + start, endPos - start)
+}
+
+share fn wireDocumentSymbols() {
+    wireByte('[')
+    for i of 0..lspSymCount() {
+        if i > 0 { wireByte(',') }
+        let sym: LspSym = lspSymAt(i)
+        let nlen: ByteLen = str_len(sym.name)
+        wireOpen()
+        wireStr("\"name\":")
+        wireJsonStr(sym.name, nlen)
+        wireStr(",\"kind\":")
+        wireInt(sym.kind)
+        wireStr(",\"range\":")
+        wireRange(sym.line, sym.col, sym.col + nlen)
+        wireStr(",\"selectionRange\":")
+        wireRange(sym.line, sym.col, sym.col + nlen)
+        wireClose()
+    }
+    wireByte(']')
+}
+
+fn findScopedLocalIdx(word: Ptr, line0: i64) -> i64 {
+    mut bestIdx: i64 = -1
+    mut bestLine: i64 = -1
+    for i of 0..lspLocalCount() {
+        let loc: LspLocal = lspLocalAt(i)
+        if line0 >= loc.scopeStart and line0 <= loc.scopeEnd and
+           loc.line <= line0 and str_eq(loc.name, word) {
+            if loc.line >= bestLine {
+                bestLine = loc.line
+                bestIdx = i
+            }
+        }
+    }
+    return bestIdx
+}
+
+share fn wireHover(src: Ptr, len: ByteLen, line0: i64, col0: i64) {
+    let word: Ptr = wordAtPos(src, len, line0, col0)
+    if word == 0 {
+        wireStr("null")
+        return
+    }
+    mut sig: Ptr = 0
+    let locIdx: i64 = findScopedLocalIdx(word, line0)
+    if locIdx >= 0 {
+        sig = lspLocalAt(locIdx).sig
+    } else {
+        for i of 0..lspSymCount() {
+            let sym: LspSym = lspSymAt(i)
+            if str_eq(sym.name, word) {
+                sig = sym.sig
+                break
+            }
+        }
+        if sig == 0 {
+            for i of 0..lspExtCount() {
+                let ext: LspExtSym = lspExtAt(i)
+                if str_eq(ext.name, word) {
+                    sig = ext.sig
+                    break
+                }
+            }
+        }
+    }
+    if sig == 0 {
+        wireStr("null")
+        return
+    }
+    wireOpen()
+    wireStr("\"contents\":")
+    wireOpen()
+    wireStr("\"kind\":\"markdown\",\"value\":")
+    let sigLen: ByteLen = str_len(sig)
+    let md: Ptr = mem_alloc(sigLen + 16)
+    mem_copy(md, "```crux\n", 8)
+    mem_copy(md + 8, sig, sigLen)
+    mem_copy(md + 8 + sigLen, "\n```", 4)
+    wireJsonStr(md, sigLen + 12)
+    wireClose()
+    wireClose()
+}
+
+share fn wireDefinition(uri: Ptr, uriLen: ByteLen, src: Ptr, len: ByteLen, line0: i64, col0: i64) {
+    let word: Ptr = wordAtPos(src, len, line0, col0)
+    if word == 0 {
+        wireStr("null")
+        return
+    }
+    let wordLen: ByteLen = str_len(word)
+    let locIdx: i64 = findScopedLocalIdx(word, line0)
+    if locIdx >= 0 {
+        let loc: LspLocal = lspLocalAt(locIdx)
+        wireOpen()
+        wireStr("\"uri\":")
+        wireJsonStr(uri, uriLen)
+        wireStr(",\"range\":")
+        wireRange(loc.line, loc.col, loc.col + wordLen)
+        wireClose()
+        return
+    }
+    for i of 0..lspSymCount() {
+        let sym: LspSym = lspSymAt(i)
+        if str_eq(sym.name, word) {
+            wireOpen()
+            wireStr("\"uri\":")
+            wireJsonStr(uri, uriLen)
+            wireStr(",\"range\":")
+            wireRange(sym.line, sym.col, sym.col + wordLen)
+            wireClose()
+            return
+        }
+    }
+    for i of 0..lspExtCount() {
+        let ext: LspExtSym = lspExtAt(i)
+        if str_eq(ext.name, word) {
+            wireOpen()
+            wireStr("\"uri\":")
+            wireJsonStr(ext.uri, str_len(ext.uri))
+            wireStr(",\"range\":")
+            wireRange(ext.line, ext.col, ext.col + wordLen)
+            wireClose()
+            return
+        }
+    }
+    wireStr("null")
+}
+
+fn wireCompItem(first: bool, label: Ptr, kind: i64) {
+    if not first { wireByte(',') }
+    wireOpen()
+    wireStr("\"label\":")
+    wireJsonStr(label, str_len(label))
+    wireStr(",\"kind\":")
+    wireInt(kind)
+    wireClose()
+}
+
+share fn wireCompletion() {
+    wireByte('[')
+    wireCompItem(true,  "let", CompKindKeyword)
+    wireCompItem(false, "mut", CompKindKeyword)
+    wireCompItem(false, "const", CompKindKeyword)
+    wireCompItem(false, "pass", CompKindKeyword)
+    wireCompItem(false, "true", CompKindKeyword)
+    wireCompItem(false, "false", CompKindKeyword)
+    wireCompItem(false, "none", CompKindKeyword)
+    wireCompItem(false, "struct", CompKindKeyword)
+    wireCompItem(false, "enum", CompKindKeyword)
+    wireCompItem(false, "spec", CompKindKeyword)
+    wireCompItem(false, "alias", CompKindKeyword)
+    wireCompItem(false, "extent", CompKindKeyword)
+    wireCompItem(false, "fn", CompKindKeyword)
+    wireCompItem(false, "return", CompKindKeyword)
+    wireCompItem(false, "share", CompKindKeyword)
+    wireCompItem(false, "summon", CompKindKeyword)
+    wireCompItem(false, "from", CompKindKeyword)
+    wireCompItem(false, "as", CompKindKeyword)
+    wireCompItem(false, "if", CompKindKeyword)
+    wireCompItem(false, "else", CompKindKeyword)
+    wireCompItem(false, "when", CompKindKeyword)
+    wireCompItem(false, "for", CompKindKeyword)
+    wireCompItem(false, "of", CompKindKeyword)
+    wireCompItem(false, "while", CompKindKeyword)
+    wireCompItem(false, "break", CompKindKeyword)
+    wireCompItem(false, "continue", CompKindKeyword)
+    wireCompItem(false, "with", CompKindKeyword)
+    wireCompItem(false, "after", CompKindKeyword)
+    wireCompItem(false, "spawn", CompKindKeyword)
+    wireCompItem(false, "bake", CompKindKeyword)
+    wireCompItem(false, "fail", CompKindKeyword)
+    wireCompItem(false, "catch", CompKindKeyword)
+    wireCompItem(false, "panic", CompKindKeyword)
+    wireCompItem(false, "unchecked", CompKindKeyword)
+    wireCompItem(false, "secret", CompKindKeyword)
+    wireCompItem(false, "taint", CompKindKeyword)
+    wireCompItem(false, "and", CompKindKeyword)
+    wireCompItem(false, "or", CompKindKeyword)
+    wireCompItem(false, "not", CompKindKeyword)
+    for i of 0..lspSymCount() {
+        let sym: LspSym = lspSymAt(i)
+        wireCompItem(false, sym.name, sym.compKind)
+    }
+    for i of 0..lspExtCount() {
+        let ext: LspExtSym = lspExtAt(i)
+        wireCompItem(false, ext.name, ext.compKind)
+    }
+    wireByte(']')
+}
+
+// Format the document using the shared canonical Crux formatter (`tools/fmt.rx`).
+share fn wireFormatEdits(src: Ptr, len: ByteLen) {
+    mut lineCount: i64 = 1
+    for i of 0..len {
+        if get8(src + i) == '\n' { lineCount += 1 }
+    }
+    let formatted: FmtResult = fmtSource(src, len)
+
+    wireByte('[')
+    wireOpen()
+    wireStr("\"range\":")
+    wireOpen()
+    wireStr("\"start\":")
+    wireOpen()
+    wireStr("\"line\":0,\"character\":0")
+    wireClose()
+    wireStr(",\"end\":")
+    wireOpen()
+    wireStr("\"line\":")
+    wireInt(lineCount)
+    wireStr(",\"character\":0")
+    wireClose()
+    wireClose()
+    wireStr(",\"newText\":")
+    wireJsonStr(formatted.data, formatted.len)
+    wireClose()
+    wireByte(']')
+}
+
+fn formatLspMessage(msg: Ptr, hint: Ptr, sym: Ptr, symLen: ByteLen) -> Ptr {
+    let sb: Ptr = sbNew(128)
+    let mlen: ByteLen = if msg != 0 { str_len(msg) } else { 0 }
+    if mlen > 0 {
+        let c0: i64 = get8(msg)
+        if c0 >= 'a' and c0 <= 'z' {
+            sbPushByte(sb, c0 - 32)
+            sbPushBytes(sb, msg + 1, mlen - 1)
+        } else {
+            sbPushBytes(sb, msg, mlen)
+        }
+    }
+    if sym != 0 and symLen > 0 {
+        sbPushCstr(sb, " '")
+        sbPushBytes(sb, sym, symLen)
+        sbPushByte(sb, '\'')
+    }
+    if hint != 0 and str_len(hint) > 0 {
+        sbPushCstr(sb, " - ")
+        sbPushCstr(sb, hint)
+    }
+    return sbFinish(sb)
+}
+
+share fn wireDiagEntry(
+    first: bool, line: i64, col: i64, width: i64, sev: i64,
+    rawCode: Ptr, msg: Ptr, hint: Ptr, sym: Ptr, symLen: ByteLen
+) {
+    if not first { wireByte(',') }
+    let label: Ptr = diagFriendlyLabel(rawCode)
+    let fullMsg: Ptr = formatLspMessage(msg, hint, sym, symLen)
+    let endCol: i64 = col + (if width > 0 { width } else { 1 })
+    wireOpen()
+    wireStr("\"range\":")
+    wireRange(line, col, endCol)
+    wireStr(",\"severity\":")
+    wireInt(sev)
+    wireStr(",\"code\":")
+    wireJsonStr(label, str_len(label))
+    wireStr(",\"source\":\"Crux\",\"message\":")
+    wireJsonStr(fullMsg, str_len(fullMsg))
+    if rawCode != 0 and str_len(rawCode) > 0 {
+        wireStr(",\"data\":")
+        wireOpen()
+        wireStr("\"explainCode\":")
+        wireJsonStr(rawCode, str_len(rawCode))
+        wireClose()
+    }
+    wireClose()
+}
+
+fn isBuiltinType(src: Ptr, off: i64, len: i64) -> bool {
+    if word_eq(src, off, len, "i8") or word_eq(src, off, len, "i16") or
+       word_eq(src, off, len, "i32") or word_eq(src, off, len, "i64") or
+       word_eq(src, off, len, "i128") { return true }
+    if word_eq(src, off, len, "u8") or word_eq(src, off, len, "u16") or
+       word_eq(src, off, len, "u32") or word_eq(src, off, len, "u64") or
+       word_eq(src, off, len, "u128") { return true }
+    if word_eq(src, off, len, "u256") or word_eq(src, off, len, "u512") or
+       word_eq(src, off, len, "u1024") { return true }
+    if word_eq(src, off, len, "f16") or word_eq(src, off, len, "bf16") or
+       word_eq(src, off, len, "f32") or word_eq(src, off, len, "f64") { return true }
+    if word_eq(src, off, len, "bool") or word_eq(src, off, len, "str") or
+       word_eq(src, off, len, "char") or word_eq(src, off, len, "void") { return true }
+    if word_eq(src, off, len, "Ptr") or word_eq(src, off, len, "ByteLen") or
+       word_eq(src, off, len, "ExitCode") or word_eq(src, off, len, "RxdPlate") { return true }
+    return false
+}
+
+fn isOsSymbol(src: Ptr, off: i64, len: i64) -> bool {
+    if len >= 3 and get8(src + off) == 'o' and
+       get8(src + off + 1) == 's' and get8(src + off + 2) == '_' {
+        return true
+    }
+    return word_eq(src, off, len, "syscall")
+}
+
+struct SemTokCursor {
+    first:    bool,
+    prevLine: i64,
+    prevCol:  i64
+}
+
+fn pushSemTok(mut cur: SemTokCursor, line: i64, col: i64, tokLen: i64, tokType: i64, tokMod: i64) {
+    if tokLen <= 0 { return }
+    if line < cur.prevLine or (line == cur.prevLine and col < cur.prevCol) {
+        return
+    }
+    let dLine: i64 = line - cur.prevLine
+    let dCol: i64 = if dLine == 0 { col - cur.prevCol } else { col }
+    if not cur.first { wireByte(',') }
+    cur.first = false
+    wireInt(dLine)
+    wireByte(',')
+    wireInt(dCol)
+    wireByte(',')
+    wireInt(tokLen)
+    wireByte(',')
+    wireInt(tokType)
+    wireByte(',')
+    wireInt(tokMod)
+    cur.prevLine = line
+    cur.prevCol = col
+}
+
+fn emitGapComments(src: Ptr, fromOff: i64, toOff: i64, mut cur: SemTokCursor) {
+    mut pos: i64 = fromOff
+    while pos < toOff {
+        let ch: i64 = get8(src + pos)
+        if ch == '/' and pos + 1 < toOff and get8(src + pos + 1) == '/' {
+            let start: i64 = pos
+            while pos < toOff and get8(src + pos) != '\n' { pos += 1 }
+            let loc: DiagLoc = resolveDiagLoc(0, start)
+            let line0: i64 = if loc.line > 0 { loc.line - 1 } else { 0 }
+            let col0: i64  = if loc.col > 0 { loc.col - 1 } else { 0 }
+            pushSemTok(cur, line0, col0, pos - start, SemComment, 0)
+        } else if ch == '/' and pos + 1 < toOff and get8(src + pos + 1) == '*' {
+            mut depth: i64 = 1
+            mut segStart: i64 = pos
+            pos += 2
+            while pos < toOff and depth > 0 {
+                if get8(src + pos) == '\n' {
+                    let loc: DiagLoc = resolveDiagLoc(0, segStart)
+                    let line0: i64 = if loc.line > 0 { loc.line - 1 } else { 0 }
+                    let col0: i64  = if loc.col > 0 { loc.col - 1 } else { 0 }
+                    pushSemTok(cur, line0, col0, pos - segStart, SemComment, 0)
+                    pos += 1
+                    segStart = pos
+                } else if get8(src + pos) == '/' and pos + 1 < toOff and get8(src + pos + 1) == '*' {
+                    depth += 1
+                    pos += 2
+                } else if get8(src + pos) == '*' and pos + 1 < toOff and get8(src + pos + 1) == '/' {
+                    depth -= 1
+                    pos += 2
+                } else {
+                    pos += 1
+                }
+            }
+            if pos > segStart {
+                let loc: DiagLoc = resolveDiagLoc(0, segStart)
+                let line0: i64 = if loc.line > 0 { loc.line - 1 } else { 0 }
+                let col0: i64  = if loc.col > 0 { loc.col - 1 } else { 0 }
+                pushSemTok(cur, line0, col0, pos - segStart, SemComment, 0)
+            }
+        } else {
+            pos += 1
+        }
+    }
+}
+
+// Emit LSP semantic tokens directly from the compiler lexer token stream.
+share fn wireSemanticTokens(src: Ptr, len: ByteLen) {
+    wireOpen()
+    wireStr("\"data\":[")
+    mut cur: SemTokCursor = SemTokCursor { first: true, prevLine: 0, prevCol: 0 }
+
+    resetDiags()
+    registerDiagFile(0, "lsp.rx", src, len)
+    let ts: Ptr = lexSource(0, src, len, false)
+    let nToks: i64 = streamCount(ts)
+
+    mut cursor: i64 = 0
+    mut modLine: i64 = -1
+    mut lineMod: i64 = 0
+
+    for ti of 0..nToks {
+        let kind: i64 = streamKind(ts, ti)
+        if kind == TokEof { break }
+
+        let sp: Span64 = streamSpan(ts, ti)
+        let off: i64 = spanOffset(sp)
+        let tlen: i64 = spanLen(sp)
+        if off > cursor {
+            emitGapComments(src, cursor, off, cur)
+        }
+        if off + tlen > cursor { cursor = off + tlen }
+        if tlen <= 0 or off < 0 or off >= len { continue }
+
+        let loc: DiagLoc = resolveDiagLoc(0, off)
+        let line0: i64 = if loc.line > 0 { loc.line - 1 } else { 0 }
+        let col0: i64  = if loc.col > 0 { loc.col - 1 } else { 0 }
+        if line0 != modLine {
+            modLine = line0
+            lineMod = 0
+        }
+
+        mut emitLen: i64 = tlen
+        if off + emitLen > len { emitLen = len - off }
+        for k of 0..emitLen {
+            if get8(src + off + k) == '\n' {
+                emitLen = k
+                break
+            }
+        }
+
+        if kind >= TokLet and kind <= TokNot {
+            mut kwMod: i64 = 0
+            if kind == TokSecret {
+                lineMod |= ModSecret
+                kwMod = ModSecret
+            } else if kind == TokTaint {
+                lineMod |= ModTainted
+                kwMod = ModTainted
+            } else if kind == TokUnchecked {
+                lineMod |= ModUnchecked
+                kwMod = ModUnchecked
+            } else if kind == TokBake {
+                lineMod |= ModBakePure
+                kwMod = ModBakePure
+            } else if kind == TokWith {
+                kwMod = ModOsContract
+            }
+            pushSemTok(cur, line0, col0, emitLen, SemKeyword, kwMod)
+        } else if kind == TokStr or kind == TokChar or (kind >= TokStrHead and kind <= TokStrTail) {
+            pushSemTok(cur, line0, col0, emitLen, SemString, lineMod)
+        } else if kind == TokInt or kind == TokFloat {
+            pushSemTok(cur, line0, col0, emitLen, SemNumber, lineMod)
+        } else if kind == TokIdent {
+            if isOsSymbol(src, off, emitLen) {
+                pushSemTok(cur, line0, col0, emitLen, SemFn, lineMod | ModOsContract)
+            } else if isBuiltinType(src, off, emitLen) {
+                pushSemTok(cur, line0, col0, emitLen, SemType, lineMod)
+            } else if ti + 1 < nToks and streamKind(ts, ti + 1) == TokLParen {
+                pushSemTok(cur, line0, col0, emitLen, SemFn, lineMod)
+            } else if get8(src + off) >= 'A' and get8(src + off) <= 'Z' {
+                pushSemTok(cur, line0, col0, emitLen, SemStruct, lineMod)
+            } else {
+                pushSemTok(cur, line0, col0, emitLen, SemVar, lineMod)
+            }
+        }
+    }
+    if cursor < len {
+        emitGapComments(src, cursor, len, cur)
+    }
+
+    wireStr("]")
+    wireClose()
+}

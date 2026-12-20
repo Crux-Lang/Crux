@@ -1,0 +1,154 @@
+// W^X Windows PE32+ (x86_64-windows-none, aarch64-windows-none, x86_64-uefi-none) linker.
+// TODO: emit full .xdata unwind opcodes for SEH stack walking beyond leaf/frame-pointer functions.
+
+summon ./pehdr
+
+share mut peOutLen: ByteLen = 0
+share mut peRelocCount: i64 = 0
+share mut peIatCount: i64   = 0
+
+// Link machine code into a PE32+ image (`arch`: PeArchAmd64 or PeArchArm64, `isUefi` for EFI app).
+share fn linkPe64(arch: i64, isUefi: bool) -> Ptr {
+    let isArm64: bool = arch == PeArchArm64
+    let isa: i64 = if isArm64 { EIA_ISA_ARM64 } else { EIA_ISA_X64 }
+    let eiaBlob: Ptr = emitIrContract(isa, 1, 0)
+    let eiaLen: i64  = eiaOutLen
+    let roLen: i64 = if irRodataLen > 0 { irRodataLen } else { 8 }
+    let rawTextLen: i64 = if mcLen > 0 { mcLen } else { 16 }
+    let winEntryOff: i64 = (rawTextLen + 15) & (-16)
+    let stubLen: i64 = if isArm64 { 24 } else if isUefi { 18 } else { 22 }
+    let textLen: i64 = winEntryOff + stubLen
+    let dataLen: i64 = if irGlobCount > 0 { irGlobCount * 8 } else { 16 }
+
+    let fnMetaRec: PeFnMeta = buildPeFnMeta(textLen)
+    let fnMeta: Ptr   = fnMetaRec.ptr
+    let fnCount: i64  = fnMetaRec.count
+    let pdataLen: i64 = fnCount * 12
+    let xdataLen: i64 = fnCount * 8
+
+    let hdrRaw: i64      = 1024
+    let roRva: i64       = 0x1000
+    let roRawOff: i64    = hdrRaw
+    let roRawSz: i64     = peAlign(roLen, PeFileAlign)
+
+    let textRva: i64     = peAlign(roRva + roLen, PeSectAlign)
+    let textRawOff: i64  = roRawOff + roRawSz
+    let textRawSz: i64   = peAlign(textLen, PeFileAlign)
+
+    let dataRva: i64     = peAlign(textRva + textLen, PeSectAlign)
+    let dataRawOff: i64  = textRawOff + textRawSz
+    let dataRawSz: i64   = peAlign(dataLen, PeFileAlign)
+
+    let idataRva: i64    = peAlign(dataRva + dataLen, PeSectAlign)
+    let idataBuf: Ptr    = mem_alloc(1024)
+    let iatMeta: Ptr     = mem_alloc(24)
+    let idataLen: i64    = emitPeIat(CSL_GRP_CORE | CSL_GRP_STDIO, idataRva, idataBuf, 0, iatMeta)
+    let idataRawOff: i64 = dataRawOff + dataRawSz
+    let idataRawSz: i64  = peAlign(idataLen, PeFileAlign)
+    peIatCount = get64(iatMeta + 16)
+
+    let pdataRva: i64    = peAlign(idataRva + idataLen, PeSectAlign)
+    let pdataRawOff: i64 = idataRawOff + idataRawSz
+    let pdataRawSz: i64  = peAlign(pdataLen + xdataLen, PeFileAlign)
+
+    let fixupRvas: Ptr = mem_alloc((irGlobCount + 1) * 8)
+    mut fixups: i64 = 0
+    for i of 0..irGlobCount {
+        if irGlobIsString(i) {
+            set64(fixupRvas + fixups * 8, dataRva + i * 8)
+            fixups += 1
+        }
+    }
+    peRelocCount = fixups
+    let relocBuf: Ptr    = mem_alloc(fixups * 4 + 64)
+    let relocLen: i64    = emitPeReloc(fixupRvas, fixups, relocBuf)
+    let relocRva: i64    = peAlign(pdataRva + pdataLen + xdataLen, PeSectAlign)
+    let relocRawOff: i64 = pdataRawOff + pdataRawSz
+    let relocRawSz: i64  = peAlign(relocLen, PeFileAlign)
+
+    let eiaRva: i64      = peAlign(relocRva + relocLen, PeSectAlign)
+    let eiaRawOff: i64   = relocRawOff + relocRawSz
+    let eiaRawSz: i64    = peAlign(eiaLen, PeFileAlign)
+
+    let imgSz: i64 = peAlign(eiaRva + eiaLen, PeSectAlign)
+    let total: i64 = eiaRawOff + eiaRawSz
+
+    patchPe64Relocs(isArm64, roRva, textRva, dataRva)
+
+    let img: Ptr = mem_alloc(total)
+    mem_zero(img, total)
+    set16(img + 0, 0x5A4D)
+    set32(img + 0x3C, PeHdrOff)
+    set16(img + PeHdrOff + 0, 0x4550)
+    set16(img + PeHdrOff + 4, arch)
+    set16(img + PeHdrOff + 6, 7)
+    set16(img + PeHdrOff + 20, 240)
+    set16(img + PeHdrOff + 22, PeExecLarge)
+
+    let opt: i64 = PeHdrOff + 24
+    set16(img + opt + 0, PeMagicPlus)
+    set32(img + opt + 4, textRawSz)
+    set32(img + opt + 16, textRva + winEntryOff)
+    set32(img + opt + 20, textRva)
+    set64(img + opt + 24, PeImageBase)
+    set32(img + opt + 32, PeSectAlign)
+    set32(img + opt + 36, PeFileAlign)
+    set16(img + opt + 48, 6)
+    set32(img + opt + 56, imgSz)
+    set32(img + opt + 60, hdrRaw)
+    set16(img + opt + 68, if isUefi { PeSubsysUefi } else { PeSubsysCon })
+    set16(img + opt + 70, PeNxAslr)
+    set64(img + opt + 72, 0x100000)
+    set64(img + opt + 80, 0x10000)
+    set64(img + opt + 88, 0x100000)
+    set64(img + opt + 96, 0x1000)
+    set32(img + opt + 108, 16)
+
+    let dd: i64 = opt + 112
+    if not isUefi {
+        writeDataDir(img, dd, 1, idataRva, idataLen)
+        writeDataDir(img, dd, 12, get64(iatMeta + 0), get64(iatMeta + 8))
+    }
+    writeDataDir(img, dd, 3, pdataRva, pdataLen)
+    writeDataDir(img, dd, 5, relocRva, relocLen)
+
+    let sh: i64 = opt + 240
+    writePeSection(img, sh + 0,   ".rdata", 6, roLen,               roRva,    roRawSz,    roRawOff,    PeScnRdata)
+    writePeSection(img, sh + 40,  ".text",  5, textLen,             textRva,  textRawSz,  textRawOff,  PeScnText)
+    writePeSection(img, sh + 80,  ".data",  5, dataLen,             dataRva,  dataRawSz,  dataRawOff,  PeScnData)
+    writePeSection(img, sh + 120, ".idata", 6, idataLen,            idataRva, idataRawSz, idataRawOff, PeScnRdata)
+    writePeSection(img, sh + 160, ".pdata", 6, pdataLen + xdataLen, pdataRva, pdataRawSz, pdataRawOff, PeScnRdata)
+    writePeSection(img, sh + 200, ".reloc", 6, relocLen,            relocRva, relocRawSz, relocRawOff, PeScnDiscard)
+    writePeSection(img, sh + 240, ".eia",   4, eiaLen,              eiaRva,   eiaRawSz,   eiaRawOff,   PeScnRdata)
+
+    if irRodataLen > 0 { mem_copy(img + roRawOff, irRodataBuf, irRodataLen) }
+    if mcLen > 0       { mem_copy(img + textRawOff, mcText, mcLen) }
+    let mainOff: i64 = if irEntryFn >= 0 { get64(mcFnOffs + irEntryFn * 8) } else { 0 }
+    if isArm64 { emitPeArm64Stub(img + textRawOff, winEntryOff, textRva, mainOff, get64(iatMeta + 0)) }
+    else { emitPeX64Stub(img + textRawOff, winEntryOff, textRva, mainOff, get64(iatMeta + 0), isUefi) }
+    for i of 0..irGlobCount {
+        mut val: i64 = irGlobInitVal(i)
+        if irGlobIsString(i) { val = PeImageBase + roRva + val }
+        set64(img + dataRawOff + i * 8, val)
+    }
+    mem_copy(img + idataRawOff, idataBuf, idataLen)
+    let pxlens: Ptr = mem_alloc(16)
+    emitWin64Unwind(
+        fnMeta, fnCount, isArm64, textRva, pdataRva + pdataLen, img + pdataRawOff, img + pdataRawOff + pdataLen, pxlens
+    )
+    mem_copy(img + relocRawOff, relocBuf, relocLen)
+    mem_copy(img + eiaRawOff, eiaBlob, eiaLen)
+    eiaSealContainer(img, total)
+
+    peOutLen = total
+    return img
+}
+
+// Link an x86-64 Windows PE32+ executable.
+share fn linkPe32X64() -> Ptr { return linkPe64(PeArchAmd64, false) }
+
+// Link an AArch64 Windows PE32+ executable.
+share fn linkPe32Arm64() -> Ptr { return linkPe64(PeArchArm64, false) }
+
+// Link an x86-64 UEFI EFI_APPLICATION PE32+ binary.
+share fn linkUefiX64() -> Ptr { return linkPe64(PeArchAmd64, true) }

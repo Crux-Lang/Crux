@@ -1,0 +1,153 @@
+summon bootstrap/core/bytes
+
+// Initial capacity of the active extent stack (grows geometrically in `root_ext_desc`).
+const InitExtStackCap: i64 = 64
+
+// Byte offsets inside a bootstrap Extent descriptor.
+const ExtOffBase:  i64 = 0
+const ExtOffUsed:  i64 = 8
+const ExtOffCap:   i64 = 16
+const ExtOffFlags: i64 = 24
+
+mut extStack: Ptr    = 0
+mut extStackCap: i64 = 0
+mut extDepth: i64    = 0
+mut extAllocCount: i64 = 0
+
+fn ensureExtStackCap(needed: i64) {
+    if extStack != 0 and needed < extStackCap {
+        return
+    }
+    let prev: Extent = active_ext
+    if root_ext_desc != 0 {
+        active_ext = root_ext_desc
+    }
+    mut nextCap: i64 = if extStackCap > 0 { extStackCap } else { InitExtStackCap }
+    while nextCap <= needed {
+        nextCap = nextCap * 2
+    }
+    let nextStack: Ptr = mem_alloc(nextCap * 8)
+    mem_zero(nextStack, nextCap * 8)
+    if extStack != 0 and extDepth > 0 {
+        mem_copy(nextStack, extStack, extDepth * 8)
+    }
+    extStack = nextStack
+    extStackCap = nextCap
+    active_ext = prev
+}
+
+share fn rtExtNew(cap: ByteLen) -> Extent {
+    return extent_new(cap)
+}
+
+share fn rtExtNewSecret(cap: ByteLen) -> Extent {
+    return extent_new_flags(cap, EXT_FLAG_SECRET)
+}
+
+share fn rtExtNewGuarded(cap: ByteLen) -> Extent {
+    return extent_new_flags(cap, EXT_FLAG_GUARD)
+}
+
+share fn rtExtNewHardened(cap: ByteLen) -> Extent {
+    return extent_new_flags(cap, EXT_FLAG_SECRET | EXT_FLAG_GUARD)
+}
+
+share fn rtExtPush(ext: Extent) -> i64 {
+    if ext == 0 {
+        return -1
+    }
+    ensureExtStackCap(extDepth)
+    let prev: Extent = extent_push_active(ext)
+    set64(extStack + extDepth * 8, prev)
+    extDepth += 1
+    return extDepth
+}
+
+share fn rtExtPop() -> i64 {
+    if extDepth <= 0 {
+        return -1
+    }
+    extDepth -= 1
+    let prev: Extent = get64(extStack + extDepth * 8)
+    extent_pop_active(prev)
+    return extDepth
+}
+
+share fn rtExtActive() -> Extent {
+    return active_ext
+}
+
+share fn rtExtDepth() -> i64 {
+    return extDepth
+}
+
+share fn rtExtTryAlloc(ext: Extent, size: ByteLen) -> Ptr {
+    let ptr: Ptr = extent_try_alloc(ext, size)
+    if ptr != 0 {
+        extAllocCount += 1
+    }
+    return ptr
+}
+
+share fn rtExtTryAllocZero(ext: Extent, size: ByteLen) -> Ptr {
+    let ptr: Ptr = rtExtTryAlloc(ext, size)
+    if ptr != 0 and size > 0 {
+        mem_zero(ptr, size)
+    }
+    return ptr
+}
+
+share fn rtExtAlloc(size: ByteLen) -> Ptr {
+    extAllocCount += 1
+    return mem_alloc(size)
+}
+
+share fn rtExtUsed(ext: Extent) -> ByteLen {
+    if ext == 0 {
+        return 0
+    }
+    return extent_used(ext)
+}
+
+share fn rtExtCap(ext: Extent) -> ByteLen {
+    if ext == 0 {
+        return 0
+    }
+    return get64(ext + ExtOffCap)
+}
+
+share fn rtExtRemaining(ext: Extent) -> ByteLen {
+    if ext == 0 {
+        return 0
+    }
+    return get64(ext + ExtOffCap) - get64(ext + ExtOffUsed)
+}
+
+share fn rtExtIsSecret(ext: Extent) -> bool {
+    if ext == 0 {
+        return false
+    }
+    return (get64(ext + ExtOffFlags) & EXT_FLAG_SECRET) != 0
+}
+
+share fn rtExtReset(ext: Extent) -> i64 {
+    if ext == 0 {
+        return -1
+    }
+    if rtExtIsSecret(ext) {
+        let base: Ptr = get64(ext + ExtOffBase)
+        let used: ByteLen = get64(ext + ExtOffUsed)
+        if used > 0 {
+            mem_zero(base, used)
+        }
+    }
+    return extent_reset(ext)
+}
+
+share fn rtExtFree(ext: Extent) -> i64 {
+    return extent_free(ext)
+}
+
+share fn rtExtStatsAllocs() -> i64 {
+    return extAllocCount
+}

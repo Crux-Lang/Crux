@@ -1,0 +1,169 @@
+summon ./prog
+
+// Active stack pointer and syscall exit status shared with exec loop
+share mut vmSpCur: i64    = 0
+share mut vmExitCode: i64 = -1
+
+fn execLoadNarrow(op: i64, stk: Ptr) -> i64 {
+    if vmSpCur < 1 { return 72 }
+    let top: Ptr = stk + (vmSpCur - 1) * 128
+    let addr: i64 = get64(top)
+    when op {
+        VmOp.Load8 => {
+            if addr < 0 or addr >= VmMemCap { return 101 }
+            vmSetInt(top, get8(vmMem + addr), 0)
+        }
+        VmOp.Load16 => {
+            if addr < 0 or addr > VmMemCap - 2 { return 101 }
+            vmSetInt(top, get16(vmMem + addr), 0)
+        }
+        VmOp.Load32 => {
+            if addr < 0 or addr > VmMemCap - 4 { return 101 }
+            vmSetInt(top, get32(vmMem + addr), 0)
+        }
+        VmOp.Load64 => {
+            if addr < 0 or addr > VmMemCap - 8 { return 101 }
+            vmSetInt(top, get64(vmMem + addr), 1)
+        }
+        _ => { return -1 }
+    }
+    return 0
+}
+
+fn execStoreNarrow(op: i64, stk: Ptr) -> i64 {
+    if vmSpCur < 2 { return 72 }
+    let val: i64 = get64(stk + (vmSpCur - 1) * 128)
+    let addr: i64 = get64(stk + (vmSpCur - 2) * 128)
+    when op {
+        VmOp.Store8 => {
+            if addr < 0 or addr >= VmMemCap { return 101 }
+            set8(vmMem + addr, val)
+        }
+        VmOp.Store16 => {
+            if addr < 0 or addr > VmMemCap - 2 { return 101 }
+            set16(vmMem + addr, val)
+        }
+        VmOp.Store32 => {
+            if addr < 0 or addr > VmMemCap - 4 { return 101 }
+            set32(vmMem + addr, val)
+        }
+        VmOp.Store64 => {
+            if addr < 0 or addr > VmMemCap - 8 { return 101 }
+            set64(vmMem + addr, val)
+        }
+        _ => { return -1 }
+    }
+    vmSpCur -= 1
+    vmSetInt(stk + (vmSpCur - 1) * 128, 0, 0)
+    return 0
+}
+
+fn execLoadWide(bytes: i64, stk: Ptr) -> i64 {
+    if vmSpCur < 1 { return 72 }
+    let top: Ptr = stk + (vmSpCur - 1) * 128
+    let addr: i64 = get64(top)
+    if bytes < 0 or bytes > 128 or addr < 0 or addr > VmMemCap - bytes { return 101 }
+    mem_zero(top, 128)
+    mem_copy(top, vmMem + addr, bytes)
+    return 0
+}
+
+fn execStoreWide(bytes: i64, stk: Ptr) -> i64 {
+    if vmSpCur < 2 { return 72 }
+    let valPtr: Ptr = stk + (vmSpCur - 1) * 128
+    let addr: i64 = get64(stk + (vmSpCur - 2) * 128)
+    if bytes < 0 or bytes > 128 or addr < 0 or addr > VmMemCap - bytes { return 101 }
+    mem_copy(vmMem + addr, valPtr, bytes)
+    vmSpCur -= 1
+    vmSetInt(stk + (vmSpCur - 1) * 128, 0, 0)
+    return 0
+}
+
+fn execSayOp(op: i64, ty: i64, stk: Ptr, pbuf: Ptr, tmp1: Ptr, tmp2: Ptr, tmp3: Ptr, tmp4: Ptr) -> i64 {
+    if vmSpCur < 1 { return 72 }
+    let sp: i64 = vmSpCur - 1
+    let top: Ptr = stk + sp * 128
+    if op == VmOp.SayInt {
+        vmPrintInt1024(top, typeSigned(ty) == 1, pbuf, tmp1, tmp2, tmp3, tmp4)
+        vmSetInt(top, 0, 0)
+        return 0
+    }
+    let addr: i64 = get64(top)
+    if addr < 0 or addr >= VmMemCap { return 101 }
+    mut slen: i64 = 0
+    while addr + slen < VmMemCap and get8(vmMem + addr + slen) != 0 { slen += 1 }
+    if addr + slen >= VmMemCap { return 101 }
+    os_write(1, vmMem + addr, slen)
+    os_write(1, "\n", 1)
+    vmSetInt(top, 0, 0)
+    return 0
+}
+
+// Execute sandboxed Linux syscall emulation (write, mmap, munmap, exit)
+fn execSyscallOp(argc: i64, stk: Ptr, args: Ptr) -> i64 {
+    if argc < 1 or argc > 8 or vmSpCur < argc { return 72 }
+    mem_zero(args, 64)
+    mut sp: i64 = vmSpCur
+    mut j: i64 = argc - 1
+    while j >= 0 {
+        sp -= 1
+        set64(args + j * 8, get64(stk + sp * 128))
+        j -= 1
+    }
+    if sp >= VmStackCap { return 72 }
+
+    let nr: i64 = get64(args)
+    when nr {
+        1 => {
+            let fd: i64 = get64(args + 8)
+            if fd != 1 and fd != 2 { return 75 }
+            let ptr: i64 = get64(args + 16)
+            let cnt: i64 = get64(args + 24)
+            if cnt < 0 or ptr < 0 or cnt > VmMemCap or ptr > VmMemCap - cnt { return 101 }
+            vmSetInt(stk + sp * 128, os_write(fd, vmMem + ptr, cnt), 1)
+            vmSpCur = sp + 1
+            return 0
+        }
+        9 => {
+            vmErr = 0
+            let addr: i64 = vmAllocMem(get64(args + 16))
+            if vmErr != 0 {
+                vmErr = 0
+                vmSetInt(stk + sp * 128, -12, 1)
+            } else {
+                vmSetInt(stk + sp * 128, addr, 0)
+            }
+            vmSpCur = sp + 1
+            return 0
+        }
+        11 => {
+            let ptr: i64 = get64(args + 8)
+            let sz: i64 = get64(args + 16)
+            if ptr >= 4096 and sz > 0 and sz <= VmMemCap {
+                let asz: i64 = alignUp(sz, 8)
+                if ptr <= vmMemUsed and vmMemUsed - ptr == asz { vmMemUsed = ptr }
+            }
+            vmSetInt(stk + sp * 128, 0, 0)
+            vmSpCur = sp + 1
+            return 0
+        }
+        60 | 231 => {
+            vmExitCode = get64(args + 8) & 255
+            return -2
+        }
+        _ => { return 75 }
+    }
+}
+
+// Dispatch memory, say, and syscall opcodes (returns -1 if not handled)
+share fn vmExecMemIo(op: i64, imm: i64, stk: Ptr, pbuf: Ptr, args: Ptr, tmp1: Ptr, tmp2: Ptr, tmp3: Ptr, tmp4: Ptr) -> i64 {
+    when op {
+        VmOp.Load8 | VmOp.Load16 | VmOp.Load32 | VmOp.Load64     => { return execLoadNarrow(op, stk) }
+        VmOp.Store8 | VmOp.Store16 | VmOp.Store32 | VmOp.Store64 => { return execStoreNarrow(op, stk) }
+        VmOp.LoadWide  => { return execLoadWide(imm, stk) }
+        VmOp.StoreWide => { return execStoreWide(imm, stk) }
+        VmOp.SayInt | VmOp.SayStr => { return execSayOp(op, imm, stk, pbuf, tmp1, tmp2, tmp3, tmp4) }
+        VmOp.Syscall   => { return execSyscallOp(imm, stk, args) }
+        _              => { return -1 }
+    }
+}

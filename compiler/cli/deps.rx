@@ -1,0 +1,521 @@
+// Developer CLI subcommands for `crux summon`: tree, why, audit, unused, conflicts, graph.
+
+summon ./check
+
+fn shortFileLabel(path: Ptr) -> Ptr {
+    if path == 0 { return "<unknown>" }
+    mut root: Ptr = loaderProjectRoot()
+    for step of 0..3 {
+        if root == 0 or str_len(root) <= 1 { break }
+        if str_starts_with(path, root) {
+            let rlen: i64 = str_len(root)
+            if get8(path + rlen) == '/' {
+                return path + rlen + 1
+            }
+        }
+        let up: Ptr = dirOf(root)
+        if str_eq(up, root) { break }
+        root = up
+    }
+    return path
+}
+
+fn depClassTag(dcls: i64) -> Ptr {
+    let hasDecl: bool = (dcls & DepClassDecl) != 0
+    let hasRt: bool   = (dcls & DepClassRuntime) != 0
+    let hasInit: bool = (dcls & DepClassInit) != 0
+    if hasInit { return "init" }
+    if hasDecl and hasRt { return "decl+runtime" }
+    if hasRt { return "runtime" }
+    if hasDecl { return "decl" }
+    return "loaded"
+}
+
+struct EdgeSummary {
+    origPath: Ptr,
+    depClass: i64,
+    capMask:  i64,
+    hasCap:   bool,
+    isShare:  bool
+}
+
+fn edgeAggInfo(owner: i64, target: i64) -> EdgeSummary {
+    mut depClass: i64 = 0
+    mut capMask: i64 = 0
+    mut hasCap: bool = false
+    mut isShare: bool = false
+    mut origPath: Ptr = 0
+    for i of 0..normImportCount {
+        let imp: NormImport = normImportAt(i)
+        if not imp.condActive { continue }
+        if imp.owner == owner and imp.target == target {
+            if origPath == 0 { origPath = imp.origPath }
+            depClass |= imp.depClass
+            if imp.hasCap {
+                capMask |= imp.capGrant
+                hasCap = true
+            }
+            if imp.isShare { isShare = true }
+        }
+    }
+    return EdgeSummary {
+        origPath: origPath,
+        depClass: depClass,
+        capMask:  capMask,
+        hasCap:   hasCap,
+        isShare:  isShare
+    }
+}
+
+fn printIndent(depth: i64) {
+    for i of 0..depth {
+        if i + 1 == depth { put_str("|- ") }
+        else { put_str("|  ") }
+    }
+}
+
+const TreeMaxDepth: i64 = 32
+
+fn printTreeDfs(file: i64, depth: i64, inStack: Ptr, seenLevels: Ptr) {
+    if file < 0 or file >= MaxCheckFiles or depth >= TreeMaxDepth {
+        return
+    }
+    set8(inStack + file, 1)
+
+    let seenChild: Ptr = seenLevels + depth * MaxCheckFiles
+    mem_zero(seenChild, MaxCheckFiles)
+
+    for i of 0..normImportCount {
+        let imp: NormImport = normImportAt(i)
+        if not imp.condActive or imp.owner != file { continue }
+        let tgt: i64 = imp.target
+        if tgt < 0 or tgt >= MaxCheckFiles { continue }
+        if get8(seenChild + tgt) != 0 { continue }
+        set8(seenChild + tgt, 1)
+
+        let info: EdgeSummary = edgeAggInfo(file, tgt)
+        printIndent(depth + 1)
+        if info.origPath != 0 {
+            put_str(info.origPath)
+        } else {
+            put_str(shortFileLabel(sourcePath(tgt)))
+        }
+        put_str(" [")
+        put_str(depClassTag(info.depClass))
+        put_str("]")
+        if info.isShare {
+            put_str(" [share]")
+        }
+        if info.hasCap {
+            put_str(" [with ")
+            put_str(formatCapMask(info.capMask))
+            put_str("]")
+        }
+        if get8(inStack + tgt) != 0 {
+            put_str(" (cycle)\n")
+        } else {
+            put_str("\n")
+            printTreeDfs(tgt, depth + 1, inStack, seenLevels)
+        }
+    }
+
+    set8(inStack + file, 0)
+}
+
+fn pathMatchesQuery(file: i64, origPath: Ptr, query: Ptr) -> bool {
+    if query == 0 { return false }
+    if origPath != 0 and str_eq(origPath, query) { return true }
+    let full: Ptr = sourcePath(file)
+    if full != 0 {
+        if str_eq(full, query) { return true }
+        let shortP: Ptr = shortFileLabel(full)
+        if str_eq(shortP, query) { return true }
+        let flen: i64 = str_len(full)
+        let qlen: i64 = str_len(query)
+        if qlen > 0 and flen >= qlen and mem_eq(full + flen - qlen, query, qlen) {
+            return true
+        }
+        // Match without `.rx` suffix
+        if flen >= qlen + 3 and mem_eq(full + flen - 3, ".rx", 3) and
+           mem_eq(full + flen - 3 - qlen, query, qlen) {
+            return true
+        }
+    }
+    return false
+}
+
+const MaxWhyPaths: i64 = 16
+
+fn printWhyChain(parent: Ptr, fromNode: i64, targetNode: i64, origPath: Ptr, depCls: i64) {
+    let rev: Ptr = mem_alloc(64 * 8)
+    mut n: i64 = 0
+    mut cur: i64 = fromNode
+    while cur >= 0 and n < 64 {
+        set64(rev + n * 8, cur)
+        n += 1
+        cur = get64(parent + cur * 8)
+    }
+    mut idx: i64 = n - 1
+    while idx >= 0 {
+        put_str(shortFileLabel(sourcePath(get64(rev + idx * 8))))
+        put_str(" -> ")
+        idx -= 1
+    }
+    put_str(if origPath != 0 { origPath } else { shortFileLabel(sourcePath(targetNode)) })
+    put_str(" [")
+    put_str(depClassTag(depCls))
+    put_str("]\n")
+}
+
+fn cmdSummonTree(entry: Ptr) -> ExitCode {
+    checkProgram(entry, false)
+    put_str(shortFileLabel(sourcePath(0)))
+    put_str(" (")
+    put_int(checkedFiles)
+    put_str(" modules)\n")
+    let inStack: Ptr    = mem_alloc(MaxCheckFiles)
+    let seenLevels: Ptr = mem_alloc(TreeMaxDepth * MaxCheckFiles)
+    mem_zero(inStack, MaxCheckFiles)
+    printTreeDfs(0, 0, inStack, seenLevels)
+    return if hasDiagErrors() { ExitSema } else { ExitOk }
+}
+
+fn cmdSummonWhy(entry: Ptr, query: Ptr) -> ExitCode {
+    checkProgram(entry, false)
+    if checkedFiles <= 0 { return ExitFail }
+
+    // Single O(V + E) BFS from entry node 0 to compute shortest ancestor chain for every module
+    let parent: Ptr = mem_alloc(MaxCheckFiles * 8)
+    let seen: Ptr   = mem_alloc(MaxCheckFiles)
+    let queue: Ptr  = mem_alloc(MaxCheckFiles * 8)
+    for f of 0..MaxCheckFiles { set64(parent + f * 8, -1) }
+    mem_zero(seen, MaxCheckFiles)
+
+    set8(seen + 0, 1)
+    set64(queue, 0)
+    mut qHead: i64 = 0
+    mut qTail: i64 = 1
+    while qHead < qTail {
+        let u: i64 = get64(queue + qHead * 8)
+        qHead += 1
+        for i of 0..normImportCount {
+            let imp: NormImport = normImportAt(i)
+            if not imp.condActive or imp.owner != u { continue }
+            let v: i64 = imp.target
+            if v >= 0 and v < MaxCheckFiles and get8(seen + v) == 0 {
+                set8(seen + v, 1)
+                set64(parent + v * 8, u)
+                set64(queue + qTail * 8, v)
+                qTail += 1
+            }
+        }
+    }
+
+    // Print shortest chain through each unique importer of any module matching `query`.
+    let printedPair: Ptr = mem_alloc(MaxCheckFiles)
+    mem_zero(printedPair, MaxCheckFiles)
+    mut found: i64 = 0
+    mut skipped: i64 = 0
+
+    for i of 0..normImportCount {
+        let imp: NormImport = normImportAt(i)
+        if not imp.condActive { continue }
+        if imp.owner < 0 or imp.owner >= MaxCheckFiles or imp.target < 0 or imp.target >= MaxCheckFiles {
+            continue
+        }
+        if get8(seen + imp.owner) == 0 { continue }
+        if not pathMatchesQuery(imp.target, imp.origPath, query) { continue }
+        if get8(printedPair + imp.owner) != 0 { continue }
+        set8(printedPair + imp.owner, 1)
+        if found < MaxWhyPaths {
+            let info: EdgeSummary = edgeAggInfo(imp.owner, imp.target)
+            printWhyChain(parent, imp.owner, imp.target, imp.origPath, info.depClass)
+        } else {
+            skipped += 1
+        }
+        found += 1
+    }
+
+    if skipped > 0 {
+        put_str("... (+")
+        put_int(skipped)
+        put_str(" more direct importers)\n")
+    }
+    if found == 0 {
+        put_str("module '")
+        put_str(query)
+        put_str("' is not imported by ")
+        put_str(shortFileLabel(sourcePath(0)))
+        put_str("\n")
+        return ExitFail
+    }
+    return ExitOk
+}
+
+fn cmdSummonAudit(entry: Ptr) -> ExitCode {
+    let rc: ExitCode = checkProgram(entry, false)
+    put_str("crux summon audit: ")
+    put_str(shortFileLabel(sourcePath(0)))
+    put_str(" (target=")
+    put_str(activeTargetTriple)
+    put_str(", modules=")
+    put_int(checkedFiles)
+    put_str(")\n")
+
+    // Print public interface BLAKE3 fingerprints per module
+    let hash32: Ptr = mem_alloc(32)
+    let hex65: Ptr  = mem_alloc(65)
+    for f of 0..checkedFiles {
+        let tree: Ptr = queryParse(f)
+        hashPublicInterface(tree, hash32)
+        bytes_to_hex(hash32, 32, hex65)
+        set8(hex65 + 12, 0)
+        put_str("  module ")
+        put_str(shortFileLabel(sourcePath(f)))
+        put_str("  iface=")
+        put_str(hex65)
+        put_str("\n")
+    }
+
+    // Print capability boundaries on imported dependencies
+    put_str("capability boundaries:\n")
+    mut capEdges: i64 = 0
+    for i of 0..normImportCount {
+        let imp: NormImport = normImportAt(i)
+        if not imp.condActive { continue }
+        let isExt: bool = (imp.pathFlags & PathFlagScoped) != 0
+        if not imp.hasCap and not isExt { continue }
+        capEdges += 1
+        put_str("  ")
+        put_str(shortFileLabel(sourcePath(imp.owner)))
+        put_str(" -> ")
+        put_str(imp.origPath)
+        if imp.sym != 0 {
+            put_str(" [")
+            put_str(internPtr(imp.sym))
+            put_str("]")
+        }
+        put_str("  ceiling=")
+        put_str(if imp.hasCap { formatCapMask(imp.capGrant) } else { "none (pure)" })
+        if isExt { put_str("  [external]") }
+        put_str("\n")
+    }
+    if capEdges == 0 {
+        put_str("  (all edges Auth == 0 pure / default)\n")
+    }
+
+    // Print functions requiring non-zero capabilities
+    put_str("function effects:\n")
+    mut effFns: i64 = 0
+    for f of 0..skelFnCount {
+        let eff: i64 = fnEffectiveCaps(f)
+        if eff != AuthNone {
+            effFns += 1
+            put_str("  ")
+            put_str(internPtr(skelFnName(f)))
+            put_str("()  declared=")
+            put_str(formatCapMask(skelFnAuth(f)))
+            put_str("  effective=")
+            put_str(formatCapMask(eff))
+            put_str("\n")
+        }
+    }
+    if effFns == 0 {
+        put_str("  (all functions pure Auth == 0)\n")
+    }
+    return rc
+}
+
+fn cmdSummonUnused(entry: Ptr) -> ExitCode {
+    let rc: ExitCode = checkProgram(entry, false)
+    if rc != ExitOk {
+        return rc
+    }
+    mut unusedCount: i64 = 0
+    for i of 0..normImportCount {
+        let imp: NormImport = normImportAt(i)
+        if not imp.condActive or imp.isShare or imp.used { continue }
+        unusedCount += 1
+        put_str("unused import: ")
+        put_str(shortFileLabel(sourcePath(imp.owner)))
+        put_str(" -> ")
+        put_str(imp.origPath)
+        if imp.kind == ImportKind.Selective {
+            put_str(" [")
+            put_str(internPtr(imp.localName))
+            put_str("]")
+        } else {
+            put_str(" (as ")
+            put_str(internPtr(imp.localName))
+            put_str(")")
+        }
+        put_str("\n")
+    }
+    if unusedCount == 0 {
+        put_str("OK: 0 unused imports\n")
+        return ExitOk
+    }
+    put_str("found ")
+    put_int(unusedCount)
+    put_str(" unused import(s)\n")
+    return ExitSema
+}
+
+fn cmdSummonConflicts(entry: Ptr) -> ExitCode {
+    let rc: ExitCode = checkProgram(entry, false)
+    if rc == ExitOk {
+        put_str("OK: 0 import conflicts, 0 cycles\n")
+    }
+    return rc
+}
+
+fn cmdSummonGraph(entry: Ptr, fmtSvg: bool) -> ExitCode {
+    checkProgram(entry, false)
+
+    if not fmtSvg {
+        put_str("digraph crux_summon {{\n")
+        put_str("  rankdir=LR;\n")
+        for f of 0..checkedFiles {
+            put_str("  m")
+            put_int(f)
+            put_str(" [label=\"")
+            put_str(shortFileLabel(sourcePath(f)))
+            put_str("\"];\n")
+        }
+        for u of 0..checkedFiles {
+            for v of 0..checkedFiles {
+                if u == v { continue }
+                let info: EdgeSummary = edgeAggInfo(u, v)
+                if info.origPath != 0 {
+                    put_str("  m")
+                    put_int(u)
+                    put_str(" -> m")
+                    put_int(v)
+                    put_str(" [label=\"")
+                    put_str(depClassTag(info.depClass))
+                    put_str("\"")
+                    if (info.depClass & DepClassRuntime) == 0 {
+                        put_str(", style=dashed")
+                    }
+                    put_str("];\n")
+                }
+            }
+        }
+        put_str("}}\n")
+        return ExitOk
+    }
+
+    // Self-contained SVG dependency graph.
+    let h: i64 = 60 + checkedFiles * 72
+    put_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"680\" height=\"")
+    put_int(h)
+    put_str("\" viewBox=\"0 0 680 ")
+    put_int(h)
+    put_str("\">\n")
+    put_str("  <rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/>\n")
+
+    for u of 0..checkedFiles {
+        for v of 0..checkedFiles {
+            if u == v { continue }
+            let info: EdgeSummary = edgeAggInfo(u, v)
+            if info.origPath != 0 {
+                let y1: i64 = 46 + u * 72
+                let y2: i64 = 46 + v * 72
+                let dashed: bool = (info.depClass & DepClassRuntime) == 0
+                put_str("  <path d=\"M 300 ")
+                put_int(y1)
+                put_str(" C 420 ")
+                put_int(y1)
+                put_str(" 420 ")
+                put_int(y2)
+                put_str(" 300 ")
+                put_int(y2)
+                put_str("\" fill=\"none\" stroke=\"#334155\" stroke-width=\"1.5\"")
+                if dashed {
+                    put_str(" stroke-dasharray=\"5,4\"")
+                }
+                put_str("/>\n")
+            }
+        }
+    }
+
+    for f of 0..checkedFiles {
+        let y: i64 = 24 + f * 72
+        put_str("  <rect x=\"24\" y=\"")
+        put_int(y)
+        put_str("\" width=\"276\" height=\"44\" rx=\"6\" fill=\"#f8fafc\" stroke=\"#0f172a\" stroke-width=\"1.2\"/>\n")
+        put_str("  <text x=\"38\" y=\"")
+        put_int(y + 27)
+        put_str("\" font-family=\"monospace\" font-size=\"13\" fill=\"#0f172a\">")
+        put_str(shortFileLabel(sourcePath(f)))
+        put_str("</text>\n")
+    }
+    put_str("</svg>\n")
+    return ExitOk
+}
+
+// Entry point for `crux summon <tree|why|audit|unused|conflicts|graph> ...`
+share fn cmdSummon(argc: i64, argv: Ptr) -> ExitCode {
+    if argc < 4 {
+        put_err("usage: crux summon <tree|why|audit|unused|conflicts|graph> ")
+        put_err("[--target=<t>] [--feature=<f>] [--format svg|dot] <entry.rx> [module]\n")
+        return ExitUsage
+    }
+
+    let sub: Ptr = argAt(argv, 2)
+    mut fmtSvg: bool = true
+    mut arg1: Ptr = 0
+    mut arg2: Ptr = 0
+
+    resetCompileFeatures()
+    setCompileTarget("x86_64-linux-none")
+
+    mut idx: i64 = 3
+    while idx < argc {
+        let a: Ptr = argAt(argv, idx)
+        let tgt: Ptr = stripPrefix(a, "--target=")
+        let feat: Ptr = stripPrefix(a, "--feature=")
+        let cpuF: Ptr = stripPrefix(a, "--cpu-feature=")
+        if tgt != 0 {
+            setCompileTarget(tgt)
+        } else if feat != 0 {
+            addCompileFeature(feat)
+        } else if cpuF != 0 {
+            addCpuFeature(cpuF)
+        } else if str_eq(a, "--format") and idx + 1 < argc {
+            idx += 1
+            fmtSvg = str_eq(argAt(argv, idx), "svg")
+        } else if str_eq(a, "--format=svg") {
+            fmtSvg = true
+        } else if str_eq(a, "--format=dot") {
+            fmtSvg = false
+        } else if arg1 == 0 {
+            arg1 = a
+        } else if arg2 == 0 {
+            arg2 = a
+        }
+        idx += 1
+    }
+
+    if arg1 == 0 {
+        put_err("FAIL: missing entry source file for 'crux summon'\n")
+        return ExitUsage
+    }
+    if str_eq(sub, "tree")      { return cmdSummonTree(arg1) }
+    if str_eq(sub, "audit")     { return cmdSummonAudit(arg1) }
+    if str_eq(sub, "unused")    { return cmdSummonUnused(arg1) }
+    if str_eq(sub, "conflicts") { return cmdSummonConflicts(arg1) }
+    if str_eq(sub, "graph")     { return cmdSummonGraph(arg1, fmtSvg) }
+    if str_eq(sub, "why") {
+        if arg2 == 0 {
+            put_err("usage: crux summon why <entry.rx> <module>\n")
+            return ExitUsage
+        }
+        return cmdSummonWhy(arg1, arg2)
+    }
+
+    put_err("unknown summon subcommand: ")
+    put_err(sub)
+    put_err("\n")
+    return ExitUsage
+}

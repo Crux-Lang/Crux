@@ -1,0 +1,168 @@
+summon seed/sema/expr
+
+fn checkBlockStmt(node: AstNode) -> i64 {
+    let saved: i64 = semaLocalCount
+    mut stmt: AstNode = astGet(node, AstA)
+    while stmt != 0 {
+        checkStmt(stmt)
+        stmt = astGet(stmt, AstNext)
+    }
+    semaLocalCount = saved
+    return 0
+}
+
+fn checkLetStmt(node: AstNode) -> i64 {
+    let init: i64 = checkExprType(astGet(node, AstA))
+    let dst: i64 = astGet(node, AstType)
+    checkSecFlow(init, dst, node, "secret value cannot initialize public binding", "tainted value cannot initialize clean binding")
+    pushLocal(astGet(node, AstName), astGet(node, AstNameLen), astGet(node, AstExtra), dst)
+    return 0
+}
+
+fn checkAssignStmt(node: AstNode) -> i64 {
+    let name: Ptr = astGet(node, AstName)
+    let len: ByteLen = astGet(node, AstNameLen)
+    let val: i64 = checkExprType(astGet(node, AstA))
+
+    let loc: i64 = findLocal(name, len)
+    if loc >= 0 {
+        let entry: Ptr = semaLocals + loc * SymSize
+        if get64(entry + SymFlag) == 0 {
+            semaFail("E-TYP-003", SemaErrImmut, node, "cannot assign to immutable binding", "declare it with 'mut' instead of 'let'", name, len)
+        }
+        checkSecFlow(val, get64(entry + SymType), node, "secret value cannot be assigned to public variable", "tainted value cannot be assigned to clean variable")
+        return 0
+    }
+
+    let glob: i64 = findGlobal(name, len)
+    if glob >= 0 {
+        let entry: Ptr = semaGlobals + glob * SymSize
+        if get64(entry + SymFlag) != 0 {
+            semaFail("E-TYP-003", SemaErrImmut, node, "cannot assign to const global", "declare global with 'mut' if mutation is intended", name, len)
+        }
+        checkSecFlow(val, get64(entry + SymType), node, "secret value cannot be assigned to public global", "tainted value cannot be assigned to clean global")
+        return 0
+    }
+
+    semaFail("E-RES-001", SemaErrUndefVar, node, "undefined variable in assignment", "declare it with 'mut' before assigning", name, len)
+    return 0
+}
+
+fn checkReturnStmt(node: AstNode) -> i64 {
+    let expr: AstNode = astGet(node, AstA)
+    if expr != 0 {
+        checkSecFlow(checkExprType(expr), semaRetType, node, "secret value cannot be returned as public", "tainted value cannot be returned as clean")
+    }
+    return 0
+}
+
+fn checkIfStmt(node: AstNode) -> i64 {
+    let cond: i64 = checkExprType(astGet(node, AstA))
+    if typeIsSecret(cond) {
+        semaFail("E-SEC-001", SemaErrSecBranch, astGet(node, AstA), "cannot branch on secret value in 'if'", "use 'ct_select(cond, a, b)' or 'release_secret(x)'", 0, 0)
+    }
+    checkStmt(astGet(node, AstB))
+    checkStmt(astGet(node, AstC))
+    return 0
+}
+
+fn checkWhileStmt(node: AstNode) -> i64 {
+    let cond: i64 = checkExprType(astGet(node, AstA))
+    if typeIsSecret(cond) {
+        semaFail("E-SEC-001", SemaErrSecBranch, astGet(node, AstA), "cannot branch on secret value in 'while'", "declassify the loop bound with 'release_secret(x)' or use a fixed count", 0, 0)
+    }
+    checkStmt(astGet(node, AstB))
+    return 0
+}
+
+fn checkStmt(node: AstNode) -> i64 {
+    if node == 0 { return 0 }
+    let kind: i64 = astGet(node, AstKind)
+    if kind == Ast.Block     { return checkBlockStmt(node) }
+    if kind == Ast.Let       { return checkLetStmt(node) }
+    if kind == Ast.Assign    { return checkAssignStmt(node) }
+    if kind == Ast.Ret       { return checkReturnStmt(node) }
+    if kind == Ast.If        { return checkIfStmt(node) }
+    if kind == Ast.While     { return checkWhileStmt(node) }
+    if kind == Ast.ExprStmt { checkExprType(astGet(node, AstA)) }
+    return 0
+}
+
+fn registerGlobal(node: AstNode) -> bool {
+    if semaGlobalCount >= SemaMaxSyms {
+        semaFail("E-CAP-001", SemaErrCap, node, "too many global symbols (max 8192)", 0, 0, 0)
+        return false
+    }
+    let entry: Ptr = semaGlobals + semaGlobalCount * SymSize
+    set64(entry + SymName, astGet(node, AstName))
+    set64(entry + SymLen, astGet(node, AstNameLen))
+    set64(entry + SymFlag, astGet(node, AstExtra))
+    set64(entry + SymType, astGet(node, AstType))
+    semaGlobalCount += 1
+    return true
+}
+
+fn registerFunc(node: AstNode) -> bool {
+    if semaFuncCount >= SemaMaxSyms {
+        semaFail("E-CAP-001", SemaErrCap, node, "too many functions (max 8192)", 0, 0, 0)
+        return false
+    }
+    let entry: Ptr = semaFuncs + semaFuncCount * FnSize
+    set64(entry + FnName, astGet(node, AstName))
+    set64(entry + FnLen, astGet(node, AstNameLen))
+    set64(entry + FnParams, astGet(node, AstB))
+    set64(entry + FnParamCount, astGet(node, AstExtra))
+    set64(entry + FnRetType, astGet(node, AstType))
+    semaFuncCount += 1
+    return true
+}
+
+fn collectProgramDecls(prog: AstNode) -> bool {
+    mut cur: AstNode = prog
+    while cur != 0 {
+        let kind: i64 = astGet(cur, AstKind)
+        if kind == Ast.Global and not registerGlobal(cur) { return false }
+        if kind == Ast.Fn and not registerFunc(cur) { return false }
+        cur = astGet(cur, AstNext)
+    }
+    return true
+}
+
+fn checkFuncBody(node: AstNode) -> i64 {
+    semaLocalCount = 0
+    semaRetType = astGet(node, AstType)
+    mut param: AstNode = astGet(node, AstB)
+    while param != 0 {
+        pushLocal(astGet(param, AstName), astGet(param, AstNameLen), 0, astGet(param, AstType))
+        param = astGet(param, AstNext)
+    }
+    return checkStmt(astGet(node, AstA))
+}
+
+share fn checkProgram(prog: AstNode) -> i64 {
+    semaGlobals = mem_alloc(SemaMaxSyms * SymSize)
+    semaGlobalCount = 0
+    semaFuncs = mem_alloc(SemaMaxSyms * FnSize)
+    semaFuncCount = 0
+    semaLocals = mem_alloc(SemaMaxLocals * SymSize)
+    semaLocalCount = 0
+    semaErr = 0
+
+    if not collectProgramDecls(prog) { return SemaErrCap }
+
+    mut cur: AstNode = prog
+    while cur != 0 {
+        let kind: i64 = astGet(cur, AstKind)
+        if kind == Ast.Global {
+            semaLocalCount = 0
+            let init: AstNode = astGet(cur, AstA)
+            if init != 0 {
+                checkSecFlow(checkExprType(init), astGet(cur, AstType), cur, "secret value cannot initialize public global", "tainted value cannot initialize clean global")
+            }
+        } else if kind == Ast.Fn {
+            checkFuncBody(cur)
+        }
+        cur = astGet(cur, AstNext)
+    }
+    return semaErr
+}

@@ -1,0 +1,109 @@
+summon sema/check/program
+
+// Tagged 32-bit SSA reference helpers
+share const RefTagInst: i64  = 0
+share const RefTagConst: i64 = 1
+share const RefTagParam: i64 = 2
+share const RefTagNone: i64  = 3
+share const RefNone: SsaRef  = 0xC0000000
+
+share fn makeInstRef(idx: i64) -> SsaRef  { return idx & 0x3FFFFFFF }
+share fn makeParamRef(idx: i64) -> SsaRef { return (RefTagParam << 30) | (idx & 0x3FFFFFFF) }
+share fn refTag(ref: SsaRef) -> i64       { return ushr64(ref, 30) & 3 }
+share fn refIdx(ref: SsaRef) -> i64       { return ref & 0x3FFFFFFF }
+share fn isNoneRef(ref: SsaRef) -> bool   { return refTag(ref) == RefTagNone }
+
+// Per-instruction security and side-effect flags
+share const SecFlagNone: i64     = 0
+share const SecFlagSecret: i64   = 1
+share const SecFlagTaint: i64    = 2
+share const SecFlagTrap: i64     = 4
+share const SecFlagVolatile: i64 = 8
+
+// SSA IR opcodes
+share const OpNop: i64      = 0
+share const OpIConst: i64   = 1
+share const OpFConst: i64   = 2
+share const OpSConst: i64   = 3
+share const OpGAddr: i64    = 4
+share const OpFAddr: i64    = 5
+share const OpAlloca: i64   = 6
+share const OpCopy: i64     = 7
+
+share const OpLoad64: i64   = 8
+share const OpStore64: i64  = 9
+share const OpLoad8: i64    = 10
+share const OpStore8: i64   = 11
+share const OpLoad32: i64   = 12
+share const OpStore32: i64  = 13
+
+share const OpAdd: i64      = 14
+share const OpSub: i64      = 15
+share const OpMul: i64      = 16
+share const OpSDiv: i64     = 17
+share const OpSRem: i64     = 18
+share const OpUDiv: i64     = 19
+share const OpURem: i64     = 20
+share const OpAnd: i64      = 21
+share const OpOr: i64       = 22
+share const OpXor: i64      = 23
+share const OpShl: i64      = 24
+share const OpAShr: i64     = 25
+share const OpLShr: i64     = 26
+share const OpNeg: i64      = 27
+share const OpBNot: i64     = 28
+share const OpLNot: i64     = 29
+
+share const OpEq: i64       = 30
+share const OpNe: i64       = 31
+share const OpSLt: i64      = 32
+share const OpSLe: i64      = 33
+share const OpSGt: i64      = 34
+share const OpSGe: i64      = 35
+share const OpULt: i64      = 36
+share const OpULe: i64      = 37
+
+share const OpCtSelect: i64 = 38
+share const OpWipe: i64     = 39
+
+share const OpFAdd: i64     = 40
+share const OpFSub: i64     = 41
+share const OpFMul: i64     = 42
+share const OpFDiv: i64     = 43
+share const OpFNeg: i64     = 44
+share const OpFEq: i64      = 45
+share const OpFLt: i64      = 46
+share const OpFLe: i64      = 47
+share const OpI64ToF64: i64 = 48
+share const OpF64ToI64: i64 = 49
+
+share const OpCall: i64     = 50
+share const OpICall: i64    = 51
+share const OpSyscall: i64  = 52
+share const OpPhi: i64      = 53
+share const OpJmp: i64      = 54
+share const OpBr: i64       = 55
+share const OpRet: i64      = 56
+share const OpTrap: i64     = 57
+share const OpRetErr: i64   = 58
+share const OpErrFlag: i64  = 59
+share const OpSpawnFork: i64 = 60
+share const OpSpawnExit: i64 = 61
+share const OpSpawnWait: i64 = 62
+
+// Reserved global slots for thread-local error channel
+share const IrGlobErrFlag: i64  = 0
+share const IrGlobErrVal: i64   = 1
+share const IrGlobUserBase: i64 = 2
+
+share const IrFnFlagNone: i64   = 0
+share const IrFnFlagEntry: i64  = 1
+share const IrFnFlagSecret: i64 = 2
+
+share fn isTermOp(op: i64) -> bool {
+    return op == OpJmp or op == OpBr or op == OpRet or op == OpRetErr or op == OpTrap or op == OpSpawnExit
+}
+
+share fn isSpawnOp(op: i64) -> bool {
+    return op == OpSpawnFork or op == OpSpawnExit or op == OpSpawnWait
+}

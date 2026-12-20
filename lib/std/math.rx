@@ -1,0 +1,132 @@
+// Deterministic IEEE-754 float64 math functions built on software floats.
+
+summon compiler/core/softfloat
+
+// Common IEEE-754 binary64 constant bit patterns.
+share const MathZeroBits: Float64Bits = 0
+share const MathPiBits:   Float64Bits = 0x400921FB54442D18
+share const MathTauBits:  Float64Bits = 0x401921FB54442D18
+share const MathEBits:    Float64Bits = 0x4005BF0A8B145769
+share const MathLn2Bits:  Float64Bits = 0x3FE62E42FEFA39EF
+share const MathHalfBits: Float64Bits = 0x3FE0000000000000
+share const MathTwoBits:  Float64Bits = 0x4000000000000000
+
+share fn mathAbs(x: Float64Bits) -> Float64Bits {
+    return f64Abs(x)
+}
+
+share fn mathMin(a: Float64Bits, b: Float64Bits) -> Float64Bits {
+    if f64Lt(a, b) {
+        return a
+    }
+    return b
+}
+
+share fn mathMax(a: Float64Bits, b: Float64Bits) -> Float64Bits {
+    if f64Lt(b, a) {
+        return a
+    }
+    return b
+}
+
+// Linearly interpolate between a and b using factor t.
+share fn mathLerp(a: Float64Bits, b: Float64Bits, t: Float64Bits) -> Float64Bits {
+    return f64Add(a, f64Mul(f64Sub(b, a), t))
+}
+
+// Raise base to an integer exponent using binary exponentiation.
+share fn mathPowInt(base: Float64Bits, exp: i64) -> Float64Bits {
+    if exp == 0 {
+        return F64One
+    }
+    mut factor: Float64Bits = base
+    mut power: i64 = exp
+    if power < 0 {
+        factor = f64Div(F64One, factor)
+        power = -power
+    }
+    mut acc: Float64Bits = F64One
+    while power > 0 {
+        if (power & 1) != 0 {
+            acc = f64Mul(acc, factor)
+        }
+        factor = f64Mul(factor, factor)
+        power = power >> 1
+    }
+    return acc
+}
+
+share fn mathSqrt(x: Float64Bits) -> Float64Bits {
+    if f64IsNaN(x) or f64Lt(x, MathZeroBits) {
+        return F64QNaN
+    }
+    if f64Eq(x, MathZeroBits) {
+        return MathZeroBits
+    }
+
+    let exp: i64 = ((ushr64(x, 52) & 2047) - 1023) >> 1
+    mut guess: Float64Bits = (exp + 1023) << 52
+    for step of 0..16 {
+        guess = f64Mul(MathHalfBits, f64Add(guess, f64Div(x, guess)))
+    }
+    return guess
+}
+
+share fn mathExp(x: Float64Bits) -> Float64Bits {
+    if f64IsNaN(x) {
+        return F64QNaN
+    }
+    let k: i64 = f64ToI64(f64Div(x, MathLn2Bits))
+    let rem: Float64Bits = f64Sub(x, f64Mul(f64FromI64(k), MathLn2Bits))
+    mut sum: Float64Bits = F64One
+    mut term: Float64Bits = F64One
+    for n of 1..16 {
+        term = f64Div(f64Mul(term, rem), f64FromI64(n))
+        sum = f64Add(sum, term)
+    }
+    return f64Mul(sum, mathPowInt(MathTwoBits, k))
+}
+
+share fn mathLn(x: Float64Bits) -> Float64Bits {
+    if f64IsNaN(x) or f64Le(x, MathZeroBits) {
+        return F64QNaN
+    }
+    let exp: i64 = (ushr64(x, 52) & 2047) - 1023
+    let mant: Float64Bits = (x & 0x000FFFFFFFFFFFFF) | 0x3FF0000000000000
+    let y: Float64Bits = f64Div(f64Sub(mant, F64One), f64Add(mant, F64One))
+    let y2: Float64Bits = f64Mul(y, y)
+    mut term: Float64Bits = y
+    mut acc: Float64Bits = y
+    for k of 1..14 {
+        term = f64Mul(term, y2)
+        acc = f64Add(acc, f64Div(term, f64FromI64(2 * k + 1)))
+    }
+    return f64Add(f64Mul(MathTwoBits, acc), f64Mul(f64FromI64(exp), MathLn2Bits))
+}
+
+share fn mathSin(x: Float64Bits) -> Float64Bits {
+    let turns: i64 = f64ToI64(f64Div(x, MathTauBits))
+    mut rem: Float64Bits = f64Sub(x, f64Mul(f64FromI64(turns), MathTauBits))
+    if f64Lt(MathPiBits, rem) {
+        rem = f64Sub(rem, MathTauBits)
+    }
+    let negPi: Float64Bits = f64Neg(MathPiBits)
+    if f64Lt(rem, negPi) {
+        rem = f64Add(rem, MathTauBits)
+    }
+
+    let rem2: Float64Bits = f64Mul(rem, rem)
+    mut term: Float64Bits = rem
+    mut sum: Float64Bits = rem
+    for k of 1..11 {
+        let denom: i64 = (2 * k) * (2 * k + 1)
+        term = f64Neg(f64Div(f64Mul(term, rem2), f64FromI64(denom)))
+        sum = f64Add(sum, term)
+    }
+    return sum
+}
+
+share fn mathCos(x: Float64Bits) -> Float64Bits {
+    let halfPi: Float64Bits = f64Mul(MathPiBits, MathHalfBits)
+    return mathSin(f64Add(x, halfPi))
+}

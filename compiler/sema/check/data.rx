@@ -1,0 +1,299 @@
+summon ./state
+
+// Type-check a leading-dot receiver field (`.x`) inside a struct method
+share fn checkRecvField(tree: Ptr, node: CstNode, tok: TokenId, span: Span64) -> TypeId {
+    let name: InternId = streamVal(cstTokens(tree), tok)
+    if checkCurRecv < 0 {
+        emitDiag(
+            "E-RES-001", DiagExitSema, span, "leading-dot receiver field used outside 'fn Type.method()'", 0,
+            internPtr(name), internLen(name)
+        )
+        return setNodeType(node, TyError)
+    }
+    let fieldId: FieldId = findStructField(checkCurRecv, name)
+    if fieldId < 0 {
+        emitDiag("E-TYP-006", DiagExitSema, span, "unknown receiver struct field", 0, internPtr(name), internLen(name))
+        return setNodeType(node, TyError)
+    }
+    return setNodeType(node, structFieldType(fieldId))
+}
+
+// Type-check an identifier (local, receiver field, global, function, or enum name)
+share fn checkIdentExpr(tree: Ptr, node: CstNode, tok: TokenId, span: Span64) -> TypeId {
+    let name: InternId = streamVal(cstTokens(tree), tok)
+    let localId: LocalId = findLocal(name)
+    if localId >= 0 {
+        checkLocalRead(localId, span)
+        return setNodeType(node, localType(localId))
+    }
+    if checkCurRecv >= 0 {
+        let fieldId: FieldId = findStructField(checkCurRecv, name)
+        if fieldId >= 0 {
+            if findGlobal(name) >= 0 {
+                emitWarn(
+                    "W-SHADOW-001", span, "receiver field shadows module constant; prefer explicit '.field'", 0,
+                    internPtr(name), internLen(name)
+                )
+            }
+            return setNodeType(node, structFieldType(fieldId))
+        }
+    }
+    let globId: GlobalId = findVisibleGlobal(name, curCheckFile)
+    if globId >= 0 {
+        checkGlobalVisibility(globId, curCheckFile, span)
+        return setNodeType(node, globalType(globId))
+    }
+    let fnId: FnId = findVisibleFn(name, -1, curCheckFile)
+    if fnId >= 0 {
+        checkFnVisibility(fnId, curCheckFile, span)
+        if checkCurFn >= 0 {
+            recordCapCallEdge(checkCurFn, fnId, span, safeLocalGrant, lastResolvedImp, true)
+        }
+        return setNodeType(node, fnRefType(fnId))
+    }
+    let impVar: ImportedVariant = findImportedEnumVariant(curCheckFile, name)
+    if impVar.found {
+        return setNodeType(node, makeEnumType(impVar.enumId, 0, 0))
+    }
+    let enumId: EnumId = findVisibleEnum(name, curCheckFile)
+    if enumId >= 0 { return setNodeType(node, makeEnumType(enumId, 0, 0)) }
+
+    let hint: Ptr = suggestName(name, false)
+    emitDiag("E-RES-001", DiagExitSema, span, "undefined identifier", hint, internPtr(name), internLen(name))
+    return setNodeType(node, TyError)
+}
+
+// Type-check `base.field` on modules, structs, enums, slices/strings/arrays, or tuples
+share fn checkFieldExpr(tree: Ptr, node: CstNode, tok: TokenId, span: Span64) -> TypeId {
+    let tokens: Ptr = cstTokens(tree)
+    let baseNode: CstNode = cstFirst(tree, node)
+    let name: InternId = streamVal(tokens, tok)
+
+    // Qualified module member access (`mod.CONST`, `mod.Enum`) - locals and receiver fields take precedence
+    if cstKind(tree, baseNode) == NodeIdent {
+        let modAlias: InternId = streamVal(tokens, cstTok(tree, baseNode))
+        if findLocal(modAlias) < 0 and (checkCurRecv < 0 or findStructField(checkCurRecv, modAlias) < 0) and
+            isModuleAlias(curCheckFile, modAlias) {
+            let modGlob: GlobalId = findGlobalInModuleAlias(curCheckFile, modAlias, name)
+            if modGlob >= 0 {
+                checkGlobalVisibility(modGlob, curCheckFile, span)
+                return setNodeType(node, globalType(modGlob))
+            }
+            let modEnum: EnumId = findEnumInModuleAlias(curCheckFile, modAlias, name)
+            if modEnum >= 0 {
+                checkEnumVisibility(modEnum, curCheckFile, span)
+                return setNodeType(node, makeEnumType(modEnum, 0, 0))
+            }
+            let modFn: FnId = findFnInModuleAlias(curCheckFile, modAlias, name)
+            if modFn >= 0 {
+                checkFnVisibility(modFn, curCheckFile, span)
+                if checkCurFn >= 0 {
+                    recordCapCallEdge(checkCurFn, modFn, span, safeLocalGrant, lastResolvedImp, true)
+                }
+                return setNodeType(node, fnRefType(modFn))
+            }
+        }
+    }
+
+    let baseTy: TypeId = checkExpr(tree, baseNode, TyError, false)
+    if isErrorType(baseTy) { return setNodeType(node, TyError) }
+    let base: TypeId = stripSecType(baseTy)
+
+    if typeKind(base) == KindOpt {
+        emitDiag(
+            "E-TYP-009", DiagExitSema, span, "cannot access field on optional 'T?' without unwrapping",
+            "narrow with 'if x != none' or coalesce with '??'", internPtr(name), internLen(name)
+        )
+        return setNodeType(node, TyError)
+    }
+    if typeKind(base) == KindStruct {
+        let fieldId: FieldId = findStructField(typeP1(base), name)
+        if fieldId >= 0 {
+            mut fieldTy: TypeId = structFieldType(fieldId)
+            let genCount: i64 = typeExtraLen(base)
+            if genCount > 0 {
+                let genArgs: Ptr = mem_alloc(genCount * 8)
+                for i of 0..genCount { set64(genArgs + i * 8, typeExtraAt(base, i)) }
+                fieldTy = substType(fieldTy, genArgs, genCount)
+            }
+            return setNodeType(node, withSecType(fieldTy, typeSec(fieldTy) | typeSec(baseTy)))
+        }
+        emitDiag("E-TYP-006", DiagExitSema, span, "unknown struct field", 0, internPtr(name), internLen(name))
+        return setNodeType(node, TyError)
+    }
+    if typeKind(base) == KindEnum {
+        if findVariant(typeP1(base), name) >= 0 { return setNodeType(node, baseTy) }
+        emitDiag("E-TYP-006", DiagExitSema, span, "unknown enum variant", 0, internPtr(name), internLen(name))
+        return setNodeType(node, TyError)
+    }
+    if (typeKind(base) == KindSlice or typeKind(base) == KindStr or typeKind(base) == KindArray) and
+        internEq(name, "len") {
+        return setNodeType(node, TyI64)
+    }
+    if typeKind(base) == KindTuple { return checkTupleField(tree, node, tok, span, baseTy) }
+    emitDiag(
+        "E-TYP-006", DiagExitSema, span, "invalid field access on non-struct type", 0, internPtr(name), internLen(name)
+    )
+    return setNodeType(node, TyError)
+}
+
+// Type-check indexing (`arr[i]`) on slices, arrays, and strings
+share fn checkIndexExpr(tree: Ptr, node: CstNode, span: Span64) -> TypeId {
+    let idxNode: CstNode = cstNthChild(tree, node, 1)
+    let arrTy: TypeId = checkExpr(tree, cstNthChild(tree, node, 0), TyError, false)
+    let idxTy: TypeId = checkExpr(tree, idxNode, TyI64, false)
+    if isErrorType(arrTy) or isErrorType(idxTy) { return setNodeType(node, TyError) }
+
+    checkIndexSec(idxTy, cstSpan(tree, idxNode))
+    if not isIntType(stripSecType(idxTy)) {
+        emitDiag("E-TYP-010", DiagExitSema, cstSpan(tree, idxNode), "array/slice index must be an integer", 0, 0, 0)
+        return setNodeType(node, TyError)
+    }
+    let base: TypeId = stripSecType(arrTy)
+    if typeKind(base) == KindSlice or typeKind(base) == KindArray {
+        return setNodeType(node, withSecType(typeP1(base), typeSec(arrTy)))
+    }
+    if typeKind(base) == KindStr {
+        return setNodeType(node, withSecType(TyU8, typeSec(arrTy)))
+    }
+    emitDiag("E-TYP-010", DiagExitSema, span, "cannot index non-slice / non-array type", 0, 0, 0)
+    return setNodeType(node, TyError)
+}
+
+// Type-check a struct literal (`Point { x: 1, y }`) with generic inference
+share fn checkStructLit(tree: Ptr, node: CstNode) -> TypeId {
+    let tokens: Ptr = cstTokens(tree)
+    let nameNode: CstNode = cstNthChild(tree, node, 0)
+    let name: InternId = streamVal(tokens, cstTok(tree, nameNode))
+    let structId: StructId = findVisibleStruct(name, curCheckFile, true)
+    if structId < 0 {
+        emitDiag(
+            "E-RES-001", DiagExitSema, cstSpan(tree, nameNode), "unknown struct type in literal", 0, internPtr(name),
+            internLen(name)
+        )
+        return setNodeType(node, TyError)
+    }
+    checkStructVisibility(structId, curCheckFile, cstSpan(tree, nameNode))
+
+    let genCount: i64 = structGenCount(structId)
+    let inferred: Ptr = if genCount > 0 { mem_alloc(genCount * 8) } else { 0 }
+    for gi of 0..genCount { set64(inferred + gi * 8, TyError) }
+
+    mut child: CstNode = cstNext(tree, nameNode)
+    while child != 0 {
+        if cstKind(tree, child) == NodeFieldInit {
+            let fieldName: InternId = streamVal(tokens, cstTok(tree, child))
+            let fieldId: FieldId = findStructField(structId, fieldName)
+            if fieldId < 0 {
+                emitDiag(
+                    "E-TYP-006", DiagExitSema, cstSpan(tree, child), "unknown field in struct literal", 0,
+                    internPtr(fieldName), internLen(fieldName)
+                )
+            } else {
+                let fieldTy: TypeId = structFieldType(fieldId)
+                let valNode: CstNode = cstFirst(tree, child)
+                mut valTy: TypeId = TyError
+                if valNode != 0 {
+                    valTy = checkExpr(tree, valNode, fieldTy, true)
+                } else {
+                    let localId: LocalId = findLocal(fieldName)
+                    if localId >= 0 {
+                        checkLocalRead(localId, cstSpan(tree, child))
+                        valTy = localType(localId)
+                    } else {
+                        emitDiag(
+                            "E-RES-001", DiagExitSema, cstSpan(tree, child),
+                            "undefined variable in struct field shorthand", 0, internPtr(fieldName),
+                            internLen(fieldName)
+                        )
+                    }
+                }
+                if genCount > 0 and typeKind(stripSecType(fieldTy)) == KindGenParam {
+                    let gi: i64 = typeP2(stripSecType(fieldTy))
+                    let concrete: TypeId =
+                        if typeKind(stripSecType(valTy)) == KindIntLit { TyI64 } else { stripSecType(valTy) }
+                    if get64(inferred + gi * 8) == TyError { set64(inferred + gi * 8, concrete) }
+                } else {
+                    checkAssignable(fieldTy, valTy, cstSpan(tree, child), "struct field initializer type mismatch")
+                }
+            }
+        } else if cstKind(tree, child) == NodeSpread {
+            checkExpr(tree, cstFirst(tree, child), makeStructType(structId, inferred, genCount), false)
+        }
+        child = cstNext(tree, child)
+    }
+    return setNodeType(node, makeStructType(structId, inferred, genCount))
+}
+
+// Type-check array literals (`[1, 2, 3]` or `[0; 8]`)
+share fn checkArrayLit(tree: Ptr, node: CstNode, kind: i64, expected: TypeId) -> TypeId {
+    let tokens: Ptr = cstTokens(tree)
+    if kind == NodeArrayRepeat {
+        let valTy: TypeId = checkExpr(tree, cstNthChild(tree, node, 0), TyError, false)
+        let cntNode: CstNode = cstNthChild(tree, node, 1)
+        let cntTy: TypeId = checkExpr(tree, cntNode, TyI64, false)
+        checkAllocSec(cntTy, cstSpan(tree, cntNode))
+        let count: i64 = if cstKind(tree, cntNode) == NodeLitInt { streamVal(tokens, cstTok(tree, cntNode)) } else { 0 }
+        let elemTy: TypeId = if typeKind(stripSecType(valTy)) == KindIntLit { TyI64 } else { valTy }
+        return setNodeType(node, makeArrayType(elemTy, count))
+    }
+
+    let count: i64 = cstChildCount(tree, node)
+    if count == 0 {
+        if not isErrorType(expected) { return setNodeType(node, expected) }
+        return setNodeType(node, makeSliceType(TyI64))
+    }
+    let firstTy: TypeId = checkExpr(tree, cstNthChild(tree, node, 0), TyError, false)
+    let elemTy: TypeId = if typeKind(stripSecType(firstTy)) == KindIntLit { TyI64 } else { firstTy }
+    for i of 1..count {
+        let elemNode: CstNode = cstNthChild(tree, node, i)
+        let curTy: TypeId = checkExpr(tree, elemNode, elemTy, false)
+        checkAssignable(elemTy, curTy, cstSpan(tree, elemNode), "array element type mismatch")
+    }
+    if not isErrorType(expected) and typeKind(stripSecType(expected)) == KindSlice {
+        return setNodeType(node, makeSliceType(elemTy))
+    }
+    return setNodeType(node, makeArrayType(elemTy, count))
+}
+
+// Type-check a closure expression (`|x: i64| x + 1`) and enforce capture escape rules
+share fn checkClosureExpr(tree: Ptr, node: CstNode, isEscaping: bool) -> TypeId {
+    let tokens: Ptr = cstTokens(tree)
+    let savedDepth: i64 = safeClosureDepth
+    let savedEsc: bool = safeClosureEscaping
+    let savedOuter: i64 = safeClosureOuterLoc
+    let savedRet: TypeId = checkCurRet
+    safeClosureDepth += 1
+    safeClosureEscaping = isEscaping
+    safeClosureOuterLoc = scopeLocalCount
+
+    pushScope()
+    let paramList: CstNode = cstNthChild(tree, node, 0)
+    let childCount: i64 = cstChildCount(tree, node)
+    let paramCount: i64 = cstChildCount(tree, paramList)
+    let paramTypes: Ptr = if paramCount > 0 { mem_alloc(paramCount * 8) } else { 0 }
+    for pi of 0..paramCount {
+        let pnode: CstNode = cstNthChild(tree, paramList, pi)
+        let ptypeNode: CstNode = cstFirst(tree, pnode)
+        let ptype: TypeId = if ptypeNode != 0 { resolveTypeNode(tree, ptypeNode) } else { TyI64 }
+        set64(paramTypes + pi * 8, ptype)
+        bindLocal(
+            streamVal(tokens, cstTok(tree, pnode)), ptype, (cstFlags(tree, pnode) & CstFlagMut) != 0, safeExtDepth,
+            cstSpan(tree, pnode)
+        )
+    }
+    let annRet: TypeId = if childCount == 3 { resolveTypeNode(tree, cstNthChild(tree, node, 1)) } else { TyError }
+    if not isErrorType(annRet) { checkCurRet = annRet }
+    let bodyNode: CstNode = cstNthChild(tree, node, childCount - 1)
+    let bodyTy: TypeId = if cstKind(
+        tree, bodyNode
+    ) == NodeBlock { checkBlock(tree, bodyNode, annRet) } else { checkExpr(tree, bodyNode, annRet, false) }
+    let retTy: TypeId = if not isErrorType(annRet) { annRet } else { bodyTy }
+    popScope()
+
+    checkCurRet = savedRet
+    safeClosureDepth = savedDepth
+    safeClosureEscaping = savedEsc
+    safeClosureOuterLoc = savedOuter
+    return setNodeType(node, makeFnType(paramTypes, paramCount, retTy, AuthNone))
+}

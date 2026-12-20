@@ -1,0 +1,261 @@
+// Tests for ranges, bare enums, narrowing, generics, wide ints, visibility, error ABI, sret structs/optionals, and
+// DWARF5.
+
+summon {
+    ./harness
+    opt/pipeline
+    codegen {
+        release/driver
+    }
+    codegen/targets {
+        aarch64
+        riscv64
+        wasm32/emit => wasm32
+    }
+    link/elf64
+    dwarf
+}
+
+// Lex, parse, and type-check one test source template.
+fn featCheckSrc(tmpl: Ptr) -> bool {
+    resetDiags()
+    let src: Ptr = makeCode(tmpl)
+    registerDiagFile(0, "feat_test.rx", src, str_len(src))
+    let ts: Ptr = lexSource(0, src, str_len(src), true)
+    let tree: Ptr = parseModule(ts)
+    if hasDiagErrors() {
+        return false
+    }
+    let trees: Ptr = mem_alloc(8)
+    let fids: Ptr = mem_alloc(8)
+    set64(trees, tree)
+    set64(fids, 0)
+    return typeCheckProgram(trees, fids, 1)
+}
+
+fn featHasDiag(code: Ptr) -> bool {
+    return diagHasCode(code)
+}
+
+fn featRunX64(tmpl: Ptr, binPath: Ptr) -> i64 {
+    if not featCheckSrc(tmpl) {
+        return -1001
+    }
+    lowerProgram()
+    if verifyIrModule() != 0 {
+        return -1002
+    }
+    runReleaseOptPipeline()
+    if not compileReleaseX64Module() {
+        return -1003
+    }
+    let img: Ptr = linkElf64X64()
+    if img == 0 or not write_whole_file(binPath, img, elfOutLen, 493) {
+        return -1004
+    }
+    let rc: i64 = runBinary(binPath)
+    os_unlink(binPath)
+    return rc
+}
+
+fn testFrontendAndMonoFeatures() -> i64 {
+    put_str("[Features] Ranges, exhaustiveness, narrowing, generics, wide ints, error ABI, DWARF5\n")
+
+    checkTrue("chained range 0..5..10 rejected", not featCheckSrc("fn main() -> i64 $ let x = 0..5..10\n return 0 `\n"))
+    checkTrue("chained range emits E-SYN-004", featHasDiag("E-SYN-004"))
+
+    let bareBad: Ptr =
+        str_join(
+            "enum Col $ Red, Green, Blue `\n",
+            str_join(
+                "fn f(c: Col) -> i64 $ return when c $ Red => 1, Green => 2 ` `\n",
+                "fn main() -> i64 $ return f(Col.Red) `\n"
+            )
+        )
+    checkTrue("bare enum shorthand catches missing Blue", not featCheckSrc(bareBad))
+    checkTrue("bare enum shorthand emits E-TYP-004", featHasDiag("E-TYP-004"))
+    let bareOk: Ptr =
+        str_join(
+            "enum Col $ Red, Green, Blue `\n",
+            str_join(
+                "fn f(c: Col) -> i64 $ return when c $ Red => 10, Green => 20, Blue => 30 ` `\n",
+                "fn main() -> i64 $ return f(Col.Green) + f(Col.Blue) `\n"
+            )
+        )
+    checkEq("bare enum shorthand live exec == 50", featRunX64(bareOk, "/tmp/feat_bare"), 50)
+
+    let tupBad: Ptr =
+        str_join(
+            "fn g(a: bool, b: bool) -> i64 $ return when (a, b) $ (false, false) => 1, (false, true) ",
+            "=> 2, (true, true) => 4 ` `\nfn main() -> i64 $ return g(true, true) `\n"
+        )
+    checkTrue("(bool, bool) matrix catches missing (true, false)", not featCheckSrc(tupBad))
+    checkTrue("(bool, bool) matrix emits E-TYP-004", featHasDiag("E-TYP-004"))
+
+    let narOk: Ptr =
+        str_join(
+            "fn add_opt(a: i64?, b: i64?) -> i64 $ if a != none and b != none $ return a + b `\n",
+            " return 0 `\nfn main() -> i64 $ return add_opt(some(10), some(20)) `\n"
+        )
+    checkTrue("compound a != none and b != none narrows both", featCheckSrc(narOk))
+
+    let voidLetBad: Ptr = "fn noop() $ `\nfn main() -> i64 $ let x = noop()\n return 0 `\n"
+    checkTrue("binding void call to let is rejected", not featCheckSrc(voidLetBad))
+    checkTrue("binding void call emits E-TYP-001", featHasDiag("E-TYP-001"))
+
+    let ctMixOk: Ptr =
+        str_join(
+            "fn clamp(v: secret i64, lo: i64) -> secret i64 $ return ct_select(v < lo, lo, v) `\n",
+            "fn main() -> i64 $ let s: secret i64 = 15\n return release_secret(clamp(s, 20)) `\n"
+        )
+    checkEq("ct_select mixed public/secret branch == 20", featRunX64(ctMixOk, "/tmp/feat_ctmix"), 20)
+
+    let bndBad: Ptr =
+        str_join(
+            "spec Hashable $ fn hash() -> i64 `\nstruct Plain $ v: i64 `\n",
+            str_join(
+                "fn use_h<T: Hashable>(x: T) -> T $ return x `\n",
+                "fn main() -> i64 $ let p = Plain $ v: 1 `\n use_h(p)\n return 0 `\n"
+            )
+        )
+    checkTrue("<T: Spec> rejects non-conforming struct", not featCheckSrc(bndBad))
+    checkTrue("<T: Spec> emits E-TYP-005", featHasDiag("E-TYP-005"))
+
+    let monoOk: Ptr =
+        str_join(
+            "fn id<T>(x: T) -> T $ return x `\nfn main() -> i64 $ let a: i64 = id(25)\n",
+            " let b: f64 = id(17.0)\n return a + b.to_i64() `\n"
+        )
+    checkEq("live SSA generic monomorphization == 42", featRunX64(monoOk, "/tmp/feat_mono"), 42)
+
+    let wa: Wide1024 = wideFromU64(-1)
+    let wb: Wide1024 = wideFromU64(1)
+    let wc: Wide1024 = wa.add(wb)
+    checkEq("wideAdd 0xFFFF..FFFF + 1 carries into limb 1", wc.limb(1), 1)
+    checkEq("wideAdd low limb wraps to 0", wc.limb(0), 0)
+
+    let sub64: Ptr =
+        str_join(
+            "fn main() -> i64 $ let a: i64 = 257\n let b: u8 = a.to_u8()\n let c: i8 = 255.to_i8()\n",
+            " return b.to_i64() - c.to_i64() `\n"
+        )
+    checkEq("sub-64b .to_u8(257)=1 and .to_i8(255)=-1 -> 2", featRunX64(sub64, "/tmp/feat_sub64"), 2)
+
+    let w128: Ptr =
+        str_join(
+            "fn main() -> i64 $ let a = 0x1_0000_0000_0000_0001\n let b = 0x1_0000_0000_0000_0001\n",
+            " let c = 0x2_0000_0000_0000_0002\n if (a + b) == c $ return 77 `\n return 0 `\n"
+        )
+    checkEq("live u128 multi-limb add and eq == 77", featRunX64(w128, "/tmp/feat_w128"), 77)
+    return 0
+}
+
+// Verify cross-file visibility, niche option layout, and register-inline error ABI across 4 targets.
+fn testVisibilityAndErrorAbi() -> i64 {
+    resetDiags()
+    let m0: Ptr = makeCode("fn secret_helper() -> i64 $ return 9 `\nshare fn pub_helper() -> i64 $ return 4 `\n")
+    let m1: Ptr = makeCode("fn main() -> i64 $ return secret_helper() `\n")
+    registerDiagFile(0, "lib.rx", m0, str_len(m0))
+    registerDiagFile(1, "app.rx", m1, str_len(m1))
+    let t0: Ptr = parseModule(lexSource(0, m0, str_len(m0), true))
+    let t1: Ptr = parseModule(lexSource(1, m1, str_len(m1), true))
+    let trees: Ptr = mem_alloc(16)
+    let fids: Ptr = mem_alloc(16)
+    set64(trees + 0, t0)
+    set64(trees + 8, t1)
+    set64(fids + 0, 0)
+    set64(fids + 8, 1)
+    checkTrue("cross-file private call rejected", not typeCheckProgram(trees, fids, 2))
+    checkTrue("private cross-file call emits E-RES-006", featHasDiag("E-RES-006"))
+
+    checkTrue("bool? is niche-eligible", canNicheOpt(TyBool))
+    checkEq("sizeof(bool?) == 1 byte", typeByteSize(makeOptType(TyBool)), 1)
+    checkEq("sizeof(i64?) == 16 bytes", typeByteSize(makeOptType(TyI64)), 16)
+
+    let errSrc: Ptr =
+        str_join(
+            str_join(
+                "fn fallible(x: i64) -> i64 ! i64 $ if x == 0 $ fail 13 `\n return x * 2 `\n",
+                "fn wrap(x: i64) -> i64 ! i64 $ let v: i64 = fallible(x)?\n return v + 1 `\n"
+            ),
+            str_join(
+                "fn main() -> i64 $ let a: i64 = wrap(10) catch 0\n",
+                " let b: i64 = wrap(0) catch e $ e + 5 `\n return a + b `\n"
+            )
+        )
+    checkEq("error ABI live x64 -O2 == 39", featRunX64(errSrc, "/tmp/feat_err_x64"), 39)
+
+    checkTrue("lower error ABI for multi-target", featCheckSrc(errSrc))
+    lowerProgram()
+    checkTrue("AArch64 error ABI emits", compileA64Module())
+    let a64Img: Ptr = linkElf64(ElfArchArm64)
+    if a64Img != 0 and write_whole_file("/tmp/feat_err_a64", a64Img, elfOutLen, 493) {
+        checkEq("error ABI live qemu-aarch64 == 39", runWithTool("/usr/bin/qemu-aarch64", "/tmp/feat_err_a64"), 39)
+        os_unlink("/tmp/feat_err_a64")
+    }
+    checkTrue("RV64 error ABI emits", compileRv64Module())
+    let rvImg: Ptr = linkElf64(ElfArchRv64)
+    if rvImg != 0 and write_whole_file("/tmp/feat_err_rv64", rvImg, elfOutLen, 493) {
+        checkEq("error ABI live qemu-riscv64 == 39", runWithTool("/usr/bin/qemu-riscv64", "/tmp/feat_err_rv64"), 39)
+        os_unlink("/tmp/feat_err_rv64")
+    }
+    let wm: WasmOutput = emitWasmModule()
+    checkTrue("Wasm32 error ABI emits and seals", wm.data != 0 and eiaVerifyContainer(wm.data, wm.len) == EIA_OK)
+    if wm.data != 0 and write_whole_file("/tmp/feat_err.wasm", wm.data, wm.len, 420) {
+        checkEq("error ABI live wasmtime == 39", runWithTool("/usr/bin/wasmtime", "/tmp/feat_err.wasm"), 39)
+        os_unlink("/tmp/feat_err.wasm")
+    }
+    return 0
+}
+
+fn testDwarfEmit() -> i64 {
+    let aggSrc: Ptr =
+        str_join(
+            str_join(
+                str_join(
+                    "enum Err $ Empty `\nstruct Pair $ a: i64, b: i64 `\n",
+                    "fn Pair.len() -> i64 $ return .a + .b `\nmut fn Pair.bump(d: i64) $ .a += d\n .b += 1 `\n"
+                ),
+                str_join(
+                    "mut fn Pair.bumpTwice(d: i64) $ .bump(d)\n .bump(d) `\n",
+                    str_join(
+                        "fn mkPair(ok: bool) -> Pair ! Err $ if not ok $ fail Err.Empty `\n",
+                        " return Pair $ a: 10, b: 25 ` `\nfn mkOpt(ok: bool) -> i64? $ if not ok $ return none `\n"
+                    )
+                )
+            ),
+            str_join(
+                str_join(
+                    " return 7 `\nfn churn(n: i64) -> i64 $ if n <= 0 $ return 0 `\n let t = n * 3\n",
+                    str_join(
+                        " return churn(n - 1) + t - t `\n",
+                        "fn main() -> i64 $ mut p: Pair = mkPair(true) catch $ Pair $ a: 0, b: 0 ` `\n"
+                    )
+                ),
+                str_join(
+                    " let _c = churn(12)\n mut q: Pair = p\n q.bump(100)\n p.bumpTwice(5)\n",
+                    str_join(
+                        " let x: i64 = mkOpt(false) ?? 4\n let y: i64 = mkOpt(true) ?? 0\n",
+                        " return p.len() + (q.a - 100) + x + y `\n"
+                    )
+                )
+            )
+        )
+    checkEq("sret struct ! Err + i64? + .method() + struct.len() == 68", featRunX64(aggSrc, "/tmp/feat_sret"), 68)
+
+    mut dwoBuilder: DwoBuilder = dwoNew("demo.rx")
+    dwoBuilder.addFn("main", 0x401000, 64, 10)
+    dwoBuilder.addFn("helper", 0x401040, 32, 3)
+    let dwo: DwoOutput = dwoBuilder.emitElf(62)
+    checkTrue("Split DWARF v5 .dwo verifies cleanly", dwoVerify(dwo.data, dwo.len))
+    set16(dwo.data + 68, 4)
+    checkTrue(".dwo verifier rejects DWARF v4 downgrade", not dwoVerify(dwo.data, dwo.len))
+    return 0
+}
+
+share fn runFeatureTests() -> i64 {
+    testFrontendAndMonoFeatures()
+    testVisibilityAndErrorAbi()
+    testDwarfEmit()
+    return 0
+}

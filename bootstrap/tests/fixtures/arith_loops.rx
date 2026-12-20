@@ -1,0 +1,30 @@
+const LIMIT: i64 = 12
+
+fn fact(n: i64) -> i64 {
+    if n <= 1 { return 1 }
+    return n * fact(n - 1)
+}
+
+fn sumFiltered(n: i64) -> i64 {
+    mut total: i64 = 0
+    mut i: i64 = 0
+    while i < n {
+        i = i + 1
+        if (i % 3) == 0 { continue }
+        total = total + i
+        if total > 40 { break }
+    }
+    return total
+}
+
+fn main() -> i64 {
+    let f: i64 = fact(6)
+    let s: i64 = sumFiltered(LIMIT)
+    let bits: i64 = ((0xF0 & 0x3C) | 0x05) ^ 0x10
+    let pick: i64 = if f == 720 and s == 48 { bits } else { 0 }
+    say(f)
+    say(s)
+    say(pick)
+    if pick == 37 { return 0 }
+    return 1
+}

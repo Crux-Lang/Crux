@@ -1,0 +1,156 @@
+summon {
+    bootstrap/core/bytes
+    bootstrap/core/blake3
+    rt {
+        channel
+        timer
+        ring
+    }
+}
+
+// Simulated packet queue limits and record layout (32 bytes).
+const SimMaxPkts:  i64 = 128
+const SimPktBytes: i64 = 32
+const SimPktSrc:   i64 = 0
+const SimPktDst:   i64 = 8
+const SimPktDeliv: i64 = 16
+const SimPktVal:   i64 = 24
+const SimFnvPrime: i64 = 1099511628211
+
+share struct SimWorld {
+    rng:      i64,
+    clockNs:  i64,
+    dropPct:  i64,
+    partMask: i64,
+    pkts:     Ptr,
+    pktCount: i64,
+    dropped:  i64,
+    trace:    i64
+}
+
+fn simDefaultSeed() -> i64 {
+    return 0x1E3779B97F4A7C15
+}
+
+share fn simNew(seed: i64) -> SimWorld {
+    let pkts: Ptr = mem_alloc(SimMaxPkts * SimPktBytes)
+    mem_zero(pkts, SimMaxPkts * SimPktBytes)
+    mut initSeed: i64 = seed
+    if initSeed == 0 {
+        initSeed = simDefaultSeed()
+    }
+    return SimWorld {
+        rng:      initSeed,
+        clockNs:  0,
+        dropPct:  0,
+        partMask: 0,
+        pkts:     pkts,
+        pktCount: 0,
+        dropped:  0,
+        trace:    0x4BF29CE484222325
+    }
+}
+
+share mut fn SimWorld.nextRand() -> i64 {
+    mut state: i64 = .rng
+    state = state ^ (state << 13)
+    state = state ^ ushr64(state, 7)
+    state = state ^ (state << 17)
+    .rng = state
+    return state & 0x7FFFFFFFFFFFFFFF
+}
+
+share mut fn SimWorld.advanceNs(deltaNs: i64) -> i64 {
+    .clockNs += deltaNs
+    return .clockNs
+}
+
+share mut fn SimWorld.setFaults(dropPct: i64, partMask: i64) {
+    .dropPct = dropPct
+    .partMask = partMask
+}
+
+share mut fn SimWorld.netSend(src: i64, dst: i64, val: i64, minLatNs: i64) -> bool {
+    let srcPart: i64 = (.partMask >> (src & 31)) & 1
+    let dstPart: i64 = (.partMask >> (dst & 31)) & 1
+    if srcPart != dstPart {
+        .dropped += 1
+        return false
+    }
+    if .dropPct > 0 and (.nextRand() % 100) < .dropPct {
+        .dropped += 1
+        return false
+    }
+    if .pktCount >= SimMaxPkts {
+        return false
+    }
+    let jitter: i64 = .nextRand() % (minLatNs + 1)
+    let deliv: i64 = .clockNs + minLatNs + jitter
+    let rec: Ptr = .pkts + .pktCount * SimPktBytes
+    set64(rec + SimPktSrc, src)
+    set64(rec + SimPktDst, dst)
+    set64(rec + SimPktDeliv, deliv)
+    set64(rec + SimPktVal, val)
+    .pktCount += 1
+    return true
+}
+
+share mut fn SimWorld.netRecv(dst: i64) -> i64? {
+    for i of 0..(.pktCount) {
+        let rec: Ptr = .pkts + i * SimPktBytes
+        if get64(rec + SimPktDst) == dst and get64(rec + SimPktDeliv) <= .clockNs {
+            let val: i64 = get64(rec + SimPktVal)
+            let lastIdx: i64 = .pktCount - 1
+            if i < lastIdx {
+                mem_copy(rec, .pkts + lastIdx * SimPktBytes, SimPktBytes)
+            }
+            .pktCount = lastIdx
+            return val
+        }
+    }
+    return none
+}
+
+// Run a deterministic multi-component chaos test and output its BLAKE3 hex digest.
+share fn simRunChaosDigest(seed: i64, steps: i64, outHex: Ptr) {
+    mut world: SimWorld = simNew(seed)
+    mut wheel: TimerWheel = wheelNew(512)
+    let chan: SpikeChannel = chanNew(64)
+    mut ring: IoRing = ioRingNew(16)
+    let fired: Ptr = mem_alloc(64 * 8)
+    let msgOut: Ptr = mem_alloc(8)
+    let cqeBuf: Ptr = mem_alloc(IoRingCqeSize)
+    let payload: Ptr = mem_alloc(32)
+
+    mut acc: i64 = world.trace
+    for step of 0..steps {
+        let rv: i64 = world.nextRand()
+        let now: i64 = world.advanceNs(10000000)
+        wheel.schedule((rv % 8) + 1, (step * 37) ^ (rv & 255))
+        let numFired: i64 = wheel.advance(1, fired, 64)
+        for i of 0..numFired {
+            chanTrySend(chan, get64(fired + i * 8))
+        }
+        while chanTryRecv(chan, msgOut) == ChanOk {
+            acc = (acc ^ (get64(msgOut) + step)) * SimFnvPrime
+        }
+        let bufSlot: i64 = step & 7
+        let op: i64 = ioRingPackOp(IoRingOpWrite, bufSlot)
+        let fib: i64 = ioRingPackFiber(step & 3, 1)
+        let seq: i64 = ring.submit(op, fib, payload, 16, step)
+        if seq >= 0 {
+            if (rv % 3) == 0 {
+                ring.cancel(seq)
+            }
+            ring.stepComplete(now)
+            ring.reapCqe(cqeBuf)
+            acc = (acc ^ get64(cqeBuf + CqeOffRes)) * SimFnvPrime
+        }
+    }
+
+    let summary: Ptr = mem_alloc(24)
+    set64(summary + 0, acc)
+    set64(summary + 8, wheel.active)
+    set64(summary + 16, world.clockNs)
+    blake3_hex(summary, 24, outHex)
+}

@@ -1,0 +1,100 @@
+// macOS Mach-O 64 ad-hoc SHA-256 LC_CODE_SIGNATURE (Apple XNU CS_CodeDirectory v0x20400) locator, resigner, and verifier
+
+summon core/bytes
+summon core/sha256
+
+share fn machoFindCodesig(img: i64, sz: i64, outPair: i64) -> bool {
+    if sz < 32 { return false }
+    if get32(img + 0) != 0xFEEDFACF { return false }
+    let ncmds: i64 = get32(img + 16)
+    mut pos: i64 = 32
+    for i of 0..ncmds {
+        if pos + 8 > sz { return false }
+        let cmd: i64 = get32(img + pos)
+        let csz: i64 = get32(img + pos + 4)
+        if csz < 8 or pos + csz > sz { return false }
+        if cmd == 0x1D and csz >= 16 {
+            set64(outPair + 0, get32(img + pos + 8))
+            set64(outPair + 8, get32(img + pos + 12))
+            return true
+        }
+        pos += csz
+    }
+    return false
+}
+
+fn machoParseCd(img: i64, sz: i64, csOff: i64, csSz: i64, out4: i64) -> bool {
+    if csOff <= 0 or csSz < 108 or csOff + csSz > sz { return false }
+    let sb: i64 = img + csOff
+    if s256_get32be(sb + 0) != 0xFADE0CC0 { return false }
+    let sbLen: i64 = s256_get32be(sb + 4)
+    if sbLen < 108 or sbLen > csSz { return false }
+    let cnt: i64 = s256_get32be(sb + 8)
+    if cnt < 1 or 12 + cnt * 8 > sbLen { return false }
+    let cdRel: i64 = s256_get32be(sb + 16)
+    if cdRel < 20 or cdRel + 88 > sbLen { return false }
+
+    let cd: i64 = sb + cdRel
+    if s256_get32be(cd + 0) != 0xFADE0C02 { return false }
+    let cdLen: i64 = s256_get32be(cd + 4)
+    if cdLen < 88 or cdRel + cdLen > sbLen { return false }
+    let ver: i64 = s256_get32be(cd + 8)
+    if ver < 0x20400 { return false }
+    let hashOff: i64 = s256_get32be(cd + 16)
+    let identOff: i64 = s256_get32be(cd + 20)
+    let nslots: i64 = s256_get32be(cd + 28)
+    let codeLim: i64 = s256_get32be(cd + 32)
+    if codeLim != csOff { return false }
+    let expSlots: i64 = (codeLim + 4095) / 4096
+    if nslots <= 0 or nslots != expSlots { return false }
+    if identOff < 88 or hashOff < identOff or hashOff + nslots * 32 > cdLen { return false }
+    if get8(cd + 36) != 32 or get8(cd + 37) != 2 or get8(cd + 39) != 12 { return false }
+
+    set64(out4 + 0, cd)
+    set64(out4 + 8, hashOff)
+    set64(out4 + 16, nslots)
+    set64(out4 + 24, codeLim)
+    return true
+}
+
+share fn machoResignSha256(img: i64, sz: i64) -> bool {
+    let pair: i64 = mem_alloc(16)
+    if not machoFindCodesig(img, sz, pair) { return false }
+    let out4: i64 = mem_alloc(32)
+    if not machoParseCd(img, sz, get64(pair + 0), get64(pair + 8), out4) { return false }
+    let cd: i64 = get64(out4 + 0)
+    let hashOff: i64 = get64(out4 + 8)
+    let nslots: i64 = get64(out4 + 16)
+    let codeLim: i64 = get64(out4 + 24)
+
+    for s of 0..nslots {
+        let pOff: i64 = s * 4096
+        mut pLen: i64 = 4096
+        if pOff + pLen > codeLim { pLen = codeLim - pOff }
+        if pLen < 0 { pLen = 0 }
+        sha256_hash(img + pOff, pLen, cd + hashOff + s * 32)
+    }
+    return true
+}
+
+share fn machoVerifyCodesig(img: i64, sz: i64) -> bool {
+    let pair: i64 = mem_alloc(16)
+    if not machoFindCodesig(img, sz, pair) { return false }
+    let out4: i64 = mem_alloc(32)
+    if not machoParseCd(img, sz, get64(pair + 0), get64(pair + 8), out4) { return false }
+    let cd: i64 = get64(out4 + 0)
+    let hashOff: i64 = get64(out4 + 8)
+    let nslots: i64 = get64(out4 + 16)
+    let codeLim: i64 = get64(out4 + 24)
+
+    let chk: i64 = mem_alloc(32)
+    for s of 0..nslots {
+        let pOff: i64 = s * 4096
+        mut pLen: i64 = 4096
+        if pOff + pLen > codeLim { pLen = codeLim - pOff }
+        if pLen < 0 { pLen = 0 }
+        sha256_hash(img + pOff, pLen, chk)
+        if not mem_eq(chk, cd + hashOff + s * 32, 32) { return false }
+    }
+    return true
+}

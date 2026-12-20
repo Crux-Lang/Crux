@@ -1,0 +1,358 @@
+const MAX_U128: u128 = 340282366920938463463374607431768211455
+const MAX_U256: u256 = 115792089237316195423570985008687907853269984665640564039457584007913129639935
+const MAX_U512: u512 = 13407807929942597099574024998205846127479365820592393377723561443721764030073546976801874298166903427690031858186486050853753882811946569946433649006084095
+const MAX_U1024: u1024 = 179769313486231590772930519078902473361797697894230657273430081157732675805500963132708477322407536021120113879871393357658789768814416622492847430639474124377767893424865485276302219601246094119453082952085005768838150682342462881473913110540827237163350510684586298239947245938479716304835356329624224137215
+const NEG_I128: i128 = -100000000000000000000000
+const MASK_U8: u8 = 300
+
+mut accU128: u128 = 0xFFFFFFFFFFFFFFFF
+mut accU1024: u1024 = 0
+
+fn addU128(a: u128, b: u128) -> u128 {
+    return a + b
+}
+
+fn subI128(a: i128, b: i128) -> i128 {
+    return a - b
+}
+
+fn fact128(n: u128) -> u128 {
+    if n <= 1 { return 1 }
+    return n * fact128(n - 1)
+}
+
+fn fact1024(n: u1024) -> u1024 {
+    if n <= 1 { return 1 }
+    return n * fact1024(n - 1)
+}
+
+fn abiMix(a: u8, b: u16, c: u0, d: u32, e: u64, w1: u128, w2: u256, w3: u512, w4: u1024, tail: i1024) -> u1024 {
+    let s1: u1024 = a
+    let s2: u1024 = b
+    let s3: u1024 = c
+    let s4: u1024 = d
+    let s5: u1024 = e
+    let s6: u1024 = w1
+    let s7: u1024 = w2
+    let s8: u1024 = w3
+    let s9: u1024 = tail
+    return s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8 + w4 + s9
+}
+
+fn testU0And1bit() -> i64 {
+    mut z: u0 = 123
+    if z != 0 { return 1 }
+    z = z + 99
+    if z != 0 { return 2 }
+    say(z)
+
+    mut a: u1 = 1
+    if a != 1 { return 3 }
+    a = a + 1
+    if a != 0 { return 4 }
+    a = a - 1
+    if a != 1 { return 5 }
+
+    mut s: i1 = 1
+    if s != -1 { return 6 }
+    if not (s < 0) { return 7 }
+    s = s + s
+    if s != 0 { return 8 }
+    return 0
+}
+
+fn testOddNarrow() -> i64 {
+    let a3: u3 = 6
+    let b3: u3 = 5
+    if (a3 + b3) != 3 { return 10 }
+    if (b3 - a3) != 7 { return 11 }
+    if (a3 >> 1) != 3 { return 12 }
+    if (b3 << 1) != 2 { return 13 }
+
+    let a4: i4 = 7
+    if (a4 + 1) != -8 { return 14 }
+    let b4: i4 = -6
+    if (b4 >> 1) != -3 { return 15 }
+    let c4: i4 = -7
+    if (c4 / 2) != -3 { return 16 }
+    if (c4 % 2) != -1 { return 17 }
+
+    let a7: u7 = 100
+    let b7: u7 = 50
+    if (a7 + b7) != 22 { return 18 }
+
+    let a12: u12 = 4095
+    if (a12 + 1) != 0 { return 19 }
+    let s12: i12 = 2047
+    if (s12 + 1) != -2048 { return 20 }
+
+    let a24: u24 = 0xFFFFFF
+    if (a24 + 1) != 0 { return 21 }
+    let s24: i24 = 0x7FFFFF
+    if (s24 + 1) != -8388608 { return 22 }
+
+    let a48: u48 = 0xFFFFFFFFFFFF
+    if (a48 + 1) != 0 { return 23 }
+
+    let a63: u63 = 0x7FFFFFFFFFFFFFFF
+    if (a63 + 1) != 0 { return 24 }
+    return 0
+}
+
+fn testStdWidths() -> i64 {
+    if MASK_U8 != 44 { return 30 }
+
+    let u8v: u8 = 200
+    let i8v: i8 = 200
+    if not (u8v > 100) { return 31 }
+    if not (i8v < 0) { return 32 }
+    if i8v != -56 { return 33 }
+    if (u8v / 2) != 100 { return 34 }
+    if (i8v / 2) != -28 { return 35 }
+    if (u8v >> 1) != 100 { return 36 }
+    if (i8v >> 1) != -28 { return 37 }
+    say(i8v)
+
+    let u16v: u16 = 65535
+    if (u16v + 1) != 0 { return 38 }
+    let i16v: i16 = 32767
+    if (i16v + 1) != -32768 { return 39 }
+
+    let u32v: u32 = 0xFFFFFFFF
+    let i32v: i32 = 0x80000000
+    if (u32v + 1) != 0 { return 40 }
+    if (u32v / 2) != 0x7FFFFFFF { return 41 }
+    if not (u32v > 100) { return 42 }
+    if not (i32v < 0) { return 43 }
+
+    let u64m: u64 = 18446744073709551615
+    if (u64m + 1) != 0 { return 44 }
+    if (u64m / 2) != 9223372036854775807 { return 45 }
+    if (u64m % 10) != 5 { return 46 }
+    if (u64m >> 1) != 9223372036854775807 { return 47 }
+    if not (u64m > 100) { return 48 }
+    say(u64m)
+
+    let i64v: i64 = -1
+    if not (i64v < 100) { return 49 }
+    if (i64v >> 1) != -1 { return 50 }
+    return 0
+}
+
+fn testOddWide() -> i64 {
+    let one65: u65 = 1
+    let bit64: u65 = one65 << 64
+    if bit64 == 0 { return 60 }
+    if (bit64 + bit64) != 0 { return 61 }
+
+    let s65: i65 = bit64
+    if not (s65 < 0) { return 62 }
+
+    let u96m: u96 = 0xFFFFFFFF_FFFFFFFF_FFFFFFFF
+    if (u96m + 1) != 0 { return 63 }
+    let hi96: u96 = u96m >> 64
+    if hi96 != 0xFFFFFFFF { return 64 }
+
+    let one100: i100 = 1
+    let min100: i100 = one100 << 99
+    if not (min100 < 0) { return 65 }
+    if (min100 - 1) <= 0 { return 66 }
+
+    let one127: u127 = 1
+    let top127: u127 = one127 << 126
+    if (top127 + top127) != 0 { return 67 }
+
+    let o192: u192 = 1
+    if ((o192 << 191) * 2) != 0 { return 68 }
+    let o255: u255 = 1
+    if ((o255 << 254) * 2) != 0 { return 69 }
+    let o384: u384 = 1
+    if ((o384 << 383) * 2) != 0 { return 70 }
+    let s521: i521 = 1
+    let min521: i521 = s521 << 520
+    if not (min521 < 0) { return 71 }
+    if (min521 >> 520) != -1 { return 72 }
+    let o768: u768 = 1
+    if ((o768 << 767) * 2) != 0 { return 73 }
+    let s1000: i1000 = 1
+    let min1000: i1000 = s1000 << 999
+    if not (min1000 < 0) { return 74 }
+    let o1023: u1023 = 1
+    if ((o1023 << 1022) * 2) != 0 { return 75 }
+    return 0
+}
+
+fn testU128AndI128() -> i64 {
+    accU128 = accU128 + 1
+    let p64: u128 = 0x10000000000000000
+    if accU128 != p64 { return 80 }
+    if (p64 - 1) != 0xFFFFFFFFFFFFFFFF { return 81 }
+
+    if not p64 { return 82 }
+    if (MAX_U128 + 1) != 0 { return 83 }
+    let z128: u128 = 0
+    if (z128 - 1) != MAX_U128 { return 84 }
+    say(MAX_U128)
+
+    let e18: u128 = 1000000000000000000
+    let e36: u128 = e18 * e18
+    if e36 != 1000000000000000000000000000000000000 { return 85 }
+    if (e36 / e18) != e18 { return 86 }
+    if (MAX_U128 / 10) != 34028236692093846346337460743176821145 { return 87 }
+    if (MAX_U128 % 10) != 5 { return 88 }
+
+    let one: u128 = 1
+    let b100: u128 = one << 100
+    if (b100 >> 36) != p64 { return 89 }
+    let b127: u128 = one << 127
+    if (b127 >> 127) != 1 { return 90 }
+    if (one << 128) != 0 { return 91 }
+    if (b127 >> 128) != 0 { return 92 }
+
+    let a: i128 = -1000000000000000000000000
+    let b: i128 = 300000000000000000000000
+    if (a + b) != -700000000000000000000000 { return 93 }
+    let q: i128 = a / 7
+    let r: i128 = a % 7
+    if (q * 7 + r) != a { return 94 }
+    if not (q < 0 and r < 0) { return 95 }
+    if (NEG_I128 + 100000000000000000000000) != 0 { return 96 }
+    if (-0xFFFFFFFFFFFFFFFF) != -18446744073709551615 { return 97 }
+
+    let min128: i128 = -170141183460469231731687303715884105728
+    if (min128 / 2) != -85070591730234615865843651857942052864 { return 98 }
+    if (min128 >> 127) != -1 { return 99 }
+    say(min128)
+
+    let f34: u128 = fact128(34)
+    if f34 != 295232799039604140847618609643520000000 { return 100 }
+    say(f34)
+
+    let sum: u128 = addU128(p64, 42)
+    let diff: i128 = subI128(10, 30)
+    if sum != 0x1000000000000002A or diff != -20 { return 101 }
+    return 0
+}
+
+fn test2565121024() -> i64 {
+    if (MAX_U256 + 1) != 0 { return 110 }
+    let z256: u256 = 0
+    if (z256 - 1) != MAX_U256 { return 111 }
+    if (MAX_U512 + 1) != 0 { return 112 }
+    let z512: u512 = 0
+    if (z512 - 1) != MAX_U512 { return 113 }
+
+    if (MAX_U1024 + 1) != 0 { return 114 }
+    let z1024: u1024 = 0
+    if (z1024 - 1) != MAX_U1024 { return 115 }
+    say(MAX_U1024)
+
+    if (MAX_U1024 / 10) != 17976931348623159077293051907890247336179769789423065727343008115773267580550096313270847732240753602112011387987139335765878976881441662249284743063947412437776789342486548527630221960124609411945308295208500576883815068234246288147391311054082723716335051068458629823994724593847971630483535632962422413721 { return 116 }
+    if (MAX_U1024 % 10) != 5 { return 117 }
+
+    let one: u1024 = 1
+    let p512: u1024 = one << 512
+    let p511: u1024 = one << 511
+    let p1023: u1024 = one << 1023
+    if (p512 * p511) != p1023 { return 118 }
+    if (p1023 >> 1023) != 1 { return 119 }
+    if (one << 1024) != 1 { return 120 }
+    if not p1023 { return 121 }
+
+    accU1024 = p1023 | p512 | 0x55AA
+    if (accU1024 & p512) != p512 { return 122 }
+    if ((accU1024 ^ p1023) >> 512) != 1 { return 123 }
+
+    let min1024: i1024 = -89884656743115795386465259539451236680898848947115328636715040578866337902750481566354238661203768010560056939935696678829394884407208311246423715319737062188883946712432742638151109800623047059726541476042502884419075341171231440736956555270413618581675255342293149119973622969239858152417678164812112068608
+    if not (min1024 < 0) { return 124 }
+    if (min1024 / 2) != -44942328371557897693232629769725618340449424473557664318357520289433168951375240783177119330601884005280028469967848339414697442203604155623211857659868531094441973356216371319075554900311523529863270738021251442209537670585615720368478277635206809290837627671146574559986811484619929076208839082406056034304 { return 125 }
+    let m1: i1024 = -1
+    if (min1024 / m1) != min1024 { return 126 }
+    if (min1024 >> 1023) != -1 { return 127 }
+    say(min1024)
+
+    let negBig: i1024 = -100000000000000000000000000000000000000000000000000
+    let qbig: i1024 = negBig / 97
+    let rbig: i1024 = negBig % 97
+    if (qbig * 97 + rbig) != negBig { return 128 }
+    if not (qbig < 0 and rbig < 0) { return 129 }
+
+    let f170: u1024 = fact1024(170)
+    if f170 != 7257415615307998967396728211129263114716991681296451376543577798900561843401706157852350749242617459511490991237838520776666022565442753025328900773207510902400430280058295603966612599658257104398558294257568966313439612262571094946806711205568880457193340212661452800000000000000000000000000000000000000000 { return 130 }
+    say(f170)
+
+    let mix: u1024 = abiMix(10, 20, 99, 30, 40, 100, 200, 300, p512, 5)
+    if mix != (p512 + 705) { return 131 }
+    return 0
+}
+
+fn testMemWidths() -> i64 {
+    mut buf: i64 = 0
+    unchecked { buf = syscall(9, 0, 4096, 3, 34, -1, 0) }
+    if buf == 0 { return 140 }
+
+    let v128: u128 = 0x0123456789ABCDEF_FEDCBA9876543210
+    let v256: u256 = (MAX_U256 >> 1) ^ 0xA5A5A5A5
+    let v512: u512 = (MAX_U512 >> 2) ^ 0x123456789ABCDEF0
+    let v1024: u1024 = (MAX_U1024 >> 3) ^ 0xCAFEBABE_DEADBEEF
+
+    mut r8: i64 = 0
+    mut r16: i64 = 0
+    mut r32: i64 = 0
+    mut r64: i64 = 0
+    mut r128: u128 = 0
+    mut r256: u256 = 0
+    mut r512: u512 = 0
+    mut r1024: u1024 = 0
+    mut loByte: i64 = 0
+
+    unchecked {
+        store8(buf + 0, 0xAB)
+        store16(buf + 8, 0xBEEF)
+        store32(buf + 16, 0xDEADBEEF)
+        store64(buf + 32, 0x1122334455667788)
+        store128(buf + 64, v128)
+        store256(buf + 128, v256)
+        store512(buf + 256, v512)
+        store1024(buf + 512, v1024)
+
+        r8 = load8(buf + 0)
+        r16 = load16(buf + 8)
+        r32 = load32(buf + 16)
+        r64 = load64(buf + 32)
+        r128 = load128(buf + 64)
+        r256 = load256(buf + 128)
+        r512 = load512(buf + 256)
+        r1024 = load1024(buf + 512)
+        loByte = load8(buf + 64)
+    }
+
+    if r8 != 0xAB { return 141 }
+    if r16 != 0xBEEF { return 142 }
+    if r32 != 0xDEADBEEF { return 143 }
+    if r64 != 0x1122334455667788 { return 144 }
+    if r128 != v128 { return 145 }
+    if r256 != v256 { return 146 }
+    if r512 != v512 { return 147 }
+    if r1024 != v1024 { return 148 }
+    if loByte != 0x10 { return 149 }
+    return 0
+}
+
+fn main() -> i64 {
+    let r1: i64 = testU0And1bit()
+    if r1 != 0 { return r1 }
+    let r2: i64 = testOddNarrow()
+    if r2 != 0 { return r2 }
+    let r3: i64 = testStdWidths()
+    if r3 != 0 { return r3 }
+    let r4: i64 = testOddWide()
+    if r4 != 0 { return r4 }
+    let r5: i64 = testU128AndI128()
+    if r5 != 0 { return r5 }
+    let r6: i64 = test2565121024()
+    if r6 != 0 { return r6 }
+    let r7: i64 = testMemWidths()
+    if r7 != 0 { return r7 }
+    return 0
+}

@@ -1,0 +1,231 @@
+summon {
+    ./state
+    ./calls
+    ./data
+    ./control
+}
+
+// Type-check unary operators (`pass`, `mut`, `not`, `*`, `&`, `-`, `~`)
+fn checkUnaryExpr(tree: Ptr, node: CstNode, tok: TokenId, span: Span64, expected: TypeId, isEscaping: bool) -> TypeId {
+    let tokens: Ptr = cstTokens(tree)
+    let op: i64 = streamKind(tokens, tok)
+    let inner: CstNode = cstFirst(tree, node)
+
+    if op == TokPass {
+        let innerTy: TypeId = checkExpr(tree, inner, expected, isEscaping)
+        if cstKind(tree, inner) == NodeIdent {
+            let localId: LocalId = findLocal(streamVal(tokens, cstTok(tree, inner)))
+            if localId >= 0 { markLocalMoved(localId) }
+        }
+        return setNodeType(node, innerTy)
+    }
+    if op == TokMut {
+        if not exprIsMutable(tree, inner) {
+            emitDiag(
+                "E-TYP-003", DiagExitSema, span, "cannot pass immutable binding as 'mut' argument",
+                "declare binding with 'mut'", 0, 0
+            )
+        }
+        return setNodeType(node, checkExpr(tree, inner, expected, false))
+    }
+
+    let innerTy: TypeId = checkExpr(tree, inner, expected, false)
+    if isErrorType(innerTy) { return setNodeType(node, TyError) }
+    if op == TokNot {
+        if typeKind(stripSecType(innerTy)) != KindBool {
+            emitDiag("E-TYP-001", DiagExitSema, span, "'not' requires a bool operand", 0, 0, 0)
+            return setNodeType(node, TyError)
+        }
+        return setNodeType(node, withSecType(TyBool, typeSec(innerTy)))
+    }
+    if op == TokStar {
+        requireUnchecked(span, "*", 1)
+        let base: TypeId = stripSecType(innerTy)
+        if typeKind(base) == KindPtr {
+            return setNodeType(node, withSecType(typeP1(base), typeSec(innerTy)))
+        }
+        return setNodeType(node, TyError)
+    }
+    if op == TokAmp {
+        return setNodeType(node, makePtrType(innerTy, exprIsMutable(tree, inner)))
+    }
+    return setNodeType(node, innerTy)
+}
+
+// Type-check binary operators (logical, comparison, arithmetic, bitwise)
+fn checkBinaryExpr(tree: Ptr, node: CstNode, tok: TokenId, span: Span64) -> TypeId {
+    let op: i64 = streamKind(cstTokens(tree), tok)
+    let leftNode: CstNode = cstNthChild(tree, node, 0)
+    let rightNode: CstNode = cstNthChild(tree, node, 1)
+    let leftTy: TypeId = checkExpr(tree, leftNode, TyError, false)
+    let rightTy: TypeId = checkExpr(tree, rightNode, leftTy, false)
+    if isErrorType(leftTy) or isErrorType(rightTy) { return setNodeType(node, TyError) }
+
+    let sec: i64 = typeSec(leftTy) | typeSec(rightTy)
+    if op == TokAnd or op == TokOr {
+        checkBranchSec(leftTy, cstSpan(tree, leftNode))
+        if typeKind(stripSecType(leftTy)) != KindBool or typeKind(stripSecType(rightTy)) != KindBool {
+            emitDiag("E-TYP-001", DiagExitSema, span, "'and'/'or' operands must be bool", 0, 0, 0)
+            return setNodeType(node, TyError)
+        }
+        return setNodeType(node, withSecType(TyBool, sec))
+    }
+    if isCmpOp(op) {
+        if not typesCompat(leftTy, rightTy) and not typesCompat(rightTy, leftTy) {
+            emitDiag(
+                "E-TYP-001", DiagExitSema, span, "incompatible types in comparison (zero implicit coercion)", 0, 0, 0
+            )
+            return setNodeType(node, TyError)
+        }
+        return setNodeType(node, withSecType(TyBool, sec))
+    }
+    if op == TokSlash or op == TokPercent {
+        checkDivSec(leftTy, rightTy, span)
+    }
+    if op == TokShl or op == TokShr {
+        if not isIntType(stripSecType(leftTy)) or not isIntType(stripSecType(rightTy)) {
+            emitDiag("E-TYP-001", DiagExitSema, span, "shift operands must be integers", 0, 0, 0)
+            return setNodeType(node, TyError)
+        }
+        return setNodeType(node, withSecType(stripSecType(leftTy), sec))
+    }
+    if not typesCompat(leftTy, rightTy) and not typesCompat(rightTy, leftTy) {
+        emitDiag(
+            "E-TYP-001", DiagExitSema, span, "mismatched operand types in binary expression",
+            "convert explicitly using .to_i64() / .to_f64()", 0, 0
+        )
+        return setNodeType(node, TyError)
+    }
+    let resBase: TypeId =
+        if typeKind(stripSecType(leftTy)) == KindIntLit { stripSecType(rightTy) } else { stripSecType(leftTy) }
+    return setNodeType(node, withSecType(resBase, sec))
+}
+
+// Type-check a tuple literal `(a, b, ...)`
+fn checkTupleLit(tree: Ptr, node: CstNode, expected: TypeId, isEscaping: bool) -> TypeId {
+    let count: i64 = cstChildCount(tree, node)
+    if count == 0 { return setNodeType(node, TyVoid) }
+    let expBase: TypeId = stripSecType(expected)
+    let hasExp: bool = not isErrorType(expected) and typeKind(expBase) == KindTuple and typeExtraLen(expBase) == count
+    let elems: Ptr = mem_alloc(count * 8)
+    for i of 0..count {
+        let elemNode: CstNode = cstNthChild(tree, node, i)
+        let elemExp: TypeId = if hasExp { typeExtraAt(expBase, i) } else { TyError }
+        let rawTy: TypeId = checkExpr(tree, elemNode, elemExp, isEscaping)
+        mut elemTy: TypeId = rawTy
+        if typeKind(stripSecType(rawTy)) == KindIntLit {
+            if not isErrorType(elemExp) and typeKind(stripSecType(elemExp)) == KindInt {
+                elemTy = withSecType(stripSecType(elemExp), typeSec(rawTy))
+            } else {
+                elemTy = withSecType(TyI64, typeSec(rawTy))
+            }
+        }
+        if hasExp {
+            checkAssignable(elemExp, elemTy, cstSpan(tree, elemNode), "tuple element type mismatch")
+        }
+        set64(elems + i * 8, elemTy)
+    }
+    return setNodeType(node, makeTupleType(elems, count))
+}
+
+// Type-check `fail expr` inside a fallible function
+fn checkFailExpr(tree: Ptr, node: CstNode, span: Span64) -> TypeId {
+    if checkCurErr == 0 {
+        emitDiag(
+            "E-ERR-003", DiagExitSema, span, "'fail' used inside infallible function (missing '! Error' return type)",
+            "add '! ErrType' to the enclosing function signature or handle locally", 0, 0
+        )
+        checkExpr(tree, cstFirst(tree, node), TyError, false)
+        return setNodeType(node, TyNever)
+    }
+    let errTy: TypeId = checkExpr(tree, cstFirst(tree, node), checkCurErr, false)
+    if not isErrorType(errTy) and not isErrorType(checkCurErr) {
+        if not typesCompat(checkCurErr, errTy) {
+            emitDiag(
+                "E-ERR-003", DiagExitSema, span, "'fail' error type incompatible with function '! Error' signature",
+                "return an error matching the declared '! Error' type", 0, 0
+            )
+        } else {
+            checkFlowSec(checkCurErr, errTy, span)
+        }
+    }
+    return setNodeType(node, TyNever)
+}
+
+share fn checkExpr(tree: Ptr, node: CstNode, expected: TypeId, isEscaping: bool) -> TypeId {
+    if node <= 0 { return TyError }
+    let kind: i64 = cstKind(tree, node)
+    let tok: TokenId = cstTok(tree, node)
+    let span: Span64 = cstSpan(tree, node)
+
+    if kind == NodeError   { return setNodeType(node, TyError) }
+    if kind == NodeLitInt  { return setNodeType(node, TyIntLit) }
+    if kind == NodeLitFloat {
+        if not isErrorType(expected) and typeKind(stripSecType(expected)) == KindF32 {
+            return setNodeType(node, TyF32)
+        }
+        return setNodeType(node, TyF64)
+    }
+    if kind == NodeLitChar { return setNodeType(node, TyIntLit) }
+    if kind == NodeLitStr  { return setNodeType(node, TyStr) }
+    if kind == NodeLitBool { return setNodeType(node, TyBool) }
+    if kind == NodeLitNone { return setNodeType(node, TyNoneLit) }
+
+    if kind == NodeInterpStr {
+        mut child: CstNode = cstFirst(tree, node)
+        mut sec: i64 = SecNone
+        while child != 0 {
+            sec |= typeSec(checkExpr(tree, child, TyError, false))
+            child = cstNext(tree, child)
+        }
+        return setNodeType(node, withSecType(TyStr, sec))
+    }
+
+    if kind == NodeRecvField   { return checkRecvField(tree, node, tok, span) }
+    if kind == NodeIdent       { return checkIdentExpr(tree, node, tok, span) }
+    if kind == NodeUnary       { return checkUnaryExpr(tree, node, tok, span, expected, isEscaping) }
+    if kind == NodeBinary      { return checkBinaryExpr(tree, node, tok, span) }
+    if kind == NodeCoalesce    { return checkCoalesceExpr(tree, node, span) }
+    if kind == NodeTry         { return checkTryExpr(tree, node, span) }
+    if kind == NodeCatch       { return checkCatchExpr(tree, node, span) }
+    if kind == NodePipe        { return checkPipeExpr(tree, node, expected) }
+    if kind == NodeField       { return checkFieldExpr(tree, node, tok, span) }
+    if kind == NodeCall        { return checkCallExpr(tree, node) }
+    if kind == NodeIndex       { return checkIndexExpr(tree, node, span) }
+    if kind == NodeStructLit   { return checkStructLit(tree, node) }
+    if kind == NodeArrayLit or kind == NodeArrayRepeat { return checkArrayLit(tree, node, kind, expected) }
+    if kind == NodeTupleLit    { return checkTupleLit(tree, node, expected, isEscaping) }
+    if kind == NodeClosure     { return checkClosureExpr(tree, node, isEscaping) }
+    if kind == NodeIf          { return checkIfExpr(tree, node, expected) }
+    if kind == NodeWhen        { return checkWhenExpr(tree, node, expected) }
+
+    if kind == NodeBakeExpr {
+        let savedBake: bool = safeInBake
+        safeInBake = true
+        let inner: CstNode = cstFirst(tree, node)
+        let innerTy: TypeId = if cstKind(
+            tree, inner
+        ) == NodeBlock { checkBlock(tree, inner, expected) } else { checkExpr(tree, inner, expected, false) }
+        safeInBake = savedBake
+        if not hasDiagErrors() { evalRoot(tree, node) }
+        return setNodeType(node, innerTy)
+    }
+    if kind == NodeStmtUnchecked {
+        safeUncheckedDepth += 1
+        let bodyTy: TypeId = checkBlock(tree, cstFirst(tree, node), expected)
+        safeUncheckedDepth -= 1
+        return setNodeType(node, bodyTy)
+    }
+    if kind == NodeStmtFail  { return checkFailExpr(tree, node, span) }
+    if kind == NodeStmtPanic {
+        checkExpr(tree, cstFirst(tree, node), TyStr, false)
+        return setNodeType(node, TyNever)
+    }
+    if kind == NodeRange {
+        checkExpr(tree, cstNthChild(tree, node, 0), TyI64, false)
+        checkExpr(tree, cstNthChild(tree, node, 1), TyI64, false)
+        return setNodeType(node, TyI64)
+    }
+    if kind == NodeBlock { return setNodeType(node, checkBlock(tree, node, expected)) }
+    return setNodeType(node, TyError)
+}

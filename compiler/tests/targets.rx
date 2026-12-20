@@ -1,0 +1,191 @@
+// Multi-target parity tests across x86-64, AArch64, RISC-V 64, Wasm32 WASI, PE32+, and Mach-O 64.
+
+summon {
+    ./harness
+    ssa/lower/module
+    ssa/verify
+    link {
+        elf64
+        pe32
+        macho
+    }
+    codegen/targets {
+        aarch64
+        riscv64
+        wasm32/emit => wasm32
+    }
+}
+
+fn targetsLowerSnippet(tmpl: Ptr) -> bool {
+    resetDiags()
+    let src: Ptr = makeCode(tmpl)
+    registerDiagFile(0, "targets_test.rx", src, str_len(src))
+    let ts: Ptr = lexSource(0, src, str_len(src), true)
+    let tree: Ptr = parseModule(ts)
+    if hasDiagErrors() {
+        return false
+    }
+    let trees: Ptr = mem_alloc(8)
+    let fids: Ptr = mem_alloc(8)
+    set64(trees, tree)
+    set64(fids, 0)
+    if not typeCheckProgram(trees, fids, 1) {
+        return false
+    }
+    lowerProgram()
+    return verifyIrModule() == 0
+}
+
+share fn runTargetTests() -> i64 {
+    put_str("[Targets] Multi-target parity (x86-64, AArch64, RISC-V 64, Wasm32, PE32+, Mach-O)\n")
+
+    let buf: Ptr = mem_alloc(1024)
+    mut pos: i64 = 0
+    pos = appendText(buf, pos, "struct Box $ v: i64 `\nmut fn Box.add(d: i64) $ .v = .v + d `\n")
+    pos = appendText(buf, pos, "bake fn tri(n: i64) -> i64 $ mut s: i64 = 0\n for i of 1..=n $ s += i `\n return s `\n")
+    pos = appendText(buf, pos, "const T4: i64 = tri(4)\n")
+    pos = appendText(
+        buf, pos,
+        "fn main() -> i64 $ mut bx = Box $ v: 0 `\n let arr = [10, 20, 30]\n for item of arr $ bx.add(item) `\n"
+    )
+    pos = appendText(buf, pos, "  let ct: secret i64 = ct_select(true, 12, 99)\n  let fl: f64 = (2.5 + 3.5) * 2.0\n")
+    pos = appendText(buf, pos, "  return bx.v + release_secret(ct) + fl.to_i64() + T4 `\n")
+
+    checkTrue("multi-target IR lowered and verified", targetsLowerSnippet(buf))
+
+    compileDevX64Module()
+    let x64Img: Ptr = linkElf64(ElfArchX64)
+    let x64Len: ByteLen = elfOutLen
+    checkEq("x86-64 ELF64 passes W128+W64 verify", w128VerifyElfBuf(x64Img, x64Len), W128_OK)
+    checkEq("x86-64 ELF64 passes EIA whole-seal",  eiaVerifyContainer(x64Img, x64Len), EIA_OK)
+    write_whole_file("/tmp/tgt_x64", x64Img, x64Len, 493)
+    let rcX64: i64 = runBinary("/tmp/tgt_x64")
+    os_unlink("/tmp/tgt_x64")
+    checkEq("x86-64 ELF64 live exec == 94", rcX64, 94)
+
+    checkTrue("AArch64 codegen succeeded", compileA64Module())
+    let a64Img: Ptr = linkElf64(ElfArchArm64)
+    let a64Len: ByteLen = elfOutLen
+    checkEq("AArch64 ELF64 e_machine == 183",       get16(a64Img + 18), ElfArchArm64)
+    checkEq("AArch64 ELF64 passes W128+W64 verify", w128VerifyElfBuf(a64Img, a64Len), W128_OK)
+    checkEq("AArch64 ELF64 passes EIA whole-seal",  eiaVerifyContainer(a64Img, a64Len), EIA_OK)
+    write_whole_file("/tmp/tgt_a64", a64Img, a64Len, 493)
+    let rcA64: i64 = runWithTool("/usr/bin/qemu-aarch64", "/tmp/tgt_a64")
+    os_unlink("/tmp/tgt_a64")
+    checkEq("AArch64 ELF64 live qemu-aarch64 == 94", rcA64, 94)
+
+    checkTrue("RISC-V 64 codegen succeeded", compileRv64Module())
+    let rvImg: Ptr = linkElf64(ElfArchRv64)
+    let rvLen: ByteLen = elfOutLen
+    checkEq("RISC-V 64 ELF64 e_machine == 243",       get16(rvImg + 18), ElfArchRv64)
+    checkEq("RISC-V 64 ELF64 passes W128+W64 verify", w128VerifyElfBuf(rvImg, rvLen), W128_OK)
+    checkEq("RISC-V 64 ELF64 passes EIA whole-seal",  eiaVerifyContainer(rvImg, rvLen), EIA_OK)
+    write_whole_file("/tmp/tgt_rv64", rvImg, rvLen, 493)
+    let rcRv64: i64 = runWithTool("/usr/bin/qemu-riscv64", "/tmp/tgt_rv64")
+    os_unlink("/tmp/tgt_rv64")
+    checkEq("RISC-V 64 ELF64 live qemu-riscv64 == 94", rcRv64, 94)
+
+    let wasmImg: WasmOutput = emitWasmModule()
+    checkTrue(
+        "Wasm32 magic \\0asm",
+        wasmImg.data != 0 and get8(wasmImg.data + 0) == 0 and get8(wasmImg.data + 1) == 'a' and
+            get8(wasmImg.data + 2) == 's' and get8(wasmImg.data + 3) == 'm'
+    )
+    checkEq("Wasm32 passes EIA whole-seal", eiaVerifyContainer(wasmImg.data, wasmImg.len), EIA_OK)
+    write_whole_file("/tmp/tgt_wasi.wasm", wasmImg.data, wasmImg.len, 420)
+    let rcWasm: i64 = runWithTool("/usr/bin/wasmtime", "/tmp/tgt_wasi.wasm")
+    os_unlink("/tmp/tgt_wasi.wasm")
+    checkEq("Wasm32 WASI live wasmtime == 94", rcWasm, 94)
+
+    compileDevX64Module()
+    let peImg: Ptr = linkPe32X64()
+    checkTrue("PE32+ MZ + PE + AMD64 + 0x20B magic",
+        peImg != 0 and get8(peImg) == 'M' and get8(peImg + 1) == 'Z' and
+        get8(peImg + 0x40) == 'P' and get8(peImg + 0x41) == 'E' and
+        get16(peImg + 0x44) == 0x8664 and get16(peImg + 0x58) == 0x020B)
+    checkEq("PE32+ passes EIA whole-seal", eiaVerifyContainer(peImg, peOutLen), EIA_OK)
+    write_whole_file("/tmp/tgt_win64.exe", peImg, peOutLen, 493)
+    let rcWin: i64 = runWithTool("/usr/bin/wine", "/tmp/tgt_win64.exe")
+    os_unlink("/tmp/tgt_win64.exe")
+    checkEq("PE32+ Windows .exe live Wine == 94", rcWin, 94)
+
+    let mhImg: Ptr = linkMacho64(false)
+    checkTrue("Mach-O 64 magic + __TEXT R|X + __DATA R|W",
+        mhImg != 0 and get32(mhImg) == 0xFEEDFACF and
+        get32(mhImg + 32 + 72 + 56) == 5 and get32(mhImg + 32 + 72 + 152 + 56) == 3)
+    checkEq("Mach-O 64 passes EIA + SHA-256 codesig", eiaVerifyContainer(mhImg, machoOutLen), EIA_OK)
+
+    set8(x64Img + 4096, get8(x64Img + 4096) ^ 1)
+    checkTrue("EIA whole-seal rejects 1-bit .text tamper", eiaVerifyContainer(x64Img, x64Len) != EIA_OK)
+    checkTrue("W128 witness rejects 1-bit .text tamper",   w128VerifyElfBuf(x64Img, x64Len) != W128_OK)
+    set8(x64Img + 4096, get8(x64Img + 4096) ^ 1)
+    checkEq("untampered ELF64 re-verifies OK", w128VerifyElfBuf(x64Img, x64Len), W128_OK)
+    runRegressionParityTests()
+    return 0
+}
+
+fn runRegressionParityTests() {
+    let reg: Ptr = mem_alloc(2048)
+    mut rpos: i64 = 0
+    rpos = appendText(reg, rpos, "struct Pack $ vals: [i64; 3], cb: fn(i64, i64) -> i64 `\n")
+    rpos = appendText(reg, rpos, "fn comb(a: i64, b: i64) -> i64 $ return a * 2 + b `\n")
+    rpos = appendText(reg, rpos, "fn mkPack(ok: bool) -> Pack? $ if not ok $ return none `\n")
+    rpos = appendText(reg, rpos, "  return Pack $ vals: [4, 7, 9], cb: comb ` `\n")
+    rpos = appendText(reg, rpos, "fn sumSlice(xs: [i64]) -> i64 $ mut s: i64 = 0\n")
+    rpos = appendText(reg, rpos, "  for v of xs $ s += v `\n return s `\n")
+    rpos = appendText(reg, rpos, "fn churn(n: i64) -> i64 $ if n <= 0 $ return 0 `\n")
+    rpos = appendText(reg, rpos, "  let tmp: [i64; 4] = [n, n + 1, n + 2, n + 3]\n")
+    rpos = appendText(reg, rpos, "  return churn(n - 1) + tmp[0] - tmp[0] `\n")
+    rpos = appendText(reg, rpos, "fn main() -> i64 $ let p: Pack? = mkPack(true)\n let _c = churn(10)\n")
+    rpos = appendText(reg, rpos, "  ensure p != none else $ return 1 `\n let f: fn(i64, i64) -> i64 = p.cb\n")
+    rpos = appendText(reg, rpos, "  return sumSlice(p.vals) + f(11, 5) `\n")
+
+    checkTrue("regression parity IR lowered and verified", targetsLowerSnippet(reg))
+
+    compileDevX64Module()
+    let rx64: Ptr = linkElf64(ElfArchX64)
+    write_whole_file("/tmp/reg_x64", rx64, elfOutLen, 493)
+    checkEq("inline array + opt + fnptr x86-64 == 47", runBinary("/tmp/reg_x64"), 47)
+    os_unlink("/tmp/reg_x64")
+
+    checkTrue("regression AArch64 codegen", compileA64Module())
+    let ra64: Ptr = linkElf64(ElfArchArm64)
+    write_whole_file("/tmp/reg_a64", ra64, elfOutLen, 493)
+    checkEq("inline array + opt + fnptr qemu-aarch64 == 47", runWithTool("/usr/bin/qemu-aarch64", "/tmp/reg_a64"), 47)
+    os_unlink("/tmp/reg_a64")
+
+    checkTrue("regression RV64 codegen", compileRv64Module())
+    let rrv: Ptr = linkElf64(ElfArchRv64)
+    write_whole_file("/tmp/reg_rv64", rrv, elfOutLen, 493)
+    checkEq("inline array + opt + fnptr qemu-riscv64 == 47", runWithTool("/usr/bin/qemu-riscv64", "/tmp/reg_rv64"), 47)
+    os_unlink("/tmp/reg_rv64")
+
+    let rw: WasmOutput = emitWasmModule()
+    checkTrue("regression Wasm32 call_indirect emits", rw.data != 0 and eiaVerifyContainer(rw.data, rw.len) == EIA_OK)
+    write_whole_file("/tmp/reg_wasi.wasm", rw.data, rw.len, 420)
+    checkEq("inline array + opt + fnptr wasmtime == 47", runWithTool("/usr/bin/wasmtime", "/tmp/reg_wasi.wasm"), 47)
+    os_unlink("/tmp/reg_wasi.wasm")
+
+    let sysBuf: Ptr = mem_alloc(1024)
+    mut spos: i64 = 0
+    spos = appendText(sysBuf, spos, "fn main() -> i64 with raw $ unchecked $ ")
+    spos = appendText(sysBuf, spos, "let p = syscall(9, 0, 4096, 3, 34, -1, 0)\n")
+    spos = appendText(sysBuf, spos, "  if p <= 0 or (p & 4095) != 0 $ return 1 `\n")
+    spos = appendText(sysBuf, spos, "  let u = syscall(11, p, 4096, 0, 0, 0, 0)\n")
+    spos = appendText(sysBuf, spos, "  if u != 0 $ return 2 ` `\n return 33 `\n")
+
+    checkTrue("Linux mmap/munmap syscall parity IR verified", targetsLowerSnippet(sysBuf))
+    checkTrue("mmap/munmap AArch64 codegen", compileA64Module())
+    let sa64: Ptr = linkElf64(ElfArchArm64)
+    write_whole_file("/tmp/sys_a64", sa64, elfOutLen, 493)
+    let rcSysA64: i64 = runWithTool("/usr/bin/qemu-aarch64", "/tmp/sys_a64")
+    checkEq("Linux mmap/munmap asm-generic qemu-aarch64 == 33", rcSysA64, 33)
+    os_unlink("/tmp/sys_a64")
+
+    checkTrue("mmap/munmap RV64 codegen", compileRv64Module())
+    let srv: Ptr = linkElf64(ElfArchRv64)
+    write_whole_file("/tmp/sys_rv64", srv, elfOutLen, 493)
+    let rcSysRv64: i64 = runWithTool("/usr/bin/qemu-riscv64", "/tmp/sys_rv64")
+    checkEq("Linux mmap/munmap asm-generic qemu-riscv64 == 33", rcSysRv64, 33)
+    os_unlink("/tmp/sys_rv64")
+}

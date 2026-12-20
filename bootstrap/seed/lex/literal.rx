@@ -1,0 +1,178 @@
+summon ./tokens
+summon driver/bundler
+
+// Accumulate hexadecimal digits after 0x prefix
+fn scanHexDigits(src: Ptr, len: ByteLen, pos: i64, digsBox: Ptr, ovfBox: Ptr) -> i64 {
+    mut cur: i64 = pos + 2
+    mut digs: i64 = 0
+    mut ovf: i64 = 0
+    while cur < len {
+        let ch: i64 = get8(src + cur)
+        if ch == '_' {
+            cur += 1
+            continue
+        }
+        mut nib: i64 = -1
+        if ch >= '0' and ch <= '9' { nib = ch - '0' }
+        else if ch >= 'a' and ch <= 'f' { nib = ch - 'a' + 10 }
+        else if ch >= 'A' and ch <= 'F' { nib = ch - 'A' + 10 }
+        else { break }
+
+        if limbsShlIn(lexTmpLimbs, 4, nib) != 0 { ovf = 1 }
+        digs += 1
+        cur += 1
+    }
+    set64(digsBox, digs)
+    set64(ovfBox, ovf)
+    return cur
+}
+
+// Accumulate binary digits after 0b prefix
+fn scanBinDigits(src: Ptr, len: ByteLen, pos: i64, digsBox: Ptr, ovfBox: Ptr) -> i64 {
+    mut cur: i64 = pos + 2
+    mut digs: i64 = 0
+    mut ovf: i64 = 0
+    while cur < len {
+        let ch: i64 = get8(src + cur)
+        if ch == '_' {
+            cur += 1
+            continue
+        }
+        if ch != '0' and ch != '1' { break }
+        if limbsShlIn(lexTmpLimbs, 1, ch - '0') != 0 { ovf = 1 }
+        digs += 1
+        cur += 1
+    }
+    set64(digsBox, digs)
+    set64(ovfBox, ovf)
+    return cur
+}
+
+// Accumulate base-10 digits into 1024-bit limb buffer
+fn scanDecDigits(src: Ptr, len: ByteLen, pos: i64, digsBox: Ptr, ovfBox: Ptr) -> i64 {
+    mut cur: i64 = pos
+    mut digs: i64 = 0
+    mut ovf: i64 = 0
+    while cur < len {
+        let ch: i64 = get8(src + cur)
+        if ch == '_' {
+            cur += 1
+            continue
+        }
+        if not isLexDigit(ch) { break }
+        if limbsMul10Add(lexTmpLimbs, ch - '0') != 0 { ovf = 1 }
+        digs += 1
+        cur += 1
+    }
+    set64(digsBox, digs)
+    set64(ovfBox, ovf)
+    return cur
+}
+
+fn hasHighLimbs(buf: Ptr) -> bool {
+    for k of 1..16 {
+        if get64(buf + k * 8) != 0 { return true }
+    }
+    return false
+}
+
+share fn scanNumber(src: Ptr, len: ByteLen, start: i64) -> i64 {
+    mem_zero(lexTmpLimbs, 128)
+    let digsBox: Ptr = mem_alloc(8)
+    let ovfBox: Ptr = mem_alloc(8)
+
+    let first: i64 = get8(src + start)
+    mut end: i64 = start
+    if first == '0' and start + 1 < len {
+        let tag: i64 = get8(src + start + 1)
+        if tag == 'x' or tag == 'X' {
+            end = scanHexDigits(src, len, start, digsBox, ovfBox)
+        } else if tag == 'b' or tag == 'B' {
+            end = scanBinDigits(src, len, start, digsBox, ovfBox)
+        } else {
+            end = scanDecDigits(src, len, start, digsBox, ovfBox)
+        }
+    } else {
+        end = scanDecDigits(src, len, start, digsBox, ovfBox)
+    }
+
+    let digs: i64 = get64(digsBox)
+    if digs == 0 or (end < len and (isLexAlpha(get8(src + end)) or isLexDigit(get8(src + end)))) {
+        return lexFail(LexErrNumber, start, end - start + 1)
+    }
+    if get64(ovfBox) != 0 {
+        return lexFail(LexErrBigInt, start, end - start)
+    }
+
+    let lo: i64 = get64(lexTmpLimbs)
+    if hasHighLimbs(lexTmpLimbs) {
+        let big: Ptr = mem_alloc(128)
+        mem_copy(big, lexTmpLimbs, 128)
+        lexPushBig(lo, big)
+    } else {
+        lexPush(Tok.Int, lo, 0, 0)
+    }
+    return end
+}
+
+share fn scanChar(src: Ptr, len: ByteLen, start: i64) -> i64 {
+    mut cur: i64 = start + 1
+    if cur >= len { return lexFail(LexErrChar, start, 1) }
+
+    mut ch: i64 = get8(src + cur)
+    if ch == '\'' or ch == '\n' or ch == '\r' { return lexFail(LexErrChar, start, 2) }
+    cur += 1
+
+    if ch == '\\' {
+        if cur >= len { return lexFail(LexErrSyntax, start, 2) }
+        ch = unescapeChar(get8(src + cur))
+        if ch < 0 { return lexFail(LexErrSyntax, start, 3) }
+        cur += 1
+    }
+    if cur >= len or get8(src + cur) != '\'' {
+        return lexFail(LexErrChar, start, cur - start)
+    }
+    lexPush(Tok.Int, ch, 0, 0)
+    return cur + 1
+}
+
+fn scanStrEnd(src: Ptr, len: ByteLen, start: i64, capBox: Ptr) -> i64 {
+    mut cur: i64 = start
+    mut raw: ByteLen = 0
+    while cur < len and get8(src + cur) != '"' {
+        if get8(src + cur) == '\\' { cur += 2 } else { cur += 1 }
+        raw += 1
+    }
+    if cur >= len { return lexFail(LexErrSyntax, start - 1, 1) }
+    set64(capBox, raw)
+    return cur
+}
+
+fn decodeStrBytes(src: Ptr, start: i64, end: i64, cap: ByteLen) -> i64 {
+    let buf: Ptr = mem_alloc(cap + 1)
+    mut pos: i64 = start
+    mut out: i64 = 0
+    while pos < end {
+        let ch: i64 = get8(src + pos)
+        if ch == '\\' {
+            let esc: i64 = unescapeChar(get8(src + pos + 1))
+            if esc < 0 { return lexFail(LexErrSyntax, pos, 2) }
+            set8(buf + out, esc)
+            pos += 2
+        } else {
+            set8(buf + out, ch)
+            pos += 1
+        }
+        out += 1
+    }
+    set8(buf + out, 0)
+    lexPush(Tok.Str, 0, buf, out)
+    return end + 1
+}
+
+share fn scanString(src: Ptr, len: ByteLen, start: i64) -> i64 {
+    let capBox: Ptr = mem_alloc(8)
+    let end: i64 = scanStrEnd(src, len, start + 1, capBox)
+    if end < 0 { return -1 }
+    return decodeStrBytes(src, start + 1, end, get64(capBox))
+}

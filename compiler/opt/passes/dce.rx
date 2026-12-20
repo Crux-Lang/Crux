@@ -1,0 +1,100 @@
+summon ./fold
+summon opt/stats
+
+struct DceWork {
+    live:      Ptr,
+    work:      Ptr,
+    count:     i64,
+    instStart: InstId,
+    instCount: i64
+}
+
+mut fn DceWork.markLive(ref: SsaRef) {
+    if refTag(ref) != RefTagInst {
+        return
+    }
+    let idx: InstId = refIdx(ref)
+    let rel: i64 = idx - .instStart
+    if rel >= 0 and rel < .instCount and get8(.live + rel) == 0 {
+        set8(.live + rel, 1)
+        set32(.work + .count * 4, idx)
+        .count += 1
+    }
+}
+
+fn dceHasNoOperands(op: i64) -> bool {
+    if op == OpJmp or op == OpIConst or op == OpFConst or op == OpSConst {
+        return true
+    }
+    return op == OpGAddr or op == OpFAddr or op == OpAlloca or op == OpTrap
+}
+
+mut fn DceWork.markOperands(id: InstId) {
+    let op: i64 = instOp(id)
+    let a: SsaRef = instA(id)
+    let b: SsaRef = instB(id)
+    let c: SsaRef = instC(id)
+
+    if op == OpCall or op == OpICall or op == OpSyscall {
+        for argIdx of 0..b {
+            .markLive(irArgAt(a, argIdx))
+        }
+        if op == OpICall {
+            .markLive(c)
+        }
+        return
+    }
+    if dceHasNoOperands(op) {
+        return
+    }
+    .markLive(a)
+    if op != OpBr {
+        .markLive(b)
+        .markLive(c)
+    }
+}
+
+share fn runDcePass(blockStart: BlockId, blockEnd: BlockId, instStart: InstId, instCount: i64, mut stats: OptStats) {
+    let live: Ptr = mem_alloc(instCount)
+    mem_zero(live, instCount)
+    mut wl: DceWork = DceWork {
+        live:      live,
+        work:      mem_alloc(instCount * 4),
+        count:     0,
+        instStart: instStart,
+        instCount: instCount
+    }
+
+    for blockId of blockStart..blockEnd {
+        mut id: InstId = blockHead(blockId)
+        while id != 0 {
+            let op: i64 = instOp(id)
+            if op != OpNop and isSideEffectOp(op, instSec(id)) {
+                wl.markLive(makeInstRef(id))
+            }
+            id = instNext(id)
+        }
+    }
+
+    mut workIdx: i64 = 0
+    while workIdx < wl.count {
+        let id: InstId = get32(wl.work + workIdx * 4)
+        workIdx += 1
+        wl.markOperands(id)
+    }
+
+    for blockId of blockStart..blockEnd {
+        mut id: InstId = blockHead(blockId)
+        while id != 0 {
+            let op: i64 = instOp(id)
+            if op != OpNop and not isSideEffectOp(op, instSec(id)) {
+                let rel: i64 = id - instStart
+                if rel >= 0 and rel < instCount and get8(wl.live + rel) == 0 {
+                    setInstOp(id, OpNop)
+                    stats.dceRemoved += 1
+                }
+            }
+            id = instNext(id)
+        }
+    }
+}

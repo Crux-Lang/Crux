@@ -1,0 +1,225 @@
+fn checkFixtureNativeVsOracle(label: i64, srcPath: i64, wantOut: i64, bootC1Exe: i64) -> i64 {
+    let paths: i64 = mem_alloc(8)
+    set64(paths, srcPath)
+    let outBin: i64 = "/tmp/p1_rx_test_bin"
+
+    let crc: i64 = compileFiles("x86_64-linux-s0", outBin, paths, 1)
+    btCheckEq(label, crc, 0)
+
+    let img: i64 = read_whole_file(outBin)
+    btCheckEq("  elf64 W^X + witness ok", w128VerifyElfBuf(img, io_last_len), W128_OK)
+
+    let rcNative: i64 = runBinCapture(outBin)
+    btCheckEq("  native exit == 0", rcNative, 0)
+    btCheckOutEq("  native stdout exact", capOutPtr, capOutLen, wantOut)
+
+    if bootC1Exe != 0 {
+        let rcVm: i64 = runRunner2Capture(bootC1Exe, "oracle", srcPath)
+        btCheckEq("  vm exit == native", rcVm, rcNative)
+        btCheckOutEq("  vm stdout exact", capOutPtr, capOutLen, wantOut)
+    } else {
+        let rcOracle: i64 = runOracleFile(srcPath)
+        btCheckEq("  vm exit == native", rcOracle, rcNative)
+    }
+
+    os_unlink(outBin)
+    return 0
+}
+
+fn checkOwnModuleS0(rootDir: i64, rel: i64, allowOs: bool) -> i64 {
+    let full: i64 = join_path(rootDir, rel)
+    let buf: i64 = read_whole_file(full)
+    if buf == 0 {
+        btCheckTrue(rel, false)
+        return 0
+    }
+    let n: i64 = io_last_len
+    let ok: bool = (checkHygiene(buf, n) == CleanOk) and (checkS0Source(buf, n, allowOs) == S0_OK)
+    btCheckTrue(rel, ok)
+    return 0
+}
+
+fn testNegativeCompilerAndOracle() -> i64 {
+    let pArr: i64 = mem_alloc(8)
+
+    set64(pArr, "/tmp/p1_neg_ok.rx")
+    write_whole_file("/tmp/p1_neg_ok.rx", "fn main() -> i64 { return 0 }\n", 30, 420)
+    btCheckEq("rejects bad target (64)", compileFiles("auto", "/tmp/p1_no", pArr, 1), 64)
+
+    let bidi: i64 = mem_alloc(16)
+    mem_copy(bidi, "fn main(){", 10)
+    set8(bidi + 10, 0xE2)
+    set8(bidi + 11, 0x80)
+    set8(bidi + 12, 0xAE)
+    mem_copy(bidi + 13, "}\n", 2)
+    write_whole_file("/tmp/p1_neg_bidi.rx", bidi, 15, 420)
+    set64(pArr, "/tmp/p1_neg_bidi.rx")
+    btCheckEq("compiler rejects bidi U+202E (11)", compileFiles("x86_64-linux-s0", "/tmp/p1_no", pArr, 1), 11)
+    btCheckEq("vm rejects bidi U+202E (11)", runOracleFile("/tmp/p1_neg_bidi.rx"), 11)
+
+    let badU8: i64 = mem_alloc(8)
+    set8(badU8 + 0, '/')
+    set8(badU8 + 1, '/')
+    set8(badU8 + 2, 0xC0)
+    set8(badU8 + 3, 0xAF)
+    set8(badU8 + 4, 10)
+    write_whole_file("/tmp/p1_neg_u8.rx", badU8, 5, 420)
+    set64(pArr, "/tmp/p1_neg_u8.rx")
+    btCheckEq("compiler rejects overlong utf-8 (10)", compileFiles("x86_64-linux-s0", "/tmp/p1_no", pArr, 1), 10)
+
+    let sfull: i64 = "struct Foo { x: i64 }\nfn main() -> i64 { return 0 }\n"
+    write_whole_file("/tmp/p1_neg_s0.rx", sfull, str_len(sfull), 420)
+    set64(pArr, "/tmp/p1_neg_s0.rx")
+    btCheckEq("compiler rejects struct in subset (21)", compileFiles("x86_64-linux-s0", "/tmp/p1_no", pArr, 1), 21)
+
+    let div0: i64 = "fn main() -> i64 { mut z: i64 = 0 return 10 / z }\n"
+    write_whole_file("/tmp/p1_neg_div0.rx", div0, str_len(div0), 420)
+    btCheckEq("vm traps div0 (102)", runOracleFile("/tmp/p1_neg_div0.rx"), 102)
+
+    let div01024: i64 = "fn main() -> i64 { mut z: u1024 = 0 let x: u1024 = 100 / z return 0 }\n"
+    write_whole_file("/tmp/p1_neg_div0_1024.rx", div01024, str_len(div01024), 420)
+    btCheckEq("vm traps u1024 div0 (102)", runOracleFile("/tmp/p1_neg_div0_1024.rx"), 102)
+
+    let badI0: i64 = "fn main() -> i64 { let x: i0 = 0 return 0 }\n"
+    write_whole_file("/tmp/p1_neg_ty.rx", badI0, str_len(badI0), 420)
+    set64(pArr, "/tmp/p1_neg_ty.rx")
+    btCheckEq("rejects i0 (21)", compileFiles("x86_64-linux-s0", "/tmp/p1_no", pArr, 1), 21)
+
+    let badU1025: i64 = "fn main() -> i64 { let x: u1025 = 0 return 0 }\n"
+    write_whole_file("/tmp/p1_neg_ty.rx", badU1025, str_len(badU1025), 420)
+    btCheckEq("rejects u1025 (21)", compileFiles("x86_64-linux-s0", "/tmp/p1_no", pArr, 1), 21)
+
+    let badI1025: i64 = "fn main() -> i64 { let x: i1025 = 0 return 0 }\n"
+    write_whole_file("/tmp/p1_neg_ty.rx", badI1025, str_len(badI1025), 420)
+    btCheckEq("rejects i1025 (21)", compileFiles("x86_64-linux-s0", "/tmp/p1_no", pArr, 1), 21)
+
+    let badU2048: i64 = "fn main() -> i64 { let x: u2048 = 0 return 0 }\n"
+    write_whole_file("/tmp/p1_neg_ty.rx", badU2048, str_len(badU2048), 420)
+    btCheckEq("rejects u2048 (21)", compileFiles("x86_64-linux-s0", "/tmp/p1_no", pArr, 1), 21)
+
+    let badF64: i64 = "fn main() -> f64 { return 0 }\n"
+    write_whole_file("/tmp/p1_neg_ty.rx", badF64, str_len(badF64), 420)
+    btCheckEq("rejects f64 return type (21)", compileFiles("x86_64-linux-s0", "/tmp/p1_no", pArr, 1), 21)
+
+    set64(pArr, "/tmp/p1_neg_ok.rx")
+    compileFiles("x86_64-linux-s0", "/tmp/p1_tamp", pArr, 1)
+    let img: i64 = read_whole_file("/tmp/p1_tamp")
+    let sz: i64 = io_last_len
+    set8(img + 4096, get8(img + 4096) ^ 1)
+    btCheckEq("witness rejects 1-bit tampered elf", w128VerifyElfBuf(img, sz), W128_ERR_ELF_HASH)
+
+    os_unlink("/tmp/p1_neg_ok.rx")
+    os_unlink("/tmp/p1_neg_bidi.rx")
+    os_unlink("/tmp/p1_neg_u8.rx")
+    os_unlink("/tmp/p1_neg_s0.rx")
+    os_unlink("/tmp/p1_neg_div0.rx")
+    os_unlink("/tmp/p1_neg_div0_1024.rx")
+    os_unlink("/tmp/p1_neg_ty.rx")
+    os_unlink("/tmp/p1_tamp")
+    return 0
+}
+
+fn checkAllEmitterModulesS0(rootDir: i64) -> i64 {
+    checkOwnModuleS0(rootDir, "seed/emit/common.rx", false)
+    checkOwnModuleS0(rootDir, "seed/emit/x64/enc.rx", false)
+    checkOwnModuleS0(rootDir, "seed/emit/x64/wide.rx", false)
+    checkOwnModuleS0(rootDir, "seed/emit/x64/math.rx", false)
+    checkOwnModuleS0(rootDir, "seed/emit/x64/div.rx", false)
+    checkOwnModuleS0(rootDir, "seed/emit/x64/say.rx", false)
+    checkOwnModuleS0(rootDir, "seed/emit/x64/sys.rx", false)
+    checkOwnModuleS0(rootDir, "seed/emit/x64/call.rx", false)
+    checkOwnModuleS0(rootDir, "seed/emit/x64/expr.rx", false)
+    checkOwnModuleS0(rootDir, "seed/emit/x64/stmt.rx", false)
+    checkOwnModuleS0(rootDir, "seed/emit/x64/driver.rx", false)
+    checkOwnModuleS0(rootDir, "seed/emit/c99/fmt.rx", false)
+    checkOwnModuleS0(rootDir, "seed/emit/c99/runtime.rx", false)
+    checkOwnModuleS0(rootDir, "seed/emit/c99/ops.rx", false)
+    checkOwnModuleS0(rootDir, "seed/emit/c99/expr.rx", false)
+    checkOwnModuleS0(rootDir, "seed/emit/c99/driver.rx", false)
+    return 0
+}
+
+fn runTestCompilerOracle(rootDir: i64, bootC1Exe: i64) -> i64 {
+    put_str("\n[5/7] test_compiler_oracle\n")
+
+    checkFixtureNativeVsOracle("fixture: arith_loops.rx", join_path(rootDir, "tests/fixtures/arith_loops.rx"), "720\n48\n37\n", bootC1Exe)
+    checkFixtureNativeVsOracle("fixture: mem_globals.rx", join_path(rootDir, "tests/fixtures/mem_globals.rx"), "OK\n12\n", bootC1Exe)
+    checkFixtureNativeVsOracle("fixture: const_guard.rx", join_path(rootDir, "tests/fixtures/const_guard.rx"), "42\n0\n", bootC1Exe)
+    checkFixtureNativeVsOracle("fixture: int_widths.rx", join_path(rootDir, "tests/fixtures/int_widths.rx"), expectedIntWidthsStdout(), bootC1Exe)
+    checkFixtureNativeVsOracle("fixture: crux_keywords.rx", join_path(rootDir, "tests/fixtures/crux_keywords.rx"), "250\n", bootC1Exe)
+
+    testNegativeCompilerAndOracle()
+
+    checkOwnModuleS0(rootDir, "core/os.rx", true)
+    checkOwnModuleS0(rootDir, "core/arena.rx", false)
+    checkOwnModuleS0(rootDir, "core/bytes.rx", false)
+    checkOwnModuleS0(rootDir, "core/blake3.rx", false)
+    checkOwnModuleS0(rootDir, "core/sha256.rx", false)
+    checkOwnModuleS0(rootDir, "core/map.rx", false)
+    checkOwnModuleS0(rootDir, "driver/target.rx", false)
+    checkOwnModuleS0(rootDir, "driver/bundler.rx", false)
+    checkOwnModuleS0(rootDir, "rxd/plate.rx", false)
+    checkOwnModuleS0(rootDir, "rxd/compile.rx", false)
+    checkOwnModuleS0(rootDir, "rxd/selfcheck.rx", false)
+    checkOwnModuleS0(rootDir, "cli/common.rx", false)
+    checkOwnModuleS0(rootDir, "cli/compile.rx", false)
+    checkOwnModuleS0(rootDir, "cli/boot.rx", false)
+    checkOwnModuleS0(rootDir, "cli/verify.rx", false)
+    checkOwnModuleS0(rootDir, "cli/rxd.rx", false)
+    checkOwnModuleS0(rootDir, "cli/lockgen.rx", false)
+    checkOwnModuleS0(rootDir, "verify/stage0.rx", false)
+    checkOwnModuleS0(rootDir, "verify/w128/cfg.rx", false)
+    checkOwnModuleS0(rootDir, "verify/w128/isadec.rx", false)
+    checkOwnModuleS0(rootDir, "verify/w128/elf.rx", false)
+    checkOwnModuleS0(rootDir, "verify/w128/attacks.rx", false)
+    checkOwnModuleS0(rootDir, "verify/relax.rx", false)
+    checkOwnModuleS0(rootDir, "verify/proof.rx", false)
+    checkOwnModuleS0(rootDir, "verify/eia/format.rx", false)
+    checkOwnModuleS0(rootDir, "verify/eia/codesig.rx", false)
+    checkOwnModuleS0(rootDir, "verify/eia/locate.rx", false)
+    checkOwnModuleS0(rootDir, "verify/eia/seal.rx", false)
+    checkOwnModuleS0(rootDir, "verify/eia/relink.rx", false)
+    checkOwnModuleS0(rootDir, "verify/ddc.rx", false)
+    checkOwnModuleS0(rootDir, "seed/diag/codes.rx", false)
+    checkOwnModuleS0(rootDir, "seed/diag/report.rx", false)
+    checkOwnModuleS0(rootDir, "seed/sema/check.rx", false)
+    checkOwnModuleS0(rootDir, "seed/lex/limbs.rx", false)
+    checkOwnModuleS0(rootDir, "seed/lex/tokens.rx", false)
+    checkOwnModuleS0(rootDir, "seed/lex/scan.rx", false)
+    checkOwnModuleS0(rootDir, "seed/lex/loader.rx", false)
+    checkOwnModuleS0(rootDir, "seed/parse/ast.rx", false)
+    checkOwnModuleS0(rootDir, "seed/parse/types.rx", false)
+    checkOwnModuleS0(rootDir, "seed/parse/expr.rx", false)
+    checkOwnModuleS0(rootDir, "seed/parse/sugar.rx", false)
+    checkOwnModuleS0(rootDir, "seed/parse/stmt.rx", false)
+    checkOwnModuleS0(rootDir, "seed/parse/program.rx", false)
+    checkAllEmitterModulesS0(rootDir)
+    checkOwnModuleS0(rootDir, "seed/out/elf64.rx", false)
+    checkOwnModuleS0(rootDir, "seed/out/elfmeta.rx", false)
+    checkOwnModuleS0(rootDir, "seed/out/rxdb.rx", false)
+    checkOwnModuleS0(rootDir, "seed/out/verify.rx", false)
+    checkOwnModuleS0(rootDir, "seed/out/driver.rx", false)
+    checkOwnModuleS0(rootDir, "seed/ssa/ir.rx", false)
+    checkOwnModuleS0(rootDir, "seed/ssa/verify.rx", false)
+    checkOwnModuleS0(rootDir, "seed/ssa/opt.rx", false)
+    checkOwnModuleS0(rootDir, "seed/vm/ops.rx", false)
+    checkOwnModuleS0(rootDir, "seed/vm/expr.rx", false)
+    checkOwnModuleS0(rootDir, "seed/vm/stmt.rx", false)
+    checkOwnModuleS0(rootDir, "seed/vm/wide.rx", false)
+    checkOwnModuleS0(rootDir, "seed/vm/exec.rx", false)
+    checkOwnModuleS0(rootDir, "main.rx", false)
+
+    if bootC1Exe != 0 {
+        let hex: i64 = mem_alloc(65)
+        let rc: i64 = verifySelfhost3gen(bootC1Exe, rootDir, "/tmp/p1_test_c2", "/tmp/p1_test_c3", hex)
+        os_unlink("/tmp/p1_test_c2")
+        os_unlink("/tmp/p1_test_c3")
+        btCheckEq("selfhost fixed point (C1 -> C2 == C3)", rc, SH_OK)
+        if rc == SH_OK {
+            put_str("  fixed-point blake3: ")
+            put_str(hex)
+            put_str("\n")
+        }
+    }
+    return 0
+}

@@ -1,0 +1,158 @@
+// Decimal formatting and stdout write helpers for `say()` (64-bit and 1024-bit integers).
+
+summon ./enc
+
+// Linux x86-64 syscall numbers
+share const X64LinuxWrite: i64   = 1
+share const X64LinuxMmap: i64    = 9
+share const X64LinuxMunmap: i64  = 11
+share const X64LinuxExit: i64    = 60
+share const X64LinuxExitGrp: i64 = 231
+share const X64ErrEnosys: i64    = -38
+
+// OpenBSD and FreeBSD syscall numbers
+share const X64BsdExit: i64    = 1
+share const X64BsdWrite: i64   = 4
+share const X64BsdMunmap: i64  = 73
+share const X64ObsdMmap: i64   = 49
+share const X64FbsdMmap: i64   = 477
+share const X64BsdMapAnon: i64 = 0x1002
+
+// Windows PE32+ IAT slot indices
+share const X64WinStdHandle: i64 = 0
+share const X64WinWriteFile: i64 = 1
+share const X64WinVirtAlloc: i64 = 2
+share const X64WinExitProc: i64  = 3
+share const X64WinVirtFree: i64  = 4
+
+// Print signed 64-bit integer in rdi followed by '\n' to stdout.
+share fn x64EmitSay64() -> i64 {
+    let start: i64 = emitLen
+    x64EnterFrame()
+    emitByte(0x48) emitByte(0x83) emitByte(0xEC) emitByte(0x30) // sub rsp, 48 (digit buffer)
+    emitByte(0x48) emitByte(0x8D) emitByte(0x75) emitByte(0xFF) // lea rsi, [rbp - 1]
+    emitByte(0xC6) emitByte(0x06) emitByte(0x0A)               // mov byte [rsi], '\n'
+    emitByte(0x41) emitByte(0xB8) emitU32(1)                   // mov r8d, 1 (byte count)
+    emitByte(0x48) emitByte(0x89) emitByte(0xF8)               // mov rax, rdi
+    emitByte(0x4D) emitByte(0x31) emitByte(0xC9)               // xor r9, r9 (neg flag)
+    x64TestRax()
+    emitByte(0x7D) emitByte(0x09)                              // jge +9 (already >= 0)
+    emitByte(0x41) emitByte(0xB9) emitU32(1)                   // mov r9d, 1
+    x64NegRax()
+    x64MovRcxImm32(10)                                         // mov rcx, 10
+
+    let loop: i64 = emitLen
+    emitByte(0x48) emitByte(0x31) emitByte(0xD2)               // xor rdx, rdx
+    emitByte(0x48) emitByte(0xF7) emitByte(0xF1)               // div rcx (rdx = digit)
+    emitByte(0x80) emitByte(0xC2) emitByte('0')                // add dl, '0'
+    emitByte(0x48) emitByte(0xFF) emitByte(0xCE)               // dec rsi
+    emitByte(0x88) emitByte(0x16)                              // mov [rsi], dl
+    emitByte(0x49) emitByte(0xFF) emitByte(0xC0)               // inc r8
+    x64TestRax()
+    x64JccTo(X64CcNe, loop)
+
+    emitByte(0x4D) emitByte(0x85) emitByte(0xC9)               // test r9, r9
+    emitByte(0x74) emitByte(0x09)                              // je +9 (non-negative)
+    emitByte(0x48) emitByte(0xFF) emitByte(0xCE)               // dec rsi
+    emitByte(0xC6) emitByte(0x06) emitByte('-')                // mov byte [rsi], '-'
+    emitByte(0x49) emitByte(0xFF) emitByte(0xC0)               // inc r8
+
+    x64MovRaxImm32(X64LinuxWrite)
+    x64MovRdiImm32(1)
+    emitByte(0x4C) emitByte(0x89) emitByte(0xC2)               // mov rdx, r8 (length)
+    x64EmitOsSyscall()
+    x64RetFrame()
+    return start
+}
+
+// Initialize 1024-bit constant `10` at [rbp - 672].
+fn x64EmitSay1024Ten() -> i64 {
+    x64LeaRdiRbp(-672)
+    x64ZeroRax()
+    emitByte(0x4D) emitByte(0x31) emitByte(0xC0)               // xor r8, r8
+    let loop: i64 = emitLen
+    emitByte(0x4A) emitByte(0x89) emitByte(0x04) emitByte(0xC7) // mov [rdi + r8*8], rax
+    emitByte(0x49) emitByte(0xFF) emitByte(0xC0)               // inc r8
+    emitByte(0x49) emitByte(0x83) emitByte(0xF8) emitByte(0x10) // cmp r8, 16
+    x64JccTo(X64CcLt, loop)
+    emitByte(0x48) emitByte(0xC7) emitByte(0x07) emitU32(10)   // mov qword [rdi], 10
+    return 0
+}
+
+// Repeatedly divide [rbp - 800] by 10, pushing ASCII digits backwards from [r12].
+fn x64EmitSay1024Digits(loop: i64, udivOff: i64, truthyOff: i64) -> i64 {
+    x64LeaRdiRbp(-800)
+    x64LeaRsiRbp(-672)
+    emitByte(0x48) emitByte(0x8D) emitByte(0x95) emitU32(-544) // lea rdx, [rbp - 544] (rem)
+    x64CallLocal(udivOff)
+    x64LoadRbp(-544)
+    emitByte(0x04) emitByte('0')                               // add al, '0'
+    emitByte(0x49) emitByte(0xFF) emitByte(0xCC)               // dec r12
+    emitByte(0x41) emitByte(0x88) emitByte(0x04) emitByte(0x24) // mov [r12], al
+    emitByte(0x49) emitByte(0xFF) emitByte(0xC5)               // inc r13 (length)
+    x64LeaRdiRbp(-800)
+    x64CallLocal(truthyOff)
+    x64TestRax()
+    x64JccTo(X64CcNe, loop)
+    return 0
+}
+
+// Print 1024-bit integer at RDI (signed if RSI != 0)
+share fn x64EmitSay1024(copyOff: i64, aluOff: i64, udivOff: i64, truthyOff: i64) -> i64 {
+    let start: i64 = emitLen
+    x64EnterFrame()
+    emitByte(0x41) emitByte(0x54)                              // push r12
+    emitByte(0x41) emitByte(0x55)                              // push r13
+    emitByte(0x41) emitByte(0x56)                              // push r14
+    emitByte(0x41) emitByte(0x57)                              // push r15
+    x64SubRsp(768)
+
+    emitByte(0x49) emitByte(0x89) emitByte(0xF7)               // mov r15, rsi (isSigned)
+    emitByte(0x48) emitByte(0x89) emitByte(0xFE)               // mov rsi, rdi (src ptr)
+    x64LeaRdiRbp(-800)
+    x64CallLocal(copyOff)
+
+    x64EmitSay1024Ten()
+
+    emitByte(0x4C) emitByte(0x8D) emitByte(0x65) emitByte(0xDF) // lea r12, [rbp - 33] (buf end)
+    emitByte(0x41) emitByte(0xC6) emitByte(0x04) emitByte(0x24) emitByte(0x0A) // mov byte [r12], '\n'
+    emitByte(0x49) emitByte(0xC7) emitByte(0xC5) emitU32(1)    // mov r13, 1 (len)
+    emitByte(0x4D) emitByte(0x31) emitByte(0xF6)               // xor r14, r14 (neg flag)
+
+    emitByte(0x4D) emitByte(0x85) emitByte(0xFF)               // test r15, r15
+    let skipUnsgn: i64 = x64Jcc(X64CcEq)
+    x64LoadRbp(-680)                                           // load top limb
+    x64TestRax()
+    let skipPos: i64 = x64Jcc(X64CcGe)
+    emitByte(0x49) emitByte(0xC7) emitByte(0xC6) emitU32(1)    // mov r14, 1 (mark negative)
+    x64LeaRdiRbp(-800)
+    x64MovRdxImm32(WideAlu.Neg)
+    x64CallLocal(aluOff)
+
+    let loop: i64 = emitLen
+    patchRel32(skipUnsgn, loop)
+    patchRel32(skipPos, loop)
+    x64EmitSay1024Digits(loop, udivOff, truthyOff)
+
+    emitByte(0x4D) emitByte(0x85) emitByte(0xF6)               // test r14, r14
+    let skipMinus: i64 = x64Jcc(X64CcEq)
+    emitByte(0x49) emitByte(0xFF) emitByte(0xCC)               // dec r12
+    emitByte(0x41) emitByte(0xC6) emitByte(0x04) emitByte(0x24) emitByte('-') // mov byte [r12], '-'
+    emitByte(0x49) emitByte(0xFF) emitByte(0xC5)               // inc r13
+    patchRel32(skipMinus, emitLen)
+
+    x64MovRaxImm32(X64LinuxWrite)
+    x64MovRdiImm32(1)
+    emitByte(0x4C) emitByte(0x89) emitByte(0xE6)               // mov rsi, r12 (buf start)
+    emitByte(0x4C) emitByte(0x89) emitByte(0xEA)               // mov rdx, r13 (len)
+    x64EmitOsSyscall()
+
+    x64AddRsp(768)
+    emitByte(0x41) emitByte(0x5F)                              // pop r15
+    emitByte(0x41) emitByte(0x5E)                              // pop r14
+    emitByte(0x41) emitByte(0x5D)                              // pop r13
+    emitByte(0x41) emitByte(0x5C)                              // pop r12
+    emitByte(0x5D)                                             // pop rbp
+    x64Ret()
+    return start
+}

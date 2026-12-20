@@ -1,0 +1,195 @@
+summon bootstrap/core/bytes
+
+// Node and set capacity limits.
+const CrdtMaxNodes: i64 = 16
+const OrsetCap:     i64 = 64
+
+share struct GCounter {
+    slots: Ptr
+}
+
+share struct PNCounter {
+    pos: Ptr,
+    neg: Ptr
+}
+
+share struct LWWRegister {
+    val:    i64,
+    ts:     i64,
+    nodeId: i64
+}
+
+share struct ORSet {
+    entries: Ptr,
+    count:   i64,
+    nextSeq: i64
+}
+
+share fn gcounterNew() -> GCounter {
+    let slots: Ptr = mem_alloc(CrdtMaxNodes * 8)
+    mem_zero(slots, CrdtMaxNodes * 8)
+    return GCounter { slots: slots }
+}
+
+// Increment replica nodeId's slot in a GCounter by a positive delta.
+share mut fn GCounter.inc(nodeId: i64, delta: i64) {
+    if nodeId < 0 or nodeId >= CrdtMaxNodes or delta <= 0 {
+        return
+    }
+    set64(.slots + nodeId * 8, get64(.slots + nodeId * 8) + delta)
+}
+
+share fn GCounter.value() -> i64 {
+    mut sum: i64 = 0
+    for i of 0..CrdtMaxNodes {
+        sum += get64(.slots + i * 8)
+    }
+    return sum
+}
+
+share mut fn GCounter.merge(other: GCounter) {
+    for i of 0..CrdtMaxNodes {
+        let a: i64 = get64(.slots + i * 8)
+        let b: i64 = get64(other.slots + i * 8)
+        if b > a {
+            set64(.slots + i * 8, b)
+        }
+    }
+}
+
+share fn pncounterNew() -> PNCounter {
+    let pos: Ptr = mem_alloc(CrdtMaxNodes * 8)
+    let neg: Ptr = mem_alloc(CrdtMaxNodes * 8)
+    mem_zero(pos, CrdtMaxNodes * 8)
+    mem_zero(neg, CrdtMaxNodes * 8)
+    return PNCounter { pos: pos, neg: neg }
+}
+
+share mut fn PNCounter.inc(nodeId: i64, delta: i64) {
+    if nodeId < 0 or nodeId >= CrdtMaxNodes or delta <= 0 {
+        return
+    }
+    set64(.pos + nodeId * 8, get64(.pos + nodeId * 8) + delta)
+}
+
+share mut fn PNCounter.dec(nodeId: i64, delta: i64) {
+    if nodeId < 0 or nodeId >= CrdtMaxNodes or delta <= 0 {
+        return
+    }
+    set64(.neg + nodeId * 8, get64(.neg + nodeId * 8) + delta)
+}
+
+share fn PNCounter.value() -> i64 {
+    mut sum: i64 = 0
+    for i of 0..CrdtMaxNodes {
+        sum += get64(.pos + i * 8) - get64(.neg + i * 8)
+    }
+    return sum
+}
+
+share mut fn PNCounter.merge(other: PNCounter) {
+    for i of 0..CrdtMaxNodes {
+        let pa: i64 = get64(.pos + i * 8)
+        let pb: i64 = get64(other.pos + i * 8)
+        if pb > pa {
+            set64(.pos + i * 8, pb)
+        }
+        let na: i64 = get64(.neg + i * 8)
+        let nb: i64 = get64(other.neg + i * 8)
+        if nb > na {
+            set64(.neg + i * 8, nb)
+        }
+    }
+}
+
+share fn lwwNew(initVal: i64, ts: i64, nodeId: i64) -> LWWRegister {
+    return LWWRegister { val: initVal, ts: ts, nodeId: nodeId }
+}
+
+share mut fn LWWRegister.set(val: i64, ts: i64, nodeId: i64) -> bool {
+    if ts > .ts or (ts == .ts and nodeId > .nodeId) {
+        .val = val
+        .ts = ts
+        .nodeId = nodeId
+        return true
+    }
+    return false
+}
+
+share mut fn LWWRegister.merge(other: LWWRegister) -> bool {
+    return .set(other.val, other.ts, other.nodeId)
+}
+
+share fn orsetNew() -> ORSet {
+    return ORSet {
+        entries: mem_alloc(OrsetCap * 24),
+        count:   0,
+        nextSeq: 1
+    }
+}
+
+const OrsetEntryBytes: i64 = 24
+const OrsetOffElem:    i64 = 0
+const OrsetOffTag:     i64 = 8
+const OrsetOffRemoved: i64 = 16
+
+share mut fn ORSet.add(elem: i64, nodeId: i64) -> i64 {
+    if .count >= OrsetCap {
+        return 0
+    }
+    let seq: i64 = .nextSeq
+    .nextSeq += 1
+    let tag: i64 = (seq << 8) | (nodeId & 255)
+    let entry: Ptr = .entries + .count * OrsetEntryBytes
+    set64(entry + OrsetOffElem, elem)
+    set64(entry + OrsetOffTag, tag)
+    set64(entry + OrsetOffRemoved, 0)
+    .count += 1
+    return tag
+}
+
+share mut fn ORSet.remove(elem: i64) {
+    for i of 0..(.count) {
+        let entry: Ptr = .entries + i * OrsetEntryBytes
+        if get64(entry + OrsetOffElem) == elem {
+            set64(entry + OrsetOffRemoved, 1)
+        }
+    }
+}
+
+share fn ORSet.contains(elem: i64) -> bool {
+    for i of 0..(.count) {
+        let entry: Ptr = .entries + i * OrsetEntryBytes
+        if get64(entry + OrsetOffElem) == elem and get64(entry + OrsetOffRemoved) == 0 {
+            return true
+        }
+    }
+    return false
+}
+
+share mut fn ORSet.merge(other: ORSet) {
+    for otherIdx of 0..(other.count) {
+        let otherEntry: Ptr = other.entries + otherIdx * OrsetEntryBytes
+        let elem: i64 = get64(otherEntry + OrsetOffElem)
+        let tag: i64 = get64(otherEntry + OrsetOffTag)
+        let removed: i64 = get64(otherEntry + OrsetOffRemoved)
+        mut found: bool = false
+        for destIdx of 0..(.count) {
+            let destEntry: Ptr = .entries + destIdx * OrsetEntryBytes
+            if get64(destEntry + OrsetOffTag) == tag {
+                if removed != 0 {
+                    set64(destEntry + OrsetOffRemoved, 1)
+                }
+                found = true
+                break
+            }
+        }
+        if not found and .count < OrsetCap {
+            let newEntry: Ptr = .entries + .count * OrsetEntryBytes
+            set64(newEntry + OrsetOffElem, elem)
+            set64(newEntry + OrsetOffTag, tag)
+            set64(newEntry + OrsetOffRemoved, removed)
+            .count += 1
+        }
+    }
+}

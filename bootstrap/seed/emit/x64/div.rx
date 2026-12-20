@@ -1,0 +1,172 @@
+// Unsigned and signed 1024-bit restoring binary long division helpers (x86-64).
+
+summon ./enc
+
+// Trap with #DE (div by zero) if all 16 limbs of divisor [r14] are zero.
+fn x64EmitUdivCheckZero() -> i64 {
+    x64ZeroRax()
+    emitByte(0x4D) emitByte(0x31) emitByte(0xC0)               // xor r8, r8
+    let loop: i64 = emitLen
+    emitByte(0x4B) emitByte(0x0B) emitByte(0x04) emitByte(0xC6) // or rax, [r14 + r8*8]
+    emitByte(0x49) emitByte(0xFF) emitByte(0xC0)               // inc r8
+    emitByte(0x49) emitByte(0x83) emitByte(0xF8) emitByte(0x10) // cmp r8, 16
+    x64JccTo(X64CcLt, loop)
+    x64TestRax()
+    let nonZero: i64 = x64Jcc(X64CcNe)
+    emitByte(0x48) emitByte(0x31) emitByte(0xC9)               // xor rcx, rcx
+    emitByte(0x48) emitByte(0xF7) emitByte(0xF1)               // div rcx (intentional #DE trap)
+    patchRel32(nonZero, emitLen)
+    return 0
+}
+
+// Clear 16-limb quotient [r12] and remainder [r15].
+fn x64EmitUdivZeroQr() -> i64 {
+    x64ZeroRax()
+    emitByte(0x4D) emitByte(0x31) emitByte(0xC0)               // xor r8, r8
+    let loop: i64 = emitLen
+    emitByte(0x4B) emitByte(0x89) emitByte(0x04) emitByte(0xC4) // mov [r12 + r8*8], rax
+    emitByte(0x4B) emitByte(0x89) emitByte(0x04) emitByte(0xC7) // mov [r15 + r8*8], rax
+    emitByte(0x49) emitByte(0xFF) emitByte(0xC0)               // inc r8
+    emitByte(0x49) emitByte(0x83) emitByte(0xF8) emitByte(0x10) // cmp r8, 16
+    x64JccTo(X64CcLt, loop)
+    return 0
+}
+
+// 1-bit rotate-left-through-carry across 16 limbs (`rcl qword [base + r8*8], 1`).
+fn x64EmitUdivShiftLimb(rex: i64, sib: i64, keepCarry: bool) -> i64 {
+    if keepCarry {
+        emitByte(0x49) emitByte(0xC7) emitByte(0xC0) emitU32(0) // mov r8, 0 (preserves CF)
+    } else {
+        emitByte(0x4D) emitByte(0x31) emitByte(0xC0)           // xor r8, r8 (clears CF)
+    }
+    x64MovRcxImm32(16)
+    let loop: i64 = emitLen
+    emitByte(rex) emitByte(0xD1) emitByte(0x14) emitByte(sib)  // rcl qword [base + r8*8], 1
+    emitByte(0x4D) emitByte(0x8D) emitByte(0x40) emitByte(0x01) // lea r8, [r8 + 1] (preserves CF)
+    emitByte(0x48) emitByte(0xFF) emitByte(0xC9)               // dec rcx (preserves CF)
+    x64JccTo(X64CcNe, loop)
+    return 0
+}
+
+// Compare remainder [r15] against divisor [r14]; if >= (or carry out), subtract and set q[0] |= 1.
+fn x64EmitUdivCmpSub() -> i64 {
+    let carrySub: i64 = x64Jcc(X64CcB)
+
+    emitByte(0x49) emitByte(0xC7) emitByte(0xC0) emitU32(15)   // mov r8, 15
+    let cloop: i64 = emitLen
+    emitByte(0x4B) emitByte(0x8B) emitByte(0x04) emitByte(0xC7) // mov rax, [r15 + r8*8]
+    emitByte(0x4B) emitByte(0x3B) emitByte(0x04) emitByte(0xC6) // cmp rax, [r14 + r8*8]
+    let skip: i64 = x64Jcc(X64CcB)
+    let above: i64 = x64Jcc(X64CcA)
+    emitByte(0x49) emitByte(0xFF) emitByte(0xC8)               // dec r8
+    x64JccTo(X64CcNs, cloop)
+
+    let sub: i64 = emitLen
+    patchRel32(carrySub, sub)
+    patchRel32(above, sub)
+    emitByte(0x4D) emitByte(0x31) emitByte(0xC0)               // xor r8, r8 (clears CF)
+    x64MovRcxImm32(16)
+    let sloop: i64 = emitLen
+    emitByte(0x4B) emitByte(0x8B) emitByte(0x04) emitByte(0xC6) // mov rax, [r14 + r8*8]
+    emitByte(0x4B) emitByte(0x19) emitByte(0x04) emitByte(0xC7) // sbb [r15 + r8*8], rax
+    emitByte(0x4D) emitByte(0x8D) emitByte(0x40) emitByte(0x01) // lea r8, [r8 + 1] (preserves CF)
+    emitByte(0x48) emitByte(0xFF) emitByte(0xC9)               // dec rcx
+    x64JccTo(X64CcNe, sloop)
+    emitByte(0x49) emitByte(0x83) emitByte(0x0C) emitByte(0x24) emitByte(0x01) // or qword [r12], 1
+
+    patchRel32(skip, emitLen)
+    return 0
+}
+
+// Unsigned 1024-bit division: [RDI] / [RSI] -> q=[RDI], r=[RDX]
+share fn x64EmitUdiv1024(copyOff: i64) -> i64 {
+    let start: i64 = emitLen
+    emitByte(0x53) emitByte(0x41) emitByte(0x54) emitByte(0x41) emitByte(0x55) // push rbx; push r12; push r13
+    emitByte(0x41) emitByte(0x56) emitByte(0x41) emitByte(0x57)               // push r14; push r15
+    x64SubRsp(128)
+
+    emitByte(0x49) emitByte(0x89) emitByte(0xFC)               // mov r12, rdi (quotient dst)
+    emitByte(0x49) emitByte(0x89) emitByte(0xF6)               // mov r14, rsi (divisor)
+    emitByte(0x49) emitByte(0x89) emitByte(0xD7)               // mov r15, rdx (remainder dst)
+    emitByte(0x48) emitByte(0x89) emitByte(0xE3)               // mov rbx, rsp (dividend copy)
+
+    x64EmitUdivCheckZero()
+
+    emitByte(0x48) emitByte(0x89) emitByte(0xDF)               // mov rdi, rbx
+    emitByte(0x4C) emitByte(0x89) emitByte(0xE6)               // mov rsi, r12
+    x64CallLocal(copyOff)
+
+    x64EmitUdivZeroQr()
+
+    emitByte(0x49) emitByte(0xC7) emitByte(0xC5) emitU32(1024) // mov r13, 1024 (bit counter)
+    let bitLoop: i64 = emitLen
+    x64EmitUdivShiftLimb(0x4B, 0xC4, false)                    // rcl [r12 + r8*8], 1 (q <<= 1)
+    x64EmitUdivShiftLimb(0x4A, 0xC3, false)                    // rcl [rbx + r8*8], 1 (shift MSB out)
+    x64EmitUdivShiftLimb(0x4B, 0xC7, true)                     // rcl [r15 + r8*8], 1 (shift bit into r)
+    x64EmitUdivCmpSub()
+    emitByte(0x49) emitByte(0xFF) emitByte(0xCD)               // dec r13
+    x64JccTo(X64CcNe, bitLoop)
+
+    x64AddRsp(128)
+    emitByte(0x41) emitByte(0x5F) emitByte(0x41) emitByte(0x5E) emitByte(0x41) emitByte(0x5D) // pop r15..r13
+    emitByte(0x41) emitByte(0x5C) emitByte(0x5B)               // pop r12; pop rbx
+    x64Ret()
+    return start
+}
+
+fn x64EmitNegCall(rex: i64, modrm: i64, aluOff: i64) -> i64 {
+    emitByte(rex) emitByte(0x89) emitByte(modrm)               // mov rdi, targetReg
+    x64MovRdxImm32(WideAlu.Neg)
+    x64CallLocal(aluOff)
+    return 0
+}
+
+// Signed 1024-bit division: [RDI] / [RSI] -> q=[RDI], r=[RDX]
+share fn x64EmitSdiv1024(copyOff: i64, aluOff: i64, udivOff: i64) -> i64 {
+    let start: i64 = emitLen
+    emitByte(0x53) emitByte(0x41) emitByte(0x54) emitByte(0x41) emitByte(0x55) // push rbx; push r12; push r13
+    emitByte(0x41) emitByte(0x56) emitByte(0x41) emitByte(0x57)               // push r14; push r15
+    x64SubRsp(128)
+
+    emitByte(0x49) emitByte(0x89) emitByte(0xFC)               // mov r12, rdi (dividend/q)
+    emitByte(0x49) emitByte(0x89) emitByte(0xD6)               // mov r14, rdx (remainder)
+    emitByte(0x48) emitByte(0x89) emitByte(0xE3)               // mov rbx, rsp (abs divisor copy)
+    emitByte(0x4C) emitByte(0x8B) emitByte(0x6F) emitByte(0x78) // mov r13, [rdi + 120] (dividend sign)
+    emitByte(0x4D) emitByte(0x89) emitByte(0xEF)               // mov r15, r13
+    emitByte(0x48) emitByte(0x8B) emitByte(0x46) emitByte(0x78) // mov rax, [rsi + 120] (divisor sign)
+    emitByte(0x49) emitByte(0x31) emitByte(0xC7)               // xor r15, rax (quotient sign)
+
+    emitByte(0x48) emitByte(0x89) emitByte(0xDF)               // mov rdi, rbx
+    x64CallLocal(copyOff)
+
+    emitByte(0x4D) emitByte(0x85) emitByte(0xED)               // test r13, r13 (negate dividend if < 0)
+    let posA: i64 = x64Jcc(X64CcGe)
+    x64EmitNegCall(0x4C, 0xE7, aluOff)
+    patchRel32(posA, emitLen)
+
+    emitByte(0x48) emitByte(0x83) emitByte(0x7B) emitByte(0x78) emitByte(0x00) // cmp qword [rbx+120], 0
+    let posB: i64 = x64Jcc(X64CcGe)
+    x64EmitNegCall(0x48, 0xDF, aluOff)
+    patchRel32(posB, emitLen)
+
+    emitByte(0x4C) emitByte(0x89) emitByte(0xE7)               // mov rdi, r12
+    emitByte(0x48) emitByte(0x89) emitByte(0xDE)               // mov rsi, rbx
+    emitByte(0x4C) emitByte(0x89) emitByte(0xF2)               // mov rdx, r14
+    x64CallLocal(udivOff)
+
+    emitByte(0x4D) emitByte(0x85) emitByte(0xFF)               // test r15, r15 (negate quotient if < 0)
+    let posQ: i64 = x64Jcc(X64CcGe)
+    x64EmitNegCall(0x4C, 0xE7, aluOff)
+    patchRel32(posQ, emitLen)
+
+    emitByte(0x4D) emitByte(0x85) emitByte(0xED)               // test r13, r13 (negate remainder if < 0)
+    let posR: i64 = x64Jcc(X64CcGe)
+    x64EmitNegCall(0x4C, 0xF7, aluOff)
+    patchRel32(posR, emitLen)
+
+    x64AddRsp(128)
+    emitByte(0x41) emitByte(0x5F) emitByte(0x41) emitByte(0x5E) emitByte(0x41) emitByte(0x5D) // pop r15..r13
+    emitByte(0x41) emitByte(0x5C) emitByte(0x5B)               // pop r12; pop rbx
+    x64Ret()
+    return start
+}

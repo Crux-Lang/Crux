@@ -1,0 +1,133 @@
+summon ./state
+summon ./wide
+
+const LoopSliceLenOff: i64 = 8
+
+share fn lowerWhileLoop(tree: Ptr, stmt: CstNode) -> SsaRef {
+    let tokens: Ptr = cstTokens(tree)
+    let count: i64 = cstChildCount(tree, stmt)
+    let label: InternId = if count >= 3 { streamVal(tokens, cstTok(tree, cstNthChild(tree, stmt, 0))) } else { 0 }
+    let condNode: CstNode = cstNthChild(tree, stmt, count - 2)
+    let bodyNode: CstNode = cstNthChild(tree, stmt, count - 1)
+
+    let hdrBlk: BlockId = newIrBlock()
+    let bodyBlk: BlockId = newIrBlock()
+    let exitBlk: BlockId = newIrBlock()
+
+    emitJump(hdrBlk)
+    setIrBlock(hdrBlk)
+    emitBranch(lowerExpr(tree, condNode), bodyBlk, exitBlk)
+
+    pushLowerLoop(label, hdrBlk, exitBlk)
+    setIrBlock(bodyBlk)
+    lowerBlock(tree, bodyNode)
+    if not blockIsTerminated(irCurBlk) { emitJump(hdrBlk) }
+    lowerLoopCount -= 1
+
+    setIrBlock(exitBlk)
+    return RefNone
+}
+
+share fn lowerForLoop(tree: Ptr, stmt: CstNode) -> SsaRef {
+    let tokens: Ptr = cstTokens(tree)
+    let count: i64 = cstChildCount(tree, stmt)
+    let label: InternId = if count >= 4 { streamVal(tokens, cstTok(tree, cstNthChild(tree, stmt, 0))) } else { 0 }
+    let patNode: CstNode = cstNthChild(tree, stmt, count - 3)
+    let iterNode: CstNode = cstNthChild(tree, stmt, count - 2)
+    let bodyNode: CstNode = cstNthChild(tree, stmt, count - 1)
+    let varName: InternId = streamVal(tokens, cstTok(tree, patNode))
+
+    let savedLocs: i64 = lowerLocalCount
+    let idxSlot: SsaRef = emitAlloca(8)
+    let isRange: bool = cstKind(tree, iterNode) == NodeRange
+    mut endVal: SsaRef = RefNone
+    mut sliceData: SsaRef = RefNone
+    mut elemTy: TypeId = TyI64
+    mut isInclusive: bool = false
+
+    if isRange {
+        let startVal: SsaRef = lowerExpr(tree, cstNthChild(tree, iterNode, 0))
+        endVal = lowerExpr(tree, cstNthChild(tree, iterNode, 1))
+        isInclusive = (cstFlags(tree, iterNode) & CstFlagInclusive) != 0
+        emitStore64(idxSlot, startVal)
+        addLowerLocal(varName, idxSlot, TyI64)
+    } else {
+        let hdrPtr: SsaRef = lowerExpr(tree, iterNode)
+        let iterTy: TypeId = stripSecType(lowerLastType)
+        if typeKind(iterTy) == KindArray {
+            elemTy = typeP1(iterTy)
+            sliceData = hdrPtr
+            endVal = emitConstI64(typeP2(iterTy))
+        } else {
+            if typeKind(iterTy) == KindSlice {
+                elemTy = typeP1(iterTy)
+            }
+            sliceData = emitLoad64(hdrPtr)
+            endVal = emitLoad64(emitAddOffset(hdrPtr, LoopSliceLenOff))
+        }
+        emitStore64(idxSlot, emitConstI64(0))
+    }
+
+    let hdrBlk: BlockId = newIrBlock()
+    let bodyBlk: BlockId = newIrBlock()
+    let stepBlk: BlockId = newIrBlock()
+    let exitBlk: BlockId = newIrBlock()
+
+    emitJump(hdrBlk)
+    setIrBlock(hdrBlk)
+    let curIdx: SsaRef = emitLoad64(idxSlot)
+    let cmpOp: i64 = if isInclusive { OpSLe } else { OpSLt }
+    emitBranch(emitCmp(cmpOp, curIdx, endVal), bodyBlk, exitBlk)
+
+    pushLowerLoop(label, stepBlk, exitBlk)
+    setIrBlock(bodyBlk)
+    if not isRange {
+        let stride: i64 = arrayElemBytes(elemTy)
+        let byteOff: SsaRef = emitMul(curIdx, emitConstI64(stride))
+        let elemAddr: SsaRef = emitAdd(sliceData, byteOff)
+        let elemSlot: SsaRef = emitAlloca(8)
+        if isInlineAggregate(elemTy) or isWideType(elemTy) {
+            emitStore64(elemSlot, elemAddr)
+        } else {
+            let elemVal: SsaRef = emitLoad64Typed(elemAddr, elemTy, SecFlagNone)
+            emitStore64(elemSlot, elemVal)
+        }
+        addLowerLocal(varName, elemSlot, elemTy)
+    }
+    lowerBlock(tree, bodyNode)
+    if not blockIsTerminated(irCurBlk) { emitJump(stepBlk) }
+
+    setIrBlock(stepBlk)
+    emitStore64(idxSlot, emitAddOffset(emitLoad64(idxSlot), 1))
+    emitJump(hdrBlk)
+
+    lowerLoopCount -= 1
+    lowerLocalCount = savedLocs
+    setIrBlock(exitBlk)
+    return RefNone
+}
+
+share fn lowerBreakCont(tree: Ptr, stmt: CstNode, kind: i64) -> SsaRef {
+    let tokens: Ptr = cstTokens(tree)
+    mut targetIdx: i64 = lowerLoopCount - 1
+    let labelNode: CstNode = cstFirst(tree, stmt)
+
+    if labelNode != 0 {
+        let want: InternId = streamVal(tokens, cstTok(tree, labelNode))
+        mut li: i64 = lowerLoopCount - 1
+        while li >= 0 {
+            if lowerLoopLabel(li) == want {
+                targetIdx = li
+                break
+            }
+            li -= 1
+        }
+    }
+
+    if targetIdx >= 0 {
+        emitCleanupsDownTo(lowerLoopAfterBase(targetIdx), false)
+        let destBlk: BlockId = if kind == NodeStmtBreak { lowerLoopBreak(targetIdx) } else { lowerLoopCont(targetIdx) }
+        emitJump(destBlk)
+    }
+    return RefNone
+}

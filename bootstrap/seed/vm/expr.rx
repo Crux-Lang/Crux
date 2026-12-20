@@ -1,0 +1,272 @@
+summon ./ops
+
+share fn vmExprType(node: AstNode) -> i64 {
+    return resolveExprType(node, vmLocs, vmLocCount, vmGlobs, vmGlobCount, vmFns, vmFnCount, false)
+}
+
+share fn vmCompileExprAs(node: AstNode, dstTy: i64) -> i64 {
+    let srcTy: i64 = vmExprType(node)
+    vmCompileExpr(node)
+    if typeBits(srcTy) == 0 and typeBits(dstTy) > 0 { vmEmit(VmOp.Norm, TyU0) }
+    if typeConcrete(srcTy) != typeConcrete(dstTy) or typeBits(dstTy) == 0 {
+        vmEmit(VmOp.Norm, typeConcrete(dstTy))
+    }
+    return 0
+}
+
+// Check whether call name is a VM load/store/syscall intrinsic
+fn isVmBuiltin(name: Ptr, len: ByteLen) -> bool {
+    if word_eq(name, 0, len, "load8")    or word_eq(name, 0, len, "store8")    { return true }
+    if word_eq(name, 0, len, "load16")   or word_eq(name, 0, len, "store16")   { return true }
+    if word_eq(name, 0, len, "load32")   or word_eq(name, 0, len, "store32")   { return true }
+    if word_eq(name, 0, len, "load64")   or word_eq(name, 0, len, "store64")   { return true }
+    if word_eq(name, 0, len, "load128")  or word_eq(name, 0, len, "store128")  { return true }
+    if word_eq(name, 0, len, "load256")  or word_eq(name, 0, len, "store256")  { return true }
+    if word_eq(name, 0, len, "load512")  or word_eq(name, 0, len, "store512")  { return true }
+    if word_eq(name, 0, len, "load1024") or word_eq(name, 0, len, "store1024") { return true }
+    return word_eq(name, 0, len, "syscall")
+}
+
+fn emitSayCall(args: AstNode) -> i64 {
+    if args != 0 and astGet(args, AstKind) == Ast.Str {
+        vmCompileExpr(args)
+        vmEmit(VmOp.SayStr, 0)
+        return 0
+    }
+    let ty: i64 = vmExprType(args)
+    vmCompileExpr(args)
+    vmEmit(VmOp.SayInt, typeConcrete(ty))
+    return 0
+}
+
+// Emit mmap/munmap syscall sequence for extent helpers
+fn emitMemIntrinsic(name: Ptr, len: ByteLen, args: AstNode) -> bool {
+    if word_eq(name, 0, len, "os_mem_alloc_rw") and args != 0 {
+        vmEmit2(VmOp.Push, 9, 1)
+        vmEmit2(VmOp.Push, 0, 1)
+        vmCompileExpr(args)
+        vmEmit2(VmOp.Push, 3, 1)
+        vmEmit2(VmOp.Push, 34, 1)
+        vmEmit2(VmOp.Push, -1, 1)
+        vmEmit2(VmOp.Push, 0, 1)
+        vmEmit(VmOp.Syscall, 7)
+        return true
+    }
+    if word_eq(name, 0, len, "os_mem_free") and args != 0 {
+        vmEmit2(VmOp.Push, 11, 1)
+        vmCompileExpr(args)
+        vmCompileExpr(astGet(args, AstNext))
+        vmEmit(VmOp.Syscall, 3)
+        return true
+    }
+    return false
+}
+
+// Emit VM load, store, or syscall builtin opcode
+fn emitBuiltinCall(name: Ptr, len: ByteLen, argc: i64) -> bool {
+    if word_eq(name, 0, len, "load8")     { if argc != 1 { vmErr = 32 } else { vmEmit(VmOp.Load8, 0) } return true }
+    if word_eq(name, 0, len, "store8")    { if argc != 2 { vmErr = 32 } else { vmEmit(VmOp.Store8, 0) } return true }
+    if word_eq(name, 0, len, "load16")    { if argc != 1 { vmErr = 32 } else { vmEmit(VmOp.Load16, 0) } return true }
+    if word_eq(name, 0, len, "store16")   { if argc != 2 { vmErr = 32 } else { vmEmit(VmOp.Store16, 0) } return true }
+    if word_eq(name, 0, len, "load32")    { if argc != 1 { vmErr = 32 } else { vmEmit(VmOp.Load32, 0) } return true }
+    if word_eq(name, 0, len, "store32")   { if argc != 2 { vmErr = 32 } else { vmEmit(VmOp.Store32, 0) } return true }
+    if word_eq(name, 0, len, "load64")    { if argc != 1 { vmErr = 32 } else { vmEmit(VmOp.Load64, 0) } return true }
+    if word_eq(name, 0, len, "store64")   { if argc != 2 { vmErr = 32 } else { vmEmit(VmOp.Store64, 0) } return true }
+    if word_eq(name, 0, len, "load128")   { if argc != 1 { vmErr = 32 } else { vmEmit(VmOp.LoadWide, 16) } return true }
+    if word_eq(name, 0, len, "store128")  { if argc != 2 { vmErr = 32 } else { vmEmit(VmOp.StoreWide, 16) } return true }
+    if word_eq(name, 0, len, "load256")   { if argc != 1 { vmErr = 32 } else { vmEmit(VmOp.LoadWide, 32) } return true }
+    if word_eq(name, 0, len, "store256")  { if argc != 2 { vmErr = 32 } else { vmEmit(VmOp.StoreWide, 32) } return true }
+    if word_eq(name, 0, len, "load512")   { if argc != 1 { vmErr = 32 } else { vmEmit(VmOp.LoadWide, 64) } return true }
+    if word_eq(name, 0, len, "store512")  { if argc != 2 { vmErr = 32 } else { vmEmit(VmOp.StoreWide, 64) } return true }
+    if word_eq(name, 0, len, "load1024")  { if argc != 1 { vmErr = 32 } else { vmEmit(VmOp.LoadWide, 128) } return true }
+    if word_eq(name, 0, len, "store1024") { if argc != 2 { vmErr = 32 } else { vmEmit(VmOp.StoreWide, 128) } return true }
+    if word_eq(name, 0, len, "syscall") {
+        if argc < 1 or argc > 8 { vmErr = 70 } else { vmEmit(VmOp.Syscall, argc) }
+        return true
+    }
+    return false
+}
+
+fn compileVmCall(node: AstNode) -> i64 {
+    let name: Ptr = astGet(node, AstName)
+    let len: ByteLen = astGet(node, AstNameLen)
+    let args: AstNode = astGet(node, AstA)
+    if word_eq(name, 0, len, "say") { return emitSayCall(args) }
+
+    mut fi: i64 = -1
+    mut param: AstNode = 0
+    if not isVmBuiltin(name, len) {
+        fi = vmFindFn(name, len)
+        if fi < 0 {
+            if emitMemIntrinsic(name, len, args) { return 0 }
+            vmErr = 30
+            return 0
+        }
+        param = get64(vmFns + fi * 48 + 40)
+    }
+
+    mut argc: i64 = 0
+    mut cur: AstNode = args
+    while cur != 0 {
+        if param != 0 {
+            vmCompileExprAs(cur, astGet(param, AstType))
+            param = astGet(param, AstNext)
+        } else {
+            vmCompileExpr(cur)
+        }
+        argc += 1
+        cur = astGet(cur, AstNext)
+    }
+
+    if emitBuiltinCall(name, len, argc) { return 0 }
+
+    mut need: i64 = 0
+    mut ps: AstNode = get64(vmFns + fi * 48 + 40)
+    while ps != 0 {
+        need += 1
+        ps = astGet(ps, AstNext)
+    }
+    if argc != need {
+        vmErr = 32
+        return 0
+    }
+    if vmPatchCount >= VmPatchCap {
+        vmErr = 70
+        return 0
+    }
+    let at: i64 = vmEmit(VmOp.Call, argc)
+    set64(vmPatches + vmPatchCount * 16 + 0, at)
+    set64(vmPatches + vmPatchCount * 16 + 8, fi)
+    vmPatchCount += 1
+    return 0
+}
+
+fn compileShortCircuit(isAnd: bool, lhs: AstNode, rhs: AstNode) -> i64 {
+    vmCompileExpr(lhs)
+    let jmpShort: i64 = vmEmit(if isAnd { VmOp.Jz } else { VmOp.Jnz }, 0)
+    vmCompileExpr(rhs)
+    vmEmit(VmOp.Not, 0)
+    vmEmit(VmOp.Not, 0)
+    let jmpEnd: i64 = vmEmit(VmOp.Jmp, 0)
+    vmPatch(jmpShort, vmCodeLen)
+    vmEmit2(VmOp.Push, if isAnd { 0 } else { 1 }, 0)
+    vmPatch(jmpEnd, vmCodeLen)
+    return 0
+}
+
+fn vmBinOp(tok: i64) -> i64 {
+    when tok {
+        Tok.Plus    => { return VmOp.Add }
+        Tok.Minus   => { return VmOp.Sub }
+        Tok.Star    => { return VmOp.Mul }
+        Tok.Slash   => { return VmOp.Div }
+        Tok.Percent => { return VmOp.Mod }
+        Tok.Amp     => { return VmOp.Band }
+        Tok.Pipe    => { return VmOp.Bor }
+        Tok.Caret   => { return VmOp.Bxor }
+        Tok.Shl     => { return VmOp.Shl }
+        Tok.Shr     => { return VmOp.Shr }
+        Tok.Eq      => { return VmOp.Eq }
+        Tok.Ne      => { return VmOp.Ne }
+        Tok.Lt      => { return VmOp.Lt }
+        Tok.Le      => { return VmOp.Le }
+        Tok.Gt      => { return VmOp.Gt }
+        Tok.Ge      => { return VmOp.Ge }
+        _           => { return VmOp.Add }
+    }
+}
+
+fn compileVmBin(node: AstNode) -> i64 {
+    let op: i64 = astGet(node, AstOp)
+    let lhs: AstNode = astGet(node, AstA)
+    let rhs: AstNode = astGet(node, AstB)
+    if op == Tok.And { return compileShortCircuit(true, lhs, rhs) }
+    if op == Tok.Or  { return compileShortCircuit(false, lhs, rhs) }
+
+    mut opTy: i64 = TyI64
+    if op == Tok.Shl or op == Tok.Shr {
+        opTy = typeConcrete(vmExprType(lhs))
+        vmCompileExprAs(lhs, opTy)
+        vmCompileExpr(rhs)
+    } else {
+        opTy = combineTypes(vmExprType(lhs), vmExprType(rhs))
+        vmCompileExprAs(lhs, opTy)
+        vmCompileExprAs(rhs, opTy)
+    }
+    vmEmit(vmBinOp(op), opTy)
+    return 0
+}
+
+share fn vmCompileExpr(node: AstNode) -> i64 {
+    if vmErr != 0 or node == 0 { return 0 }
+    let kind: i64 = astGet(node, AstKind)
+
+    if kind == Ast.Int {
+        let big: Ptr = astGet(node, AstBig)
+        if big != 0 { vmEmit(VmOp.PushBig, big) return 0 }
+        let sgn: i64 = if astGet(node, AstType) == TyLitPos { 1 } else { 0 }
+        vmEmit2(VmOp.Push, astGet(node, AstVal), sgn)
+        return 0
+    }
+    if kind == Ast.Str {
+        let slen: ByteLen = astGet(node, AstNameLen)
+        if slen < 0 { vmErr = 70 return 0 }
+        let addr: i64 = vmAllocMem(slen + 1)
+        if vmErr != 0 or addr == 0 { return 0 }
+        mem_copy(vmMem + addr, astGet(node, AstName), slen)
+        set8(vmMem + addr + slen, 0)
+        vmEmit2(VmOp.Push, addr, 0)
+        return 0
+    }
+    if kind == Ast.Var {
+        let name: Ptr = astGet(node, AstName)
+        let len: ByteLen = astGet(node, AstNameLen)
+        let li: i64 = vmFindLocal(name, len)
+        if li >= 0 { vmEmit(VmOp.Load, get64(vmLocs + li * 40 + 16)) return 0 }
+        let gi: i64 = vmFindGlobal(name, len)
+        if gi >= 0 {
+            let gs: Ptr = vmGlobs + gi * 48
+            if get64(gs + 24) != 0 { vmEmit(VmOp.PushBig, get64(gs + 40)) }
+            else { vmEmit(VmOp.GLoad, get64(gs + 16)) }
+            return 0
+        }
+        vmErr = 30
+        return 0
+    }
+    if kind == Ast.Unary {
+        let sub: AstNode = astGet(node, AstA)
+        vmCompileExpr(sub)
+        if astGet(node, AstOp) == Tok.Minus {
+            let ty: i64 = vmExprType(node)
+            if typeIsLit(ty) {
+                vmEmit(VmOp.Neg, if typeWide(ty) { TyI1024 } else { TyI64 })
+            } else {
+                vmEmit(VmOp.Neg, typeConcrete(ty))
+            }
+        } else {
+            vmEmit(VmOp.Not, 0)
+        }
+        return 0
+    }
+    if kind == Ast.IfExpr {
+        let ty: i64 = vmExprType(node)
+        if astGet(node, AstOp) == 1 {
+            vmCompileExprAs(astGet(node, AstB), ty)
+            vmCompileExprAs(astGet(node, AstC), ty)
+            vmCompileExpr(astGet(node, AstA))
+            vmEmit(VmOp.CtSelect, 0)
+            return 0
+        }
+        vmCompileExpr(astGet(node, AstA))
+        let jz: i64 = vmEmit(VmOp.Jz, 0)
+        vmCompileExprAs(astGet(node, AstB), ty)
+        let je: i64 = vmEmit(VmOp.Jmp, 0)
+        vmPatch(jz, vmCodeLen)
+        vmCompileExprAs(astGet(node, AstC), ty)
+        vmPatch(je, vmCodeLen)
+        return 0
+    }
+    if kind == Ast.Call { return compileVmCall(node) }
+    if kind == Ast.Bin  { return compileVmBin(node) }
+    return 0
+}

@@ -1,0 +1,515 @@
+// RISC-V 32-bit (RV32IM) native machine-code backend for SSA IR.
+//
+// Uses standard ILP32 calling conventions (a0-a5 args, a0-a1 return/error flag, s0 frame
+// pointer, t0-t2 scratch). Branch/jump offsets are recorded in `codegen/mc` and patched
+// once basic-block byte offsets are finalized.
+
+summon ssa/builders
+summon codegen/mc
+
+share const Rv32Zero: i64 = 0
+share const Rv32Ra: i64   = 1
+share const Rv32Sp: i64   = 2
+share const Rv32T0: i64   = 5
+share const Rv32T1: i64   = 6
+share const Rv32T2: i64   = 7
+share const Rv32Fp: i64   = 8
+share const Rv32A0: i64   = 10
+share const Rv32A1: i64   = 11
+share const Rv32A7: i64   = 17
+share const Rv32T3: i64   = 28
+share const Rv32T4: i64   = 29
+share const Rv32T6: i64   = 31
+
+share const Rv32OpImm: i64    = 0x13
+share const Rv32OpReg: i64    = 0x33
+share const Rv32OpLoad: i64   = 0x03
+share const Rv32OpStore: i64  = 0x23
+share const Rv32OpLui: i64    = 0x37
+share const Rv32OpAuipc: i64  = 0x17
+share const Rv32OpJal: i64    = 0x6F
+share const Rv32OpJalr: i64   = 0x67
+share const Rv32OpBranch: i64 = 0x63
+share const Rv32Ecall: i64    = 0x00000073
+share const Rv32Ebreak: i64   = 0x00100073
+
+// Core RV32 instruction word encoders.
+share fn rv32W(insn: i64) { mcEmit4(insn & 0xFFFFFFFF) }
+
+share fn rv32R(f7: i64, rs2: i64, rs1: i64, f3: i64, rd: i64, op: i64) {
+    rv32W(((f7 & 0x7F) << 25) | ((rs2 & 31) << 20) | ((rs1 & 31) << 15) | ((f3 & 7) << 12) | ((rd & 31) << 7) |
+        (op & 0x7F))
+}
+
+share fn rv32I(imm: i64, rs1: i64, f3: i64, rd: i64, op: i64) {
+    rv32W(((imm & 0xFFF) << 20) | ((rs1 & 31) << 15) | ((f3 & 7) << 12) | ((rd & 31) << 7) | (op & 0x7F))
+}
+
+share fn rv32S(imm: i64, rs2: i64, rs1: i64, f3: i64) {
+    rv32W((((imm >> 5) & 0x7F) << 25) | ((rs2 & 31) << 20) | ((rs1 & 31) << 15) | ((f3 & 7) << 12) |
+        ((imm & 31) << 7) | Rv32OpStore)
+}
+
+share fn rv32U(imm20: i64, rd: i64, op: i64) {
+    rv32W(((imm20 & 0xFFFFF) << 12) | ((rd & 31) << 7) | (op & 0x7F))
+}
+
+share fn rv32BEnc(off: i64, rs2: i64, rs1: i64, f3: i64) -> i64 {
+    let b12: i64 = (off >> 12) & 1
+    let b10: i64 = (off >> 5) & 0x3F
+    let b4: i64  = (off >> 1) & 0xF
+    let b11: i64 = (off >> 11) & 1
+    return (b12 << 31) | (b10 << 25) | ((rs2 & 31) << 20) | ((rs1 & 31) << 15) | ((f3 & 7) << 12) | (b4 << 8) |
+        (b11 << 7) | Rv32OpBranch
+}
+
+share fn rv32JEnc(off: i64, rd: i64) -> i64 {
+    let j20: i64 = (off >> 20) & 1
+    let j10: i64 = (off >> 1) & 0x3FF
+    let j11: i64 = (off >> 11) & 1
+    let j19: i64 = (off >> 12) & 0xFF
+    return (j20 << 31) | (j10 << 21) | (j11 << 20) | (j19 << 12) | ((rd & 31) << 7) | Rv32OpJal
+}
+
+share fn rv32Addi(rd: i64, rs1: i64, imm: i64) { rv32I(imm, rs1, 0, rd, Rv32OpImm) }
+share fn rv32Lw(rd: i64, rs1: i64, imm: i64)   { rv32I(imm, rs1, 2, rd, Rv32OpLoad) }
+share fn rv32Lbu(rd: i64, rs1: i64, imm: i64)  { rv32I(imm, rs1, 4, rd, Rv32OpLoad) }
+share fn rv32Sw(rs2: i64, rs1: i64, imm: i64)  { rv32S(imm, rs2, rs1, 2) }
+share fn rv32Sb(rs2: i64, rs1: i64, imm: i64)  { rv32S(imm, rs2, rs1, 0) }
+
+share fn rv32Li(rd: i64, val: i64) {
+    let u: i64 = val & 0xFFFFFFFF
+    mut sv: i64 = u
+    if (u & 0x80000000) != 0 { sv = u - 4294967296 }
+    if sv >= -2048 and sv <= 2047 {
+        rv32Addi(rd, Rv32Zero, sv)
+        return
+    }
+    let hi: i64 = ((u + 2048) >> 12) & 0xFFFFF
+    let lo: i64 = u & 0xFFF
+    rv32U(hi, rd, Rv32OpLui)
+    if lo != 0 { rv32Addi(rd, rd, lo) }
+}
+
+// Frame-pointer memory access and address helpers.
+share fn rv32LoadFp(rd: i64, off: i64) {
+    if off >= -2048 and off <= 2047 {
+        rv32Lw(rd, Rv32Fp, off)
+        return
+    }
+    rv32Li(Rv32T6, off)
+    rv32R(0, Rv32T6, Rv32Fp, 0, Rv32T6, Rv32OpReg)
+    rv32Lw(rd, Rv32T6, 0)
+}
+
+share fn rv32StoreFp(off: i64, rs: i64) {
+    if off >= -2048 and off <= 2047 {
+        rv32Sw(rs, Rv32Fp, off)
+        return
+    }
+    rv32Li(Rv32T6, off)
+    rv32R(0, Rv32T6, Rv32Fp, 0, Rv32T6, Rv32OpReg)
+    rv32Sw(rs, Rv32T6, 0)
+}
+
+share fn rv32LeaFp(rd: i64, off: i64) {
+    if off >= -2048 and off <= 2047 {
+        rv32Addi(rd, Rv32Fp, off)
+        return
+    }
+    rv32Li(rd, off)
+    rv32R(0, rd, Rv32Fp, 0, rd, Rv32OpReg)
+}
+
+share fn rv32LoadRef(rd: i64, ref: SsaRef) {
+    let tag: i64 = refTag(ref)
+    if tag == RefTagNone {
+        rv32Addi(rd, Rv32Zero, 0)
+        return
+    }
+    if tag == RefTagParam {
+        let pIdx: i64 = refIdx(ref)
+        if pIdx < 8 {
+            rv32LoadFp(rd, -(8 + (pIdx + 1) * 4))
+            return
+        }
+        rv32LoadFp(rd, (pIdx - 8) * 4)
+        return
+    }
+    if tag == RefTagInst {
+        let id: InstId = refIdx(ref)
+        if instOp(id) == OpIConst {
+            rv32Li(rd, instImm(id))
+            return
+        }
+        let off: i64 = mcSlotOffAt(id)
+        if off > 0 {
+            rv32LoadFp(rd, -off)
+            return
+        }
+    }
+    rv32Addi(rd, Rv32Zero, 0)
+}
+
+share fn rv32StoreInst(id: InstId, rs: i64) {
+    let off: i64 = mcSlotOffAt(id)
+    if off > 0 {
+        rv32StoreFp(-off, rs)
+        return
+    }
+}
+
+share fn rv32EmitStart(entryFn: FnId) {
+    let callOff: i64 = mcLen
+    rv32U(0, Rv32Ra, Rv32OpAuipc)
+    rv32I(0, Rv32Ra, 0, Rv32Ra, Rv32OpJalr)
+    mcAddRel(McRelCall, callOff, entryFn)
+    rv32Addi(Rv32A7, Rv32Zero, 94)
+    rv32W(Rv32Ecall)
+    rv32W(Rv32Ebreak)
+}
+
+// Emit RV32 function epilogue restoring `ra`, `fp`, and `sp`.
+share fn rv32EmitEpilogue() {
+    rv32Addi(Rv32Sp, Rv32Fp, 0)
+    rv32Lw(Rv32Ra, Rv32Sp, -4)
+    rv32Lw(Rv32Fp, Rv32Sp, -8)
+    rv32I(0, Rv32Ra, 0, Rv32Zero, Rv32OpJalr)
+}
+
+const Rv32SysWrite: i64     = 64
+const Rv32SysExitGroup: i64 = 94
+const Rv32SysClone: i64     = 220
+const Rv32SysWait4: i64     = 260
+
+// Emit RV32 direct or indirect call (`a0..a7` + 16-byte aligned stack args).
+fn rv32EmitCall(id: InstId, op: i64, argsOff: i64, argc: i64, fnPtr: SsaRef, targetFn: FnId) {
+    let stackArgs: i64 = if argc > 8 { argc - 8 } else { 0 }
+    let spPad: i64 = ((stackArgs * 4) + 15) & (-16)
+    if spPad > 0 {
+        if spPad < 2048 {
+            rv32Addi(Rv32Sp, Rv32Sp, -spPad)
+        } else {
+            rv32Li(Rv32T6, spPad)
+            rv32R(0x20, Rv32T6, Rv32Sp, 0, Rv32Sp, Rv32OpReg)
+        }
+    }
+    for si of 8..argc {
+        rv32LoadRef(Rv32T0, irArgAt(argsOff, si))
+        rv32Sw(Rv32T0, Rv32Sp, (si - 8) * 4)
+    }
+    let regArgs: i64 = if argc > 8 { 8 } else { argc }
+    for ri of 0..regArgs { rv32LoadRef(Rv32A0 + ri, irArgAt(argsOff, ri)) }
+    if op == OpCall {
+        let pOff: i64 = mcLen
+        rv32U(0, Rv32Ra, Rv32OpAuipc)
+        rv32I(0, Rv32Ra, 0, Rv32Ra, Rv32OpJalr)
+        mcAddRel(McRelCall, pOff, targetFn)
+    } else {
+        rv32LoadRef(Rv32T6, fnPtr)
+        rv32I(0, Rv32T6, 0, Rv32Ra, Rv32OpJalr)
+    }
+    if spPad > 0 {
+        if spPad < 2048 {
+            rv32Addi(Rv32Sp, Rv32Sp, spPad)
+        } else {
+            rv32Li(Rv32T6, spPad)
+            rv32R(0, Rv32T6, Rv32Sp, 0, Rv32Sp, Rv32OpReg)
+        }
+    }
+    rv32StoreInst(id, Rv32A0)
+}
+
+share fn rv32EmitInst(id: InstId) {
+    let op: i64 = instOp(id)
+    let a: SsaRef = instA(id)
+    let b: SsaRef = instB(id)
+    let c: SsaRef = instC(id)
+    let imm: i64 = instImm(id)
+
+    when op {
+        OpNop => { return }
+        OpIConst | OpFConst => {
+            rv32Li(Rv32T0, imm)
+            rv32StoreInst(id, Rv32T0)
+            return
+        }
+        OpSConst | OpGAddr | OpFAddr => {
+            let pOff: i64 = mcLen
+            rv32U(0, Rv32T0, Rv32OpAuipc)
+            rv32I(0, Rv32T0, 0, Rv32T0, Rv32OpImm)
+            let kind: i64 = if op == OpSConst { McRelRodata } else if op == OpGAddr { McRelData } else { McRelFaddr }
+            mcAddRel(kind, pOff, imm)
+            rv32StoreInst(id, Rv32T0)
+            return
+        }
+        OpAlloca => {
+            let ptrOff: i64 = mcSlotOffAt(id)
+            mut sz: i64 = (imm + 7) & (-8)
+            if sz < 8 { sz = 8 }
+            rv32LeaFp(Rv32T0, -(ptrOff + sz))
+            rv32StoreInst(id, Rv32T0)
+            return
+        }
+        OpCopy => {
+            rv32LoadRef(Rv32T0, a)
+            rv32StoreInst(id, Rv32T0)
+            return
+        }
+        OpLoad64 | OpLoad32 | OpLoad8 => {
+            rv32LoadRef(Rv32T1, a)
+            if op == OpLoad8 { rv32Lbu(Rv32T0, Rv32T1, 0) } else { rv32Lw(Rv32T0, Rv32T1, 0) }
+            rv32StoreInst(id, Rv32T0)
+            return
+        }
+        OpStore64 | OpStore32 | OpStore8 => {
+            rv32LoadRef(Rv32T1, a)
+            rv32LoadRef(Rv32T0, b)
+            if op == OpStore8 { rv32Sb(Rv32T0, Rv32T1, 0) }
+            else {
+                rv32Sw(Rv32T0, Rv32T1, 0)
+                if op == OpStore64 { rv32Sw(Rv32Zero, Rv32T1, 4) }
+            }
+            return
+        }
+        OpAdd | OpSub | OpMul | OpAnd | OpOr | OpXor | OpShl | OpAShr | OpLShr => {
+            rv32LoadRef(Rv32T0, a)
+            rv32LoadRef(Rv32T1, b)
+            when op {
+                OpAdd  => { rv32R(0x00, Rv32T1, Rv32T0, 0, Rv32T0, Rv32OpReg) }
+                OpSub  => { rv32R(0x20, Rv32T1, Rv32T0, 0, Rv32T0, Rv32OpReg) }
+                OpMul  => { rv32R(0x01, Rv32T1, Rv32T0, 0, Rv32T0, Rv32OpReg) }
+                OpAnd  => { rv32R(0x00, Rv32T1, Rv32T0, 7, Rv32T0, Rv32OpReg) }
+                OpOr   => { rv32R(0x00, Rv32T1, Rv32T0, 6, Rv32T0, Rv32OpReg) }
+                OpXor  => { rv32R(0x00, Rv32T1, Rv32T0, 4, Rv32T0, Rv32OpReg) }
+                OpShl  => { rv32R(0x00, Rv32T1, Rv32T0, 1, Rv32T0, Rv32OpReg) }
+                OpAShr => { rv32R(0x20, Rv32T1, Rv32T0, 5, Rv32T0, Rv32OpReg) }
+                _      => { rv32R(0x00, Rv32T1, Rv32T0, 5, Rv32T0, Rv32OpReg) }
+            }
+            rv32StoreInst(id, Rv32T0)
+            return
+        }
+        OpSDiv | OpSRem | OpUDiv | OpURem => {
+            rv32LoadRef(Rv32T0, a)
+            rv32LoadRef(Rv32T1, b)
+            rv32W(rv32BEnc(8, Rv32Zero, Rv32T1, 1))
+            rv32W(Rv32Ebreak)
+            let funct3: i64 = if op == OpSDiv { 4 } else if op == OpUDiv { 5 } else if op == OpSRem { 6 } else { 7 }
+            rv32R(0x01, Rv32T1, Rv32T0, funct3, Rv32T0, Rv32OpReg)
+            rv32StoreInst(id, Rv32T0)
+            return
+        }
+        OpNeg | OpBNot | OpLNot => {
+            rv32LoadRef(Rv32T0, a)
+            if op == OpNeg { rv32R(0x20, Rv32T0, Rv32Zero, 0, Rv32T0, Rv32OpReg) }
+            else if op == OpBNot { rv32I(-1, Rv32T0, 4, Rv32T0, Rv32OpImm) }
+            else { rv32I(1, Rv32T0, 3, Rv32T0, Rv32OpImm) }
+            rv32StoreInst(id, Rv32T0)
+            return
+        }
+        OpEq | OpNe => {
+            rv32LoadRef(Rv32T0, a)
+            rv32LoadRef(Rv32T1, b)
+            rv32R(0x00, Rv32T1, Rv32T0, 4, Rv32T0, Rv32OpReg)
+            if op == OpEq { rv32I(1, Rv32T0, 3, Rv32T0, Rv32OpImm) }
+            else { rv32R(0x00, Rv32T0, Rv32Zero, 3, Rv32T0, Rv32OpReg) }
+            rv32StoreInst(id, Rv32T0)
+            return
+        }
+        OpSLt | OpSGt | OpSLe | OpSGe | OpULt | OpULe => {
+            rv32LoadRef(Rv32T0, a)
+            rv32LoadRef(Rv32T1, b)
+            if op == OpSLt {
+                rv32R(0, Rv32T1, Rv32T0, 2, Rv32T0, Rv32OpReg)
+            } else if op == OpSGt {
+                rv32R(0, Rv32T0, Rv32T1, 2, Rv32T0, Rv32OpReg)
+            } else if op == OpSLe {
+                rv32R(0, Rv32T0, Rv32T1, 2, Rv32T0, Rv32OpReg)
+                rv32I(1, Rv32T0, 4, Rv32T0, Rv32OpImm)
+            } else if op == OpSGe {
+                rv32R(0, Rv32T1, Rv32T0, 2, Rv32T0, Rv32OpReg)
+                rv32I(1, Rv32T0, 4, Rv32T0, Rv32OpImm)
+            } else if op == OpULt {
+                rv32R(0, Rv32T1, Rv32T0, 3, Rv32T0, Rv32OpReg)
+            } else {
+                rv32R(0, Rv32T0, Rv32T1, 3, Rv32T0, Rv32OpReg)
+                rv32I(1, Rv32T0, 4, Rv32T0, Rv32OpImm)
+            }
+            rv32StoreInst(id, Rv32T0)
+            return
+        }
+        OpCtSelect => {
+            rv32LoadRef(Rv32T0, a)
+            rv32LoadRef(Rv32T1, b)
+            rv32LoadRef(Rv32T2, c)
+            rv32R(0, Rv32T2, Rv32Zero, 3, Rv32T2, Rv32OpReg)
+            rv32R(0x20, Rv32T2, Rv32Zero, 0, Rv32T2, Rv32OpReg)
+            rv32R(0, Rv32T2, Rv32T0, 7, Rv32T0, Rv32OpReg)
+            rv32I(-1, Rv32T2, 4, Rv32T3, Rv32OpImm)
+            rv32R(0, Rv32T3, Rv32T1, 7, Rv32T1, Rv32OpReg)
+            rv32R(0, Rv32T1, Rv32T0, 6, Rv32T0, Rv32OpReg)
+            rv32StoreInst(id, Rv32T0)
+            return
+        }
+        OpWipe => {
+            rv32LoadRef(Rv32T0, a)
+            rv32LoadRef(Rv32T1, b)
+            rv32W(rv32BEnc(20, Rv32Zero, Rv32T1, 0))
+            rv32Sb(Rv32Zero, Rv32T0, 0)
+            rv32Addi(Rv32T0, Rv32T0, 1)
+            rv32Addi(Rv32T1, Rv32T1, -1)
+            rv32W(rv32BEnc(-12, Rv32Zero, Rv32T1, 1))
+            return
+        }
+        OpCall | OpICall => {
+            rv32EmitCall(id, op, a, b, c, imm)
+            return
+        }
+        OpSyscall => {
+            if b > 0 {
+                let nrRef: SsaRef = irArgAt(a, 0)
+                if refTag(nrRef) == RefTagInst and instOp(refIdx(nrRef)) == OpIConst and instImm(refIdx(nrRef)) == 1 {
+                    rv32Addi(Rv32A7, Rv32Zero, Rv32SysWrite)
+                } else {
+                    rv32LoadRef(Rv32A7, nrRef)
+                }
+            }
+            for si of 1..b { if si <= 6 { rv32LoadRef(Rv32A0 + (si - 1), irArgAt(a, si)) } }
+            rv32W(Rv32Ecall)
+            rv32StoreInst(id, Rv32A0)
+            return
+        }
+        OpSpawnFork => {
+            rv32Addi(Rv32A0, Rv32Zero, 17)
+            rv32Addi(Rv32A0 + 1, Rv32Zero, 0)
+            rv32Addi(Rv32A0 + 2, Rv32Zero, 0)
+            rv32Addi(Rv32A0 + 3, Rv32Zero, 0)
+            rv32Addi(Rv32A0 + 4, Rv32Zero, 0)
+            rv32Addi(Rv32A7, Rv32Zero, Rv32SysClone)
+            rv32W(Rv32Ecall)
+            rv32StoreInst(id, Rv32A0)
+            return
+        }
+        OpSpawnExit => {
+            rv32LoadRef(Rv32A0, a)
+            rv32Addi(Rv32A7, Rv32Zero, Rv32SysExitGroup)
+            rv32W(Rv32Ecall)
+            rv32W(Rv32Ebreak)
+            return
+        }
+        OpSpawnWait => {
+            rv32LoadRef(Rv32A0, a)
+            rv32Addi(Rv32A0 + 1, Rv32Zero, 0)
+            rv32Addi(Rv32A0 + 2, Rv32Zero, 0)
+            rv32Addi(Rv32A0 + 3, Rv32Zero, 0)
+            rv32Addi(Rv32A7, Rv32Zero, Rv32SysWait4)
+            rv32W(Rv32Ecall)
+            rv32StoreInst(id, Rv32A0)
+            return
+        }
+        OpJmp => {
+            let pOff: i64 = mcLen
+            rv32W(Rv32OpJal)
+            mcAddJumpPatch(pOff, imm, 0)
+            return
+        }
+        OpBr => {
+            rv32LoadRef(Rv32T0, a)
+            rv32W(rv32BEnc(8, Rv32Zero, Rv32T0, 0))
+            let branchPatch: i64 = mcLen
+            rv32W(Rv32OpJal)
+            mcAddJumpPatch(branchPatch, b, 0)
+            let elsePatch: i64 = mcLen
+            rv32W(Rv32OpJal)
+            mcAddJumpPatch(elsePatch, c, 0)
+            return
+        }
+        OpRet | OpRetErr => {
+            if not isNoneRef(a) { rv32LoadRef(Rv32A0, a) } else { rv32Addi(Rv32A0, Rv32Zero, 0) }
+            rv32Addi(Rv32A1, Rv32Zero, if op == OpRetErr { 1 } else { 0 })
+            rv32EmitEpilogue()
+            return
+        }
+        OpErrFlag => {
+            rv32StoreInst(id, Rv32A1)
+            return
+        }
+        OpTrap => {
+            rv32W(Rv32Ebreak)
+            return
+        }
+        _ => { return }
+    }
+}
+
+fn rv32AssignSlots(blockStart: BlockId, blockEnd: BlockId, regParams: i64) -> i64 {
+    mut curOff: i64 = 8 + regParams * 4
+    for blockId of blockStart..blockEnd {
+        mut id: InstId = blockHead(blockId)
+        while id != 0 {
+            let op: i64 = instOp(id)
+            if op == OpAlloca {
+                curOff += 4
+                mcSetSlotOff(id, curOff)
+                mut sz: i64 = (instImm(id) + 7) & (-8)
+                if sz < 8 { sz = 8 }
+                curOff += sz
+            } else if not isTermOp(op) and op != OpStore64 and op != OpStore32 and
+                      op != OpStore8 and op != OpWipe and op != OpNop {
+                curOff += 4
+                mcSetSlotOff(id, curOff)
+            } else {
+                mcSetSlotOff(id, 0)
+            }
+            id = instNext(id)
+        }
+    }
+    return (curOff + 15) & (-16)
+}
+
+fn rv32CompileFn(fnId: FnId) {
+    let blockStart: BlockId = irFnBlockStart(fnId)
+    let blockEnd: BlockId = blockStart + irFnBlockCount(fnId)
+    let paramCount: i64 = irFnParamCount(fnId)
+    let regParams: i64 = if paramCount > 8 { 8 } else { paramCount }
+    let frameSize: i64 = rv32AssignSlots(blockStart, blockEnd, regParams)
+
+    mcSetFnOff(fnId, mcLen)
+    mcFnPatchReset()
+    if frameSize < 2048 {
+        rv32Addi(Rv32Sp, Rv32Sp, -frameSize)
+        rv32Addi(Rv32T4, Rv32Sp, frameSize)
+    } else {
+        rv32Li(Rv32T6, frameSize)
+        rv32R(0x20, Rv32T6, Rv32Sp, 0, Rv32Sp, Rv32OpReg)
+        rv32R(0x00, Rv32T6, Rv32Sp, 0, Rv32T4, Rv32OpReg)
+    }
+    rv32Sw(Rv32Ra, Rv32T4, -4)
+    rv32Sw(Rv32Fp, Rv32T4, -8)
+    rv32Addi(Rv32Fp, Rv32T4, 0)
+    for pi of 0..regParams { rv32StoreFp(-(8 + (pi + 1) * 4), Rv32A0 + pi) }
+
+    for blockId of blockStart..blockEnd {
+        mcSetBlkOff(blockId, mcLen)
+        mut id: InstId = blockHead(blockId)
+        while id != 0 {
+            rv32EmitInst(id)
+            id = instNext(id)
+        }
+    }
+
+    for patchIdx of 0..mcJumpCount() {
+        let patch: McJumpPatch = mcJumpAt(patchIdx)
+        let tgtOff: i64 = mcBlkOffAt(patch.target)
+        mcPatch4(patch.off, rv32JEnc(tgtOff - patch.off, Rv32Zero))
+    }
+}
+
+share fn compileRv32Module() -> bool {
+    mcReset()
+    mcFnPatchReset()
+    if irEntryFn < 0 { return false }
+    rv32EmitStart(irEntryFn)
+    for fnId of 0..irFnCount { rv32CompileFn(fnId) }
+    return true
+}

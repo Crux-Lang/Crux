@@ -1,0 +1,241 @@
+// Incremental query database storage (Salsa-style early-cutoff revision tracking).
+//
+// Each registered file stores source metadata, cached lex/parse/skeleton results,
+// and 32-byte BLAKE3 digests in growable parallel arrays.
+
+summon parse/module
+
+share fn hashSource(src: Ptr, len: ByteLen, out32: Ptr) -> i64 {
+    return blake3_domain("crux.src.v1", src, len, out32)
+}
+
+share fn hashFullCst(tree: Ptr, out32: Ptr) {
+    hashCstNode(tree, 1, false, out32)
+}
+
+share fn hashDeclSkeleton(tree: Ptr, out32: Ptr) {
+    hashCstNode(tree, 1, true, out32)
+}
+
+// Compare two 32-byte BLAKE3 digests for equality
+share fn digestsEqual(a32: Ptr, b32: Ptr) -> bool {
+    return mem_eq(a32, b32, 32)
+}
+
+share const QueryKindLex: i64   = 1
+share const QueryKindParse: i64 = 2
+share const QueryKindSkel: i64  = 3
+share const QueryKindDep: i64   = 4
+
+const InitQueryFileCap: i64  = 256
+const InitQueryDepthCap: i64 = 64
+
+mut qPresent: Ptr  = 0
+mut qName: Ptr     = 0
+mut qSrc: Ptr      = 0
+mut qLen: Ptr      = 0
+mut qInterp: Ptr   = 0
+mut qSrcChg: Ptr   = 0
+mut qSrcHash: Ptr  = 0
+mut qLexToks: Ptr  = 0
+mut qLexVer: Ptr   = 0
+mut qLexChg: Ptr   = 0
+mut qTree: Ptr     = 0
+mut qParseVer: Ptr = 0
+mut qParseChg: Ptr = 0
+mut qCstHash: Ptr  = 0
+mut qSkelVer: Ptr  = 0
+mut qSkelChg: Ptr  = 0
+mut qSkelHash: Ptr = 0
+mut qDepVer: Ptr   = 0
+mut qDepChg: Ptr   = 0
+mut qDepVal: Ptr   = 0
+mut qDepTgt: Ptr   = 0
+mut qFileCap: i64  = 0
+
+share mut queryRev: i64         = 0
+share mut queryFiles: i64       = 0
+share mut statLexRuns: i64      = 0
+share mut statParseRuns: i64    = 0
+share mut statSkelRuns: i64     = 0
+share mut statDepRuns: i64      = 0
+share mut statEarlyCutoffs: i64 = 0
+
+mut stackKind: Ptr = 0
+mut stackFile: Ptr = 0
+mut stackCap: i64  = 0
+mut stackTop: i64  = 0
+
+fn growQueryCol(oldBuf: Ptr, oldCap: i64, nextCap: i64, elemBytes: i64) -> Ptr {
+    let nextBuf: Ptr = mem_alloc(nextCap * elemBytes)
+    mem_zero(nextBuf, nextCap * elemBytes)
+    if oldBuf != 0 and oldCap > 0 { mem_copy(nextBuf, oldBuf, oldCap * elemBytes) }
+    return nextBuf
+}
+
+share fn ensureQueryFileCap(needed: i64) {
+    if qPresent != 0 and needed < qFileCap { return }
+    mut nextCap: i64 = if qFileCap > 0 { qFileCap } else { InitQueryFileCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    let oldCap: i64 = qFileCap
+    qPresent  = growQueryCol(qPresent, oldCap, nextCap, 8)
+    qName     = growQueryCol(qName, oldCap, nextCap, 8)
+    qSrc      = growQueryCol(qSrc, oldCap, nextCap, 8)
+    qLen      = growQueryCol(qLen, oldCap, nextCap, 8)
+    qInterp   = growQueryCol(qInterp, oldCap, nextCap, 8)
+    qSrcChg   = growQueryCol(qSrcChg, oldCap, nextCap, 8)
+    qSrcHash  = growQueryCol(qSrcHash, oldCap, nextCap, 32)
+    qLexToks  = growQueryCol(qLexToks, oldCap, nextCap, 8)
+    qLexVer   = growQueryCol(qLexVer, oldCap, nextCap, 8)
+    qLexChg   = growQueryCol(qLexChg, oldCap, nextCap, 8)
+    qTree     = growQueryCol(qTree, oldCap, nextCap, 8)
+    qParseVer = growQueryCol(qParseVer, oldCap, nextCap, 8)
+    qParseChg = growQueryCol(qParseChg, oldCap, nextCap, 8)
+    qCstHash  = growQueryCol(qCstHash, oldCap, nextCap, 32)
+    qSkelVer  = growQueryCol(qSkelVer, oldCap, nextCap, 8)
+    qSkelChg  = growQueryCol(qSkelChg, oldCap, nextCap, 8)
+    qSkelHash = growQueryCol(qSkelHash, oldCap, nextCap, 32)
+    qDepVer   = growQueryCol(qDepVer, oldCap, nextCap, 8)
+    qDepChg   = growQueryCol(qDepChg, oldCap, nextCap, 8)
+    qDepVal   = growQueryCol(qDepVal, oldCap, nextCap, 8)
+    qDepTgt   = growQueryCol(qDepTgt, oldCap, nextCap, 8)
+    qFileCap  = nextCap
+}
+
+fn ensureQueryStackCap(needed: i64) {
+    if stackKind != 0 and needed < stackCap { return }
+    mut nextCap: i64 = if stackCap > 0 { stackCap } else { InitQueryDepthCap }
+    while nextCap <= needed { nextCap = nextCap * 2 }
+    stackKind = growQueryCol(stackKind, stackTop, nextCap, 8)
+    stackFile = growQueryCol(stackFile, stackTop, nextCap, 8)
+    stackCap  = nextCap
+}
+
+share fn queryHasFile(id: FileId) -> bool {
+    if id < 0 or id >= qFileCap or qPresent == 0 { return false }
+    return get64(qPresent + id * 8) != 0
+}
+
+share fn queryReset() {
+    qPresent = 0
+    qFileCap = 0
+    ensureQueryFileCap(0)
+    stackKind = 0
+    stackCap = 0
+    stackTop = 0
+    ensureQueryStackCap(0)
+    queryRev = 1
+    queryFiles = 0
+    statLexRuns = 0
+    statParseRuns = 0
+    statSkelRuns = 0
+    statDepRuns = 0
+    statEarlyCutoffs = 0
+}
+
+share fn queryPush(kind: i64, id: FileId) -> bool {
+    for i of 0..stackTop {
+        if get64(stackKind + i * 8) == kind and get64(stackFile + i * 8) == id {
+            emitDiag("E-CE7-001", DiagExitSema, packSpan(id, 0, 1), "cyclic query dependency detected", 0, 0, 0)
+            return false
+        }
+    }
+    ensureQueryStackCap(stackTop)
+    set64(stackKind + stackTop * 8, kind)
+    set64(stackFile + stackTop * 8, id)
+    stackTop += 1
+    return true
+}
+
+share fn queryPop() {
+    if stackTop > 0 { stackTop -= 1 }
+}
+
+share fn querySetFile(id: FileId, name: Ptr, src: Ptr, len: ByteLen, interp: bool) -> bool {
+    if id < 0 { return false }
+    if qPresent == 0 { queryReset() }
+    ensureQueryFileCap(id)
+
+    let digest: Ptr = mem_alloc(32)
+    hashSource(src, len, digest)
+
+    let exists: bool = get64(qPresent + id * 8) != 0
+    if exists and digestsEqual(qSrcHash + id * 32, digest) {
+        return false
+    }
+
+    queryRev += 1
+    if not exists {
+        set64(qPresent + id * 8, 1)
+        if id + 1 > queryFiles { queryFiles = id + 1 }
+    }
+    set64(qName + id * 8, name)
+    set64(qSrc + id * 8, src)
+    set64(qLen + id * 8, len)
+    set64(qInterp + id * 8, if interp { 1 } else { 0 })
+    set64(qSrcChg + id * 8, queryRev)
+    mem_copy(qSrcHash + id * 32, digest, 32)
+    registerDiagFile(id, name, src, len)
+    return true
+}
+
+// Per-file query slot readers and writers
+share fn qFileSrc(id: FileId) -> Ptr          { return get64(qSrc + id * 8) }
+share fn qFileLen(id: FileId) -> ByteLen      { return get64(qLen + id * 8) }
+share fn qFileInterp(id: FileId) -> bool      { return get64(qInterp + id * 8) != 0 }
+share fn qFileSrcChg(id: FileId) -> i64       { return get64(qSrcChg + id * 8) }
+share fn qFileLexToks(id: FileId) -> Ptr      { return get64(qLexToks + id * 8) }
+share fn qFileLexVer(id: FileId) -> i64       { return get64(qLexVer + id * 8) }
+share fn qFileLexChg(id: FileId) -> i64       { return get64(qLexChg + id * 8) }
+share fn qFileTree(id: FileId) -> Ptr         { return get64(qTree + id * 8) }
+share fn qFileParseVer(id: FileId) -> i64     { return get64(qParseVer + id * 8) }
+share fn qFileParseChg(id: FileId) -> i64     { return get64(qParseChg + id * 8) }
+share fn qFileCstHash(id: FileId) -> Ptr      { return qCstHash + id * 32 }
+share fn qFileSkelVer(id: FileId) -> i64      { return get64(qSkelVer + id * 8) }
+share fn qFileSkelChg(id: FileId) -> i64      { return get64(qSkelChg + id * 8) }
+share fn qFileDepVer(id: FileId) -> i64       { return get64(qDepVer + id * 8) }
+share fn qFileDepVal(id: FileId) -> i64       { return get64(qDepVal + id * 8) }
+share fn qFileDepTgt(id: FileId) -> FileId    { return get64(qDepTgt + id * 8) }
+
+share fn setQFileLex(id: FileId, toks: Ptr, chg: i64) {
+    set64(qLexToks + id * 8, toks)
+    set64(qLexChg + id * 8, chg)
+}
+share fn setQFileLexVer(id: FileId, ver: i64) {
+    set64(qLexVer + id * 8, ver)
+}
+
+share fn setQFileTree(id: FileId, tree: Ptr) {
+    set64(qTree + id * 8, tree)
+}
+
+share fn setQFileParseChg(id: FileId, chg: i64) {
+    set64(qParseChg + id * 8, chg)
+}
+
+share fn setQFileParseVer(id: FileId, ver: i64) {
+    set64(qParseVer + id * 8, ver)
+}
+
+share fn setQFileSkelChg(id: FileId, chg: i64) {
+    set64(qSkelChg + id * 8, chg)
+}
+
+share fn setQFileSkelVer(id: FileId, ver: i64) {
+    set64(qSkelVer + id * 8, ver)
+}
+
+share fn setQFileDepVer(id: FileId, ver: i64) {
+    set64(qDepVer + id * 8, ver)
+}
+
+share fn setQFileDep(id: FileId, val: i64, tgt: FileId, chg: i64) {
+    set64(qDepVal + id * 8, val)
+    set64(qDepTgt + id * 8, tgt)
+    set64(qDepChg + id * 8, chg)
+}
+
+// Accessors for cached file hashes and presence
+share fn fileSrcHash(id: FileId) -> Ptr  { return qSrcHash + id * 32 }
+share fn fileSkelHash(id: FileId) -> Ptr { return qSkelHash + id * 32 }
+share fn filePresent(id: FileId) -> bool { return queryHasFile(id) }

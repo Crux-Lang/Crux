@@ -1,0 +1,107 @@
+summon {
+    bootstrap/core/bytes
+    rt/os/csl
+    rt/os/linux
+}
+
+const MpOffWorkers: i64 = 0
+const MpOffGo:      i64 = 8
+const MpOffBase:    i64 = 24
+const MpOffMapSize: i64 = 32
+const MpHdrSize:    i64 = 64
+const MpSlotSize:   i64 = 32
+const MpSlotPid:    i64 = 0
+const MpSlotPidfd:  i64 = 8
+const MpSlotRes:    i64 = 16
+const MpSlotDone:   i64 = 24
+
+share alias MultiCorePool = i64
+
+share fn mcPoolNew(numWorkers: i64) -> MultiCorePool {
+    if numWorkers <= 0 or numWorkers > 64 {
+        return 0
+    }
+    let need: ByteLen = MpHdrSize + numWorkers * MpSlotSize
+    let size: ByteLen = (need + 4095) & -4096
+    let shm: Ptr = rtMmapSharedRw(size)
+    if shm == 0 {
+        return 0
+    }
+    mem_zero(shm, size)
+    set64(shm + MpOffWorkers, numWorkers)
+    set64(shm + MpOffMapSize, size)
+    return shm
+}
+
+// Run `workerFn(workerIdx, argPerWorker)` across `numWorkers` real Linux clone3 workers
+// synchronized via a shared-memory futex barrier, returning the sum of worker results.
+share fn mcPoolRunParallel(pool: MultiCorePool, workerFn: fn(i64, i64) -> i64, argPerWorker: i64) -> i64 {
+    if pool == 0 {
+        return -1
+    }
+    let numWorkers: i64 = get64(pool + MpOffWorkers)
+    set64(pool + MpOffBase, argPerWorker)
+    set32(pool + MpOffGo, 0)
+
+    let cloneArgs: Ptr = mem_alloc(Clone3ArgsBytes)
+    let pidfdOut: Ptr = mem_alloc(8)
+
+    for wi of 0..numWorkers {
+        let slot: Ptr = pool + MpHdrSize + wi * MpSlotSize
+        set64(slot + MpSlotDone, 0)
+        set64(slot + MpSlotRes, 0)
+        set64(pidfdOut, -1)
+        mem_zero(cloneArgs, Clone3ArgsBytes)
+
+        set64(cloneArgs + Clone3OffFlags, Clone3FlagPidfd)
+        set64(cloneArgs + Clone3OffPidfd, pidfdOut)
+        set64(cloneArgs + Clone3OffExitSig, Clone3Sigchld)
+
+        let pid: i64 = rtClone3Raw(cloneArgs)
+        if pid == 0 {
+            while get32(pool + MpOffGo) == 0 {
+                rtFutexWaitShared(pool + MpOffGo, 0, 50000000)
+            }
+            let res: i64 = workerFn(wi, get64(pool + MpOffBase))
+            set64(slot + MpSlotRes, res)
+            set64(slot + MpSlotDone, rtGetpid())
+            cslExit(0)
+        }
+        if pid < 0 {
+            return pid
+        }
+        set64(slot + MpSlotPid, pid)
+        set64(slot + MpSlotPidfd, get32(pidfdOut))
+    }
+
+    set32(pool + MpOffGo, 1)
+    rtFutexWakeShared(pool + MpOffGo, numWorkers)
+
+    mut total: i64 = 0
+    for wi of 0..numWorkers {
+        let slot: Ptr = pool + MpHdrSize + wi * MpSlotSize
+        let pid: i64 = get64(slot + MpSlotPid)
+        let pidfd: FileCap = get64(slot + MpSlotPidfd)
+        rtWaitPid(pid)
+        if pidfd >= 0 {
+            cslClose(pidfd)
+        }
+        total += get64(slot + MpSlotRes)
+    }
+    return total
+}
+
+share fn mcPoolWorkerPid(pool: MultiCorePool, idx: i64) -> i64 {
+    return get64(pool + MpHdrSize + idx * MpSlotSize + MpSlotDone)
+}
+
+share fn mcPoolWorkerResult(pool: MultiCorePool, idx: i64) -> i64 {
+    return get64(pool + MpHdrSize + idx * MpSlotSize + MpSlotRes)
+}
+
+share fn mcPoolFree(pool: MultiCorePool) -> i64 {
+    if pool == 0 {
+        return OsOk
+    }
+    return cslMemFree(pool, get64(pool + MpOffMapSize))
+}

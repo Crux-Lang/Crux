@@ -1,0 +1,111 @@
+summon ./alu
+
+share const F64SignBitMask: i64 = -9223372036854775807 - 1
+share const X64SseAddsd: i64    = 0x58
+share const X64SseMulsd: i64    = 0x59
+share const X64SseSubsd: i64    = 0x5C
+share const X64SseDivsd: i64    = 0x5E
+
+share fn x64MovqXmmR(xmm: i64, gpr: RegId) {
+    mcEmit1(0x66)
+    x64Rex(1, xmm, 0, gpr)
+    mcEmit1(0x0F)
+    mcEmit1(0x6E)
+    x64Modrm(3, xmm, gpr)
+}
+
+share fn x64MovqRXmm(gpr: RegId, xmm: i64) {
+    mcEmit1(0x66)
+    x64Rex(1, xmm, 0, gpr)
+    mcEmit1(0x0F)
+    mcEmit1(0x7E)
+    x64Modrm(3, xmm, gpr)
+}
+
+share fn x64SdOp(op: i64, dstXmm: i64, srcXmm: i64) {
+    mcEmit1(0xF2)
+    if dstXmm >= 8 or srcXmm >= 8 {
+        x64Rex(0, dstXmm, 0, srcXmm)
+    }
+    mcEmit1(0x0F)
+    mcEmit1(op)
+    x64Modrm(3, dstXmm, srcXmm)
+}
+
+share fn x64Ucomisd(aXmm: i64, bXmm: i64) {
+    mcEmit1(0x66)
+    if aXmm >= 8 or bXmm >= 8 {
+        x64Rex(0, aXmm, 0, bXmm)
+    }
+    mcEmit1(0x0F)
+    mcEmit1(0x2E)
+    x64Modrm(3, aXmm, bXmm)
+}
+
+share fn x64Cvtsi2sd(dstXmm: i64, srcGpr: RegId) {
+    mcEmit1(0xF2)
+    x64Rex(1, dstXmm, 0, srcGpr)
+    mcEmit1(0x0F)
+    mcEmit1(0x2A)
+    x64Modrm(3, dstXmm, srcGpr)
+}
+
+share fn x64Cvttsd2si(dstGpr: RegId, srcXmm: i64) {
+    mcEmit1(0xF2)
+    x64Rex(1, dstGpr, 0, srcXmm)
+    mcEmit1(0x0F)
+    mcEmit1(0x2C)
+    x64Modrm(3, dstGpr, srcXmm)
+}
+
+share fn x64Movapd(dstXmm: i64, srcXmm: i64) {
+    if dstXmm == srcXmm {
+        return
+    }
+    mcEmit1(0x66)
+    if dstXmm >= 8 or srcXmm >= 8 {
+        x64Rex(0, dstXmm, 0, srcXmm)
+    }
+    mcEmit1(0x0F)
+    mcEmit1(0x28)
+    x64Modrm(3, dstXmm, srcXmm)
+}
+
+share fn x64TestRi32(reg: RegId, imm32: i64) {
+    x64Rex(1, 0, 0, reg)
+    mcEmit1(0xF7)
+    x64Modrm(3, 0, reg)
+    mcEmit4(imm32)
+}
+
+share fn x64LeaDisp(dst: RegId, base: RegId, disp: i64) {
+    x64Rex(1, dst, 0, base)
+    mcEmit1(0x8D)
+    if disp >= -128 and disp <= 127 {
+        x64Modrm(1, dst, base)
+        mcEmit1(disp & 255)
+        return
+    }
+    x64Modrm(2, dst, base)
+    mcEmit4(disp)
+}
+
+share fn x64LeaMulAdd(dst: RegId, base: RegId, scaleLog2: i64, disp: i64) {
+    x64Rex(1, dst, base, base)
+    mcEmit1(0x8D)
+    let sib: i64 = ((scaleLog2 & 3) << 6) | ((base & 7) << 3) | (base & 7)
+    if disp == 0 and (base & 7) != 5 {
+        x64Modrm(0, dst, 4)
+        mcEmit1(sib)
+        return
+    }
+    if disp >= -128 and disp <= 127 {
+        x64Modrm(1, dst, 4)
+        mcEmit1(sib)
+        mcEmit1(disp & 255)
+        return
+    }
+    x64Modrm(2, dst, 4)
+    mcEmit1(sib)
+    mcEmit4(disp)
+}

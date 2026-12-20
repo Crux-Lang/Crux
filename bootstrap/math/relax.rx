@@ -1,0 +1,189 @@
+summon core/bytes
+
+// Branch instruction kinds
+share enum JumpKind {
+    None,
+    X64Jcc,
+    Rv64Btype,
+    Rv64Jal,
+    Arm64Tbz,
+    Arm64Bcond,
+    Arm64Bl,
+    X64Jmp,
+}
+
+// Branch reach encoding levels
+share enum JumpSpan {
+    Short,
+    Long,
+    Far,
+}
+
+// Relaxation solver status codes
+share const RelaxOk: i64       = 0
+share const RelaxOverflow: i64 = -1
+
+const JumpRecordBytes: i64 = 32
+
+share fn abs64(val: i64) -> i64 {
+    let min64: i64 = -9223372036854775807 - 1
+    if val == min64 { return 9223372036854775807 }
+    if val < 0 { return -val }
+    return val
+}
+
+share fn branchLimit(kind: i64, span: i64) -> i64 {
+    if span == JumpSpan.Far { return 2147483647 }
+    when kind {
+        JumpKind.X64Jcc | JumpKind.X64Jmp => {
+            if span == JumpSpan.Short { return 127 }
+            return 2147483647
+        }
+        JumpKind.Rv64Btype => {
+            if span == JumpSpan.Short { return 4094 }
+            return 1048574
+        }
+        JumpKind.Rv64Jal => {
+            if span == JumpSpan.Short { return 1048574 }
+            return 2147483647
+        }
+        JumpKind.Arm64Tbz => {
+            if span == JumpSpan.Short { return 32764 }
+            return 134217724
+        }
+        JumpKind.Arm64Bcond => {
+            if span == JumpSpan.Short { return 1048572 }
+            return 134217724
+        }
+        JumpKind.Arm64Bl => {
+            if span == JumpSpan.Short { return 134217724 }
+            return 2147483647
+        }
+        _ => { return 2147483647 }
+    }
+}
+
+share fn branchBytes(kind: i64, span: i64) -> i64 {
+    when kind {
+        JumpKind.X64Jcc => {
+            if span == JumpSpan.Short { return 2 }
+            return 6
+        }
+        JumpKind.X64Jmp => {
+            if span == JumpSpan.Short { return 2 }
+            return 5
+        }
+        JumpKind.Rv64Btype => {
+            if span == JumpSpan.Short { return 4 }
+            if span == JumpSpan.Long  { return 8 }
+            return 12
+        }
+        JumpKind.Rv64Jal => {
+            if span == JumpSpan.Short { return 4 }
+            return 8
+        }
+        JumpKind.Arm64Tbz | JumpKind.Arm64Bcond => {
+            if span == JumpSpan.Short { return 4 }
+            if span == JumpSpan.Long  { return 8 }
+            return 16
+        }
+        JumpKind.Arm64Bl => {
+            if span == JumpSpan.Short { return 4 }
+            return 16
+        }
+        _ => { return 16 }
+    }
+}
+
+// Sum encoded branch bytes owned by each block
+fn sumBlockExtra(branches: Ptr, count: i64, blocks: i64, extra: Ptr) -> bool {
+    mem_zero(extra, blocks * 8)
+    for j of 0..count {
+        let rec: Ptr = branches + j * JumpRecordBytes
+        let src: i64 = get64(rec + 16)
+        let dst: i64 = get64(rec + 24)
+        if src < 0 or src >= blocks or dst < 0 or dst >= blocks { return false }
+        let add: i64 = branchBytes(get64(rec + 0), get64(rec + 8))
+        set64(extra + src * 8, get64(extra + src * 8) + add)
+    }
+    return true
+}
+
+fn layoutBlocks(lens: Ptr, extra: Ptr, blocks: i64, offs: Ptr, ends: Ptr) -> i64 {
+    mut cur: i64 = 0
+    for i of 0..blocks {
+        set64(offs + i * 8, cur)
+        cur += get64(lens + i * 8) + get64(extra + i * 8)
+        set64(ends + i * 8, cur)
+    }
+    return cur
+}
+
+fn branchOutOfRange(kind: i64, span: i64, disp: i64) -> bool {
+    if (kind == JumpKind.X64Jcc or kind == JumpKind.X64Jmp) and span == JumpSpan.Short {
+        return disp < -128 or disp > 127
+    }
+    return abs64(disp) > branchLimit(kind, span)
+}
+
+// Widen any out-of-range branches (0=fixed, 1=grew, -1=overflow)
+fn widenBranches(branches: Ptr, count: i64, offs: Ptr, ends: Ptr) -> i64 {
+    mut grew: bool = false
+    for j of 0..count {
+        let rec: Ptr = branches + j * JumpRecordBytes
+        let kind: i64 = get64(rec + 0)
+        let span: i64 = get64(rec + 8)
+        let src: i64 = get64(rec + 16)
+        let dst: i64 = get64(rec + 24)
+        let disp: i64 = get64(offs + dst * 8) - get64(ends + src * 8)
+        if branchOutOfRange(kind, span, disp) {
+            if span >= JumpSpan.Far { return -1 }
+            set64(rec + 8, span + 1)
+            grew = true
+        }
+    }
+    return if grew { 1 } else { 0 }
+}
+
+// Force all branches to far encoding level
+fn escalateAllFar(branches: Ptr, count: i64) -> i64 {
+    for j of 0..count {
+        let rec: Ptr = branches + j * JumpRecordBytes
+        if get64(rec + 8) < JumpSpan.Far {
+            set64(rec + 8, JumpSpan.Far)
+        }
+    }
+    return 0
+}
+
+share fn solveBranches(
+    lens: Ptr,
+    blocks: i64,
+    branches: Ptr,
+    count: i64,
+    offs: Ptr,
+    escalateAt: i64,
+    escalatedOut: Ptr
+) -> i64 {
+    if escalatedOut != 0 { set64(escalatedOut, 0) }
+    if blocks <= 0 { return RelaxOverflow }
+    let ends: Ptr = mem_alloc(blocks * 8)
+    let extra: Ptr = mem_alloc(blocks * 8)
+    let limit: i64 = if escalateAt > 0 { escalateAt + 2 } else { count + 3 }
+
+    for round of 0..limit {
+        let step: i64 = round + 1
+        if not sumBlockExtra(branches, count, blocks, extra) { return RelaxOverflow }
+        layoutBlocks(lens, extra, blocks, offs, ends)
+
+        let state: i64 = widenBranches(branches, count, offs, ends)
+        if state < 0 { return RelaxOverflow }
+        if state == 0 { return step }
+
+        if escalateAt > 0 and step == escalateAt {
+            if escalatedOut != 0 { set64(escalatedOut, 1) }
+            escalateAllFar(branches, count)
+        }
+    }
+    return RelaxOverflow
+}

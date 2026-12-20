@@ -1,0 +1,135 @@
+summon ./abi
+summon ./regalloc
+
+share fn relEnsureReg(ref: SsaRef, fallbackReg: RegId) -> RegId {
+    let reg: RegId = relRefReg(ref)
+    if reg >= 0 {
+        return reg
+    }
+    relLoadRef(fallbackReg, ref)
+    return fallbackReg
+}
+
+share fn relCommitSpilled(id: InstId, homeReg: RegId, dst: RegId) {
+    if homeReg < 0 {
+        relStoreInst(id, dst)
+    }
+}
+
+share fn relEmitMemOp(id: InstId, op: i64, a: SsaRef, b: SsaRef, imm: i64, homeReg: RegId, dst: RegId) -> bool {
+    when op {
+        OpNop | OpIConst => {
+            return true
+        }
+        OpFConst => {
+            if relRefXmm(makeInstRef(id)) >= 2 {
+                return true
+            }
+            x64MovRi64(X64Rax, imm)
+            relStoreInst(id, X64Rax)
+            return true
+        }
+        OpSConst => {
+            mcAddRel(McRelRodata, x64LeaRip(dst), imm)
+            relCommitSpilled(id, homeReg, dst)
+            return true
+        }
+        OpGAddr => {
+            mcAddRel(McRelData, x64LeaRip(dst), imm)
+            relCommitSpilled(id, homeReg, dst)
+            return true
+        }
+        OpFAddr => {
+            mcAddRel(McRelFaddr, x64LeaRip(dst), imm)
+            relCommitSpilled(id, homeReg, dst)
+            return true
+        }
+        OpAlloca => {
+            if get8(relSlotReg + id) != RelNoReg or get8(relSlotXmm + id) != RelNoReg {
+                return true
+            }
+            let ptrOff: i64 = get64(relSlotOff + id * 8)
+            mut size: i64 = (imm + 7) & (-8)
+            if size < 8 {
+                size = 8
+            }
+            x64LeaRbp(X64Rax, -(ptrOff + size))
+            x64Store64Rbp(-ptrOff, X64Rax)
+            return true
+        }
+        OpCopy => {
+            let xmm: i64 = relInstXmm(id)
+            if xmm >= 2 {
+                relLoadXmm(xmm, a)
+                return true
+            }
+            relLoadRef(dst, a)
+            relCommitSpilled(id, homeReg, dst)
+            return true
+        }
+        OpLoad64 => {
+            if get8(relAliasReg + id) != RelNoReg or get8(relAliasXmm + id) != RelNoReg {
+                return true
+            }
+            if refTag(a) == RefTagInst {
+                let allocaId: InstId = refIdx(a)
+                let slotReg: i64 = get8(relSlotReg + allocaId)
+                if slotReg != RelNoReg {
+                    relStoreInst(id, slotReg)
+                    return true
+                }
+                let slotXmm: i64 = get8(relSlotXmm + allocaId)
+                if slotXmm != RelNoReg {
+                    relStoreXmm(id, slotXmm)
+                    return true
+                }
+            }
+            let base: RegId = relEnsureReg(a, X64Rcx)
+            x64Load64Mem(dst, base)
+            relCommitSpilled(id, homeReg, dst)
+            return true
+        }
+        OpStore64 => {
+            if refTag(a) == RefTagInst {
+                let allocaId: InstId = refIdx(a)
+                let slotReg: i64 = get8(relSlotReg + allocaId)
+                if slotReg != RelNoReg {
+                    relLoadRef(slotReg, b)
+                    return true
+                }
+                let slotXmm: i64 = get8(relSlotXmm + allocaId)
+                if slotXmm != RelNoReg {
+                    relLoadXmm(slotXmm, b)
+                    return true
+                }
+            }
+            let base: RegId = relEnsureReg(a, X64Rcx)
+            let val: RegId = relEnsureReg(b, X64Rax)
+            x64Store64Mem(base, val)
+            return true
+        }
+        OpLoad32 | OpLoad8 => {
+            let base: RegId = relEnsureReg(a, X64Rcx)
+            if op == OpLoad32 {
+                x64Load32Mem(dst, base)
+            } else {
+                x64Load8zMem(dst, base)
+            }
+            relCommitSpilled(id, homeReg, dst)
+            return true
+        }
+        OpStore32 | OpStore8 => {
+            let base: RegId = relEnsureReg(a, X64Rcx)
+            let val: RegId = relEnsureReg(b, X64Rax)
+            if op == OpStore32 {
+                x64Store32Mem(base, val)
+            } else {
+                x64Store8Mem(base, val)
+            }
+            return true
+        }
+        _ => {
+            return false
+        }
+    }
+}

@@ -1,0 +1,191 @@
+// bootstrap lockfile
+
+lock {
+    hash_alg        "blake3-256"
+    foreign_files   0
+    s0_strict       1
+    wx_enforced     1
+    eia_version     "1.0"
+    int_bits_max    1024
+    manifest_b3     "d30d585cf31f035dc3733935ed2eafce16f48072fa1113fe20c7846b2f7b4bab"
+}
+
+targets {
+    x86_64_linux_none {
+        word_bits     64
+        container     "elf64"
+        binary_bytes  2398528
+        wx_enforced   1
+        eia_sealed    1
+        w128_verified 1
+        selfhost_eq   1
+        blake3_256    "0fc29a11e990e736b4822ad77f274e79d0467be75c05203692c55429c88384dc"
+    }
+    aarch64_linux_none {
+        word_bits     64
+        container     "elf64"
+        binary_bytes  2400704
+        wx_enforced   1
+        eia_sealed    1
+        w128_verified 1
+        selfhost_eq   1
+        blake3_256    "882006090616bbe9345d56ad60dbdcf376c04a3405507beaa26e7a29816a50ca"
+    }
+    riscv64_linux_none {
+        word_bits     64
+        container     "elf64"
+        binary_bytes  3011680
+        wx_enforced   1
+        eia_sealed    1
+        w128_verified 1
+        selfhost_eq   1
+        blake3_256    "0b16aef215428ac7982a6dd7efc6723dc64f0ce944b1d668b59ffd5773d90b80"
+    }
+    aarch64_android_none {
+        word_bits     64
+        container     "elf64-16k"
+        binary_bytes  2400704
+        wx_enforced   1
+        eia_sealed    1
+        w128_verified 1
+        blake3_256    "c8062ddd11f9681730b6ae1e6d70c06bad5525c3282aa5638e0b2d3c3e88059a"
+    }
+    aarch64_macos_none {
+        word_bits     64
+        container     "macho64"
+        binary_bytes  1469864
+        wx_enforced   1
+        eia_sealed    1
+        codesig_s256  1
+        blake3_256    "045b5dd7add0c3ea5d4c9207af6c5054b61c849d068ca9c1daee6e6bd192b9c2"
+    }
+    x86_64_windows_none {
+        word_bits     64
+        container     "pe32+"
+        binary_bytes  1447936
+        wx_enforced   1
+        eia_sealed    1
+        pdata_unwind  1
+        blake3_256    "72cebeeda8cd6cf691f94f480510529a8333914968b0e9778425833d6c0f212c"
+    }
+    aarch64_windows_none {
+        word_bits     64
+        container     "pe32+-arm64"
+        binary_bytes  1428480
+        wx_enforced   1
+        eia_sealed    1
+        pdata_unwind  1
+        blake3_256    "68dbf8da21d7ba68135fe8eefc36a4c15a19aab710926ad5344f975041bc460f"
+    }
+    x86_64_openbsd_none {
+        word_bits     64
+        container     "elf64-openbsd"
+        binary_bytes  2398880
+        wx_enforced   1
+        eia_sealed    1
+        w128_verified 1
+        pinsyscalls   1
+        blake3_256    "769bfd673f87c49c266be5ff2fd5ee919840d9de1e400b1a7046909e1dda6340"
+    }
+    x86_64_freebsd_none {
+        word_bits     64
+        container     "elf64-freebsd"
+        binary_bytes  2398752
+        wx_enforced   1
+        eia_sealed    1
+        w128_verified 1
+        blake3_256    "158b1331a058ba212eebb5b0ce86a9734a8b97ed2d99783413bc8728859244fb"
+    }
+    wasm32_wasi_none {
+        word_bits     32
+        container     "wasm"
+        eia_sealed    1
+        wasi_preview1 1
+        int_bits_max  1024
+    }
+    c99_posix_none {
+        word_bits     64
+        container     "c99"
+        wheeler_ddc   1
+    }
+    i386_linux_none {
+        word_bits     32
+        container     "elf32"
+        binary_bytes  2524212
+        wx_enforced   1
+        eia_sealed    1
+        w128_verified 1
+        blake3_256    "4619d7e91e1eef448c17082bf9088aa5eb5590cd571176fe39c38dc8f47e87b5"
+    }
+    i386_windows_none {
+        word_bits     32
+        container     "pe32"
+        binary_bytes  2540544
+        wx_enforced   1
+        eia_sealed    1
+        blake3_256    "df2fa5d13dda663459f19c44897cebc2751e8e7a3cdae8e32d8805c7a4efda48"
+    }
+    armv7_linux_none {
+        word_bits     32
+        container     "elf32"
+        binary_bytes  2175284
+        wx_enforced   1
+        eia_sealed    1
+        w128_verified 1
+        blake3_256    "1d01e69987977929f62f43f8310cf84c89834277fc97809c53f363fd060b6f24"
+    }
+    riscv32_linux_none {
+        word_bits     32
+        container     "elf32"
+        binary_bytes  2647348
+        wx_enforced   1
+        eia_sealed    1
+        w128_verified 1
+        blake3_256    "46813b629155ddcf711f87bbb8fb0ba1f1c47c0d21dfda5231ad0c117204a60b"
+    }
+    thumbv7m_none_eabi {
+        word_bits     32
+        container     "elf32-cortexm"
+        wx_enforced   1
+        eia_sealed    1
+        w128_verified 1
+        int_bits_max  1024
+    }
+    msp430_none_elf {
+        word_bits     16
+        container     "elf32-msp430"
+        wx_enforced   1
+        eia_sealed    1
+        w128_verified 1
+        int_bits_max  1024
+    }
+    avr_none_elf {
+        word_bits     8
+        container     "elf32-avr"
+        wx_enforced   1
+        eia_sealed    1
+        w128_verified 1
+        int_bits_max  1024
+    }
+    x86_64_uefi_none {
+        word_bits     64
+        container     "pe32+-uefi"
+        eia_sealed    1
+        pdata_unwind  1
+    }
+    i386_multiboot_none {
+        word_bits     32
+        container     "elf32-multiboot1"
+        eia_sealed    1
+    }
+    aarch64_image_none {
+        word_bits     64
+        container     "arm64-linux-image"
+        eia_sealed    1
+    }
+    riscv64_opensbi_none {
+        word_bits     64
+        container     "rv64-opensbi"
+        eia_sealed    1
+    }
+}

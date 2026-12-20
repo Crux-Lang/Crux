@@ -1,0 +1,772 @@
+summon ./state
+summon core/wide
+
+// NOTE: wide integers (>64 bits) live in little-endian 8-byte stack limbs; odd widths mask on write.
+share fn isWideType(ty: TypeId) -> bool {
+    let base: TypeId = stripSecType(ty)
+    return typeKind(base) == KindInt and typeP1(base) > 64
+}
+
+share fn wideLimbsForType(ty: TypeId) -> i64 {
+    let base: TypeId = stripSecType(ty)
+    if typeKind(base) != KindInt { return 2 }
+    let bits: i64 = typeP1(base)
+    if bits <= 64 { return 1 }
+    mut limbs: i64 = (bits + 63) / 64
+    if limbs > WideLimbs { limbs = WideLimbs }
+    return limbs
+}
+
+share fn emitWideCopy(dst: SsaRef, src: SsaRef, count: i64, sec: i64) {
+    if count <= 16 {
+        for i of 0..count {
+            let limb: SsaRef = emitLoad64Typed(emitAddOffset(src, i * 8), TyI64, sec)
+            emitStore64Sec(emitAddOffset(dst, i * 8), limb, sec)
+        }
+        return
+    }
+    let idxSlot: SsaRef = emitAlloca(8)
+    emitStore64(idxSlot, emitConstI64(0))
+    let hdrBlk: BlockId = newIrBlock()
+    let bodyBlk: BlockId = newIrBlock()
+    let doneBlk: BlockId = newIrBlock()
+    emitJump(hdrBlk)
+
+    setIrBlock(hdrBlk)
+    let curIdx: SsaRef = emitLoad64(idxSlot)
+    emitBranch(emitCmp(OpSLt, curIdx, emitConstI64(count)), bodyBlk, doneBlk)
+
+    setIrBlock(bodyBlk)
+    let off: SsaRef = emitMul(curIdx, emitConstI64(8))
+    let val: SsaRef = emitLoad64Typed(emitAdd(src, off), TyI64, sec)
+    emitStore64Sec(emitAdd(dst, off), val, sec)
+    emitStore64(idxSlot, emitAddOffset(curIdx, 1))
+    emitJump(hdrBlk)
+
+    setIrBlock(doneBlk)
+}
+
+share fn isInlineAggregate(ty: TypeId) -> bool {
+    let k: i64 = typeKind(stripSecType(ty))
+    return k == KindStruct or k == KindArray
+}
+
+share fn arrayElemBytes(elemTy: TypeId) -> i64 {
+    let aggSz: i64 = sretBytesForType(elemTy)
+    return if aggSz > 0 { aggSz } else { 8 }
+}
+
+share fn arrayTotalBytes(arrTy: TypeId) -> i64 {
+    let base: TypeId = stripSecType(arrTy)
+    mut n: i64 = typeP2(base)
+    if n < 1 { n = 1 }
+    return n * arrayElemBytes(typeP1(base))
+}
+
+// Byte size of caller-allocated hidden sret buffer for aggregate/wide return types, or 0 for scalar.
+share fn sretBytesForType(ty: TypeId) -> i64 {
+    let base: TypeId = stripSecType(ty)
+    if isWideType(base) {
+        return wideLimbsForType(base) * 8
+    }
+    let k: i64 = typeKind(base)
+    if k == KindStruct {
+        let sz: i64 = (structSize(typeP1(base)) + 7) & (-8)
+        return if sz < 8 { 8 } else { sz }
+    }
+    if k == KindArray {
+        return arrayTotalBytes(base)
+    }
+    if k == KindSlice {
+        return 16
+    }
+    if k == KindOpt {
+        let innerSz: i64 = sretBytesForType(typeP1(base))
+        return if innerSz > 0 { 8 + innerSz } else { 16 }
+    }
+    if k == KindTuple {
+        let n: i64 = typeExtraLen(base)
+        return if n > 0 { n * 8 } else { 8 }
+    }
+    return 0
+}
+
+// Materialize a 16-byte {dataPtr, len} slice header when coercing a fixed array [T; N] to [T].
+share fn boxSliceIfNeeded(val: SsaRef, valTy: TypeId, targetTy: TypeId) -> SsaRef {
+    let dstBase: TypeId = stripSecType(targetTy)
+    let srcBase: TypeId = stripSecType(valTy)
+    if typeKind(dstBase) == KindSlice and typeKind(srcBase) == KindArray {
+        let hdr: SsaRef = emitAlloca(16)
+        emitStore64(hdr, val)
+        emitStore64(emitAddOffset(hdr, 8), emitConstI64(typeP2(srcBase)))
+        return hdr
+    }
+    return val
+}
+
+// Wrap a bare T value (or widen a `none` tag) into a {tag, payload} optional box when targeting T?.
+share fn boxOptIfNeeded(val: SsaRef, valTy: TypeId, targetTy: TypeId) -> SsaRef {
+    let dstBase: TypeId = stripSecType(targetTy)
+    let srcBase: TypeId = stripSecType(valTy)
+    if typeKind(dstBase) == KindOpt and typeKind(srcBase) != KindOpt {
+        let boxBytes: i64 = sretBytesForType(dstBase)
+        if srcBase == TyNoneLit {
+            if boxBytes <= 16 { return val }
+            let noneBox: SsaRef = emitAlloca(boxBytes)
+            emitStore64(noneBox, emitConstI64(0))
+            return noneBox
+        }
+        let innerTy: TypeId = typeP1(dstBase)
+        let innerSz: i64 = sretBytesForType(innerTy)
+        let box: SsaRef = emitAlloca(boxBytes)
+        emitStore64(box, emitConstI64(1))
+        if innerSz > 0 {
+            emitWideCopy(emitAddOffset(box, 8), val, innerSz / 8, secFlagsFromType(innerTy))
+        } else {
+            emitStore64(emitAddOffset(box, 8), val)
+        }
+        return box
+    }
+    return val
+}
+
+// Copy a wide, struct, array, optional, slice, or tuple return value into the caller's sret buffer.
+share fn copyToSret(sretBuf: SsaRef, val: SsaRef, valTy: TypeId, retTy: TypeId, sec: i64) -> SsaRef {
+    if isWideType(retTy) {
+        let buf: SsaRef = ensureWideBuf(val, valTy, retTy, sec)
+        emitWideCopy(sretBuf, buf, wideLimbsForType(retTy), sec)
+        return sretBuf
+    }
+    let sliced: SsaRef = boxSliceIfNeeded(val, valTy, retTy)
+    let boxed: SsaRef = boxOptIfNeeded(sliced, valTy, retTy)
+    let words: i64 = sretBytesForType(retTy) / 8
+    emitWideCopy(sretBuf, boxed, words, sec)
+    return sretBuf
+}
+
+// Mask unsigned top limb or sign-extend signed top limb for non-64-aligned widths
+share fn emitWideNorm(buf: SsaRef, ty: TypeId, sec: i64) {
+    let base: TypeId = stripSecType(ty)
+    if typeKind(base) != KindInt { return }
+    let bits: i64 = typeP1(base)
+    if bits <= 64 or (bits % 64) == 0 { return }
+    let topOff: i64 = (wideLimbsForType(base) - 1) * 8
+    let rem: i64 = bits % 64
+    let addr: SsaRef = emitAddOffset(buf, topOff)
+    let top: SsaRef = emitLoad64Typed(addr, TyI64, sec)
+    if typeP2(base) == 0 {
+        let mask: i64 = (1 << rem) - 1
+        emitStore64Sec(addr, emitBinop(OpAnd, sec, TyI64, top, emitConstI64(mask)), sec)
+    } else {
+        let sh: SsaRef = emitConstI64(64 - rem)
+        let ext: SsaRef = emitBinop(OpAShr, sec, TyI64, emitBinop(OpShl, sec, TyI64, top, sh), sh)
+        emitStore64Sec(addr, ext, sec)
+    }
+}
+
+share fn emitWideNegate(dst: SsaRef, src: SsaRef, count: i64, sec: i64) {
+    let zero: SsaRef = emitConstI64(0)
+    mut borrow: SsaRef = zero
+    for i of 0..count {
+        let limb: SsaRef = emitLoad64Typed(emitAddOffset(src, i * 8), TyI64, sec)
+        let diffZero: SsaRef = emitBinop(OpSub, sec, TyI64, zero, limb)
+        let borrowZero: SsaRef = emitBinop(OpULt, sec, TyBool, zero, limb)
+        let diffCarry: SsaRef = emitBinop(OpSub, sec, TyI64, diffZero, borrow)
+        let borrowCarry: SsaRef = emitBinop(OpULt, sec, TyBool, diffZero, borrow)
+        emitStore64Sec(emitAddOffset(dst, i * 8), diffCarry, sec)
+        borrow = emitBinop(OpOr, sec, TyI64, borrowZero, borrowCarry)
+    }
+}
+
+// Branch-free constant-time `<` over `count` limbs (unsigned or two's-complement signed)
+share fn emitWideLt(sec: i64, lhsPtr: SsaRef, rhsPtr: SsaRef, count: i64, isSigned: bool) -> SsaRef {
+    mut lt: SsaRef = emitConstI64(0)
+    for i of 0..count {
+        let a: SsaRef = emitLoad64Typed(emitAddOffset(lhsPtr, i * 8), TyI64, sec)
+        let b: SsaRef = emitLoad64Typed(emitAddOffset(rhsPtr, i * 8), TyI64, sec)
+        let cmpOp: i64 = if isSigned and i == count - 1 { OpSLt } else { OpULt }
+        let isLt: SsaRef = emitBinop(cmpOp, sec, TyBool, a, b)
+        let isEq: SsaRef = emitBinop(OpEq, sec, TyBool, a, b)
+        lt = emitBinop(OpOr, sec, TyBool, isLt, emitBinop(OpAnd, sec, TyBool, isEq, lt))
+    }
+    return lt
+}
+
+// Lower ordered wide comparisons (`<`, `<=`, `>`, `>=`)
+share fn lowerWideCmp(op: i64, sec: i64, lhsPtr: SsaRef, rhsPtr: SsaRef, count: i64, isSigned: bool) -> SsaRef {
+    if op == TokLt { return emitWideLt(sec, lhsPtr, rhsPtr, count, isSigned) }
+    if op == TokGt { return emitWideLt(sec, rhsPtr, lhsPtr, count, isSigned) }
+    if op == TokLe { return emitUnop(OpLNot, sec, TyBool, emitWideLt(sec, rhsPtr, lhsPtr, count, isSigned)) }
+    return emitUnop(OpLNot, sec, TyBool, emitWideLt(sec, lhsPtr, rhsPtr, count, isSigned))
+}
+
+share fn lowerWideShift(isLeft: bool, sec: i64, srcPtr: SsaRef, amtVal: SsaRef, resTy: TypeId) -> SsaRef {
+    let base: TypeId = stripSecType(resTy)
+    let bits: i64 = typeP1(base)
+    let count: i64 = wideLimbsForType(base)
+    let isSigned: bool = typeP2(base) != 0
+    let dst: SsaRef = emitAlloca(count * 8)
+    let zero: SsaRef = emitConstI64(0)
+    let signFill: SsaRef = if not isLeft and isSigned {
+        emitBinop(
+            OpAShr, sec, TyI64, emitLoad64Typed(emitAddOffset(srcPtr, (count - 1) * 8), TyI64, sec), emitConstI64(63)
+        )
+    } else {
+        zero
+    }
+
+    let words: SsaRef = emitBinop(OpLShr, sec, TyI64, amtVal, emitConstI64(6))
+    let rem: SsaRef = emitBinop(OpAnd, sec, TyI64, amtVal, emitConstI64(63))
+    let inv: SsaRef = emitBinop(OpSub, sec, TyI64, emitConstI64(64), rem)
+    let remMask: SsaRef = emitBinop(OpSub, sec, TyI64, zero, emitBinop(OpNe, sec, TyBool, rem, zero))
+    let oob: SsaRef = emitBinop(OpULe, sec, TyBool, emitConstI64(bits), amtVal)
+
+    let oobBlk: BlockId = newIrBlock()
+    let loopInitBlk: BlockId = newIrBlock()
+    let hdrBlk: BlockId = newIrBlock()
+    let bodyBlk: BlockId = newIrBlock()
+    let doneBlk: BlockId = newIrBlock()
+    emitBranch(oob, oobBlk, loopInitBlk)
+
+    setIrBlock(oobBlk)
+    for k of 0..count { emitStore64Sec(emitAddOffset(dst, k * 8), signFill, sec) }
+    emitJump(doneBlk)
+
+    setIrBlock(loopInitBlk)
+    let idxSlot: SsaRef = emitAlloca(8)
+    let loSlot: SsaRef = emitAlloca(8)
+    let hiSlot: SsaRef = emitAlloca(8)
+    emitStore64(idxSlot, zero)
+    emitJump(hdrBlk)
+
+    setIrBlock(hdrBlk)
+    let idx: SsaRef = emitLoad64(idxSlot)
+    emitBranch(emitCmp(OpSLt, idx, emitConstI64(count)), bodyBlk, doneBlk)
+
+    setIrBlock(bodyBlk)
+    emitStore64(loSlot, signFill)
+    emitStore64(hiSlot, signFill)
+    let loBlk: BlockId = newIrBlock()
+    let hiChkBlk: BlockId = newIrBlock()
+    let hiBlk: BlockId = newIrBlock()
+    let mergeBlk: BlockId = newIrBlock()
+    if isLeft {
+        emitBranch(emitCmp(OpSGe, idx, words), loBlk, hiChkBlk)
+        setIrBlock(loBlk)
+        let srcOff1: SsaRef = emitMul(emitBinop(OpSub, sec, TyI64, idx, words), emitConstI64(8))
+        emitStore64(loSlot, emitBinop(OpShl, sec, TyI64, emitLoad64Typed(emitAdd(srcPtr, srcOff1), TyI64, sec), rem))
+        emitJump(hiChkBlk)
+        setIrBlock(hiChkBlk)
+        emitBranch(emitCmp(OpSGt, idx, words), hiBlk, mergeBlk)
+        setIrBlock(hiBlk)
+        let prevIdx: SsaRef = emitBinop(OpSub, sec, TyI64, emitBinop(OpSub, sec, TyI64, idx, words), emitConstI64(1))
+        let prevVal: SsaRef = emitLoad64Typed(emitAdd(srcPtr, emitMul(prevIdx, emitConstI64(8))), TyI64, sec)
+        emitStore64(hiSlot, emitBinop(OpAnd, sec, TyI64, emitBinop(OpLShr, sec, TyI64, prevVal, inv), remMask))
+        emitJump(mergeBlk)
+    } else {
+        let si: SsaRef = emitAdd(idx, words)
+        emitBranch(emitCmp(OpSLt, si, emitConstI64(count)), loBlk, hiChkBlk)
+        setIrBlock(loBlk)
+        emitStore64(loSlot, emitLoad64Typed(emitAdd(srcPtr, emitMul(si, emitConstI64(8))), TyI64, sec))
+        emitJump(hiChkBlk)
+        setIrBlock(hiChkBlk)
+        let si1: SsaRef = emitAdd(si, emitConstI64(1))
+        emitBranch(emitCmp(OpSLt, si1, emitConstI64(count)), hiBlk, mergeBlk)
+        setIrBlock(hiBlk)
+        emitStore64(hiSlot, emitLoad64Typed(emitAdd(srcPtr, emitMul(si1, emitConstI64(8))), TyI64, sec))
+        emitJump(mergeBlk)
+    }
+    setIrBlock(mergeBlk)
+    mut combined: SsaRef = emitBinop(OpOr, sec, TyI64, emitLoad64(loSlot), emitLoad64(hiSlot))
+    if not isLeft {
+        let loSh: SsaRef = emitBinop(OpLShr, sec, TyI64, emitLoad64(loSlot), rem)
+        let hiSh: SsaRef = emitBinop(OpAnd, sec, TyI64, emitBinop(OpShl, sec, TyI64, emitLoad64(hiSlot), inv), remMask)
+        combined = emitBinop(OpOr, sec, TyI64, loSh, hiSh)
+    }
+    emitStore64Sec(emitAdd(dst, emitMul(idx, emitConstI64(8))), combined, sec)
+    emitStore64(idxSlot, emitAdd(idx, emitConstI64(1)))
+    emitJump(hdrBlk)
+
+    setIrBlock(doneBlk)
+    emitWideNorm(dst, resTy, sec)
+    return dst
+}
+
+fn emitLoadHalfLimb(buf: SsaRef, halfIdx: SsaRef, sec: i64) -> SsaRef {
+    let limbOff: SsaRef = emitMul(emitBinop(OpLShr, sec, TyI64, halfIdx, emitConstI64(1)), emitConstI64(8))
+    let limbVal: SsaRef = emitLoad64Typed(emitAdd(buf, limbOff), TyI64, sec)
+    let shiftBits: SsaRef = emitBinop(
+        OpShl, sec, TyI64, emitBinop(OpAnd, sec, TyI64, halfIdx, emitConstI64(1)), emitConstI64(5)
+    )
+    return emitBinop(OpAnd, sec, TyI64, emitBinop(OpLShr, sec, TyI64, limbVal, shiftBits), emitConstI64(4294967295))
+}
+
+// Exact 32-bit half-limb schoolbook multiply (zero 64-bit overflow, works for all widths)
+share fn lowerWideMul(sec: i64, lhsPtr: SsaRef, rhsPtr: SsaRef, resTy: TypeId) -> SsaRef {
+    let count: i64 = wideLimbsForType(resTy)
+    let n32: i64 = count * 2
+    let acc: SsaRef = emitAlloca(n32 * 8)
+    let dst: SsaRef = emitAlloca(count * 8)
+    let zero: SsaRef = emitConstI64(0)
+    let mask32: SsaRef = emitConstI64(4294967295)
+    for k of 0..n32 { emitStore64(emitAddOffset(acc, k * 8), zero) }
+
+    let iSlot: SsaRef = emitAlloca(8)
+    let jSlot: SsaRef = emitAlloca(8)
+    let cSlot: SsaRef = emitAlloca(8)
+    emitStore64(iSlot, zero)
+
+    let outerHdr: BlockId = newIrBlock()
+    let outerBody: BlockId = newIrBlock()
+    let innerHdr: BlockId = newIrBlock()
+    let innerBody: BlockId = newIrBlock()
+    let innerDone: BlockId = newIrBlock()
+    let packBlk: BlockId = newIrBlock()
+    emitJump(outerHdr)
+
+    setIrBlock(outerHdr)
+    let iv: SsaRef = emitLoad64(iSlot)
+    emitBranch(emitCmp(OpSLt, iv, emitConstI64(n32)), outerBody, packBlk)
+
+    setIrBlock(outerBody)
+    let ai: SsaRef = emitLoadHalfLimb(lhsPtr, iv, sec)
+    emitStore64(jSlot, zero)
+    emitStore64(cSlot, zero)
+    emitJump(innerHdr)
+
+    setIrBlock(innerHdr)
+    let jv: SsaRef = emitLoad64(jSlot)
+    let kIdx: SsaRef = emitAdd(iv, jv)
+    emitBranch(emitCmp(OpSLt, kIdx, emitConstI64(n32)), innerBody, innerDone)
+
+    setIrBlock(innerBody)
+    let bj: SsaRef = emitLoadHalfLimb(rhsPtr, jv, sec)
+    let accAddr: SsaRef = emitAdd(acc, emitMul(kIdx, emitConstI64(8)))
+    let prod: SsaRef = emitAdd(emitAdd(emitMul(ai, bj), emitLoad64(accAddr)), emitLoad64(cSlot))
+    emitStore64(accAddr, emitBinop(OpAnd, sec, TyI64, prod, mask32))
+    emitStore64(cSlot, emitBinop(OpLShr, sec, TyI64, prod, emitConstI64(32)))
+    emitStore64(jSlot, emitAdd(jv, emitConstI64(1)))
+    emitJump(innerHdr)
+
+    setIrBlock(innerDone)
+    emitStore64(iSlot, emitAdd(iv, emitConstI64(1)))
+    emitJump(outerHdr)
+
+    setIrBlock(packBlk)
+    for m of 0..count {
+        let lo: SsaRef = emitLoad64(emitAddOffset(acc, (m * 2) * 8))
+        let hi: SsaRef = emitLoad64(emitAddOffset(acc, (m * 2 + 1) * 8))
+        emitStore64Sec(
+            emitAddOffset(dst, m * 8),
+            emitBinop(OpOr, sec, TyI64, lo, emitBinop(OpShl, sec, TyI64, hi, emitConstI64(32))), sec
+        )
+    }
+    emitWideNorm(dst, resTy, sec)
+    return dst
+}
+
+fn emitWideUnsignedMask(buf: SsaRef, bits: i64, count: i64, sec: i64) {
+    if (bits % 64) == 0 { return }
+    let mask: i64 = (1 << (bits % 64)) - 1
+    let addr: SsaRef = emitAddOffset(buf, (count - 1) * 8)
+    let top: SsaRef = emitLoad64Typed(addr, TyI64, sec)
+    emitStore64Sec(addr, emitBinop(OpAnd, sec, TyI64, top, emitConstI64(mask)), sec)
+}
+
+// Conditionally negate `buf` in place when `cond` is non-zero
+fn emitCondWideNeg(buf: SsaRef, cond: SsaRef, bits: i64, count: i64, maskUnsigned: bool, sec: i64) {
+    let negBlk: BlockId = newIrBlock()
+    let skipBlk: BlockId = newIrBlock()
+    emitBranch(cond, negBlk, skipBlk)
+    setIrBlock(negBlk)
+    emitWideNegate(buf, buf, count, sec)
+    if maskUnsigned { emitWideUnsignedMask(buf, bits, count, sec) }
+    emitJump(skipBlk)
+    setIrBlock(skipBlk)
+}
+
+fn emitShiftRemLeft1(rem: SsaRef, inBit: SsaRef, count: i64, sec: i64) -> SsaRef {
+    let cSlot: SsaRef = emitAlloca(8)
+    let kSlot: SsaRef = emitAlloca(8)
+    emitStore64(cSlot, inBit)
+    emitStore64(kSlot, emitConstI64(0))
+    let hdr: BlockId = newIrBlock()
+    let body: BlockId = newIrBlock()
+    let done: BlockId = newIrBlock()
+    emitJump(hdr)
+
+    setIrBlock(hdr)
+    let kv: SsaRef = emitLoad64(kSlot)
+    emitBranch(emitCmp(OpSLt, kv, emitConstI64(count)), body, done)
+
+    setIrBlock(body)
+    let addr: SsaRef = emitAdd(rem, emitMul(kv, emitConstI64(8)))
+    let v: SsaRef = emitLoad64Typed(addr, TyI64, sec)
+    let nextC: SsaRef = emitBinop(OpLShr, sec, TyI64, v, emitConstI64(63))
+    let shifted: SsaRef = emitBinop(
+        OpOr, sec, TyI64, emitBinop(OpShl, sec, TyI64, v, emitConstI64(1)), emitLoad64(cSlot)
+    )
+    emitStore64Sec(addr, shifted, sec)
+    emitStore64(cSlot, nextC)
+    emitStore64(kSlot, emitAdd(kv, emitConstI64(1)))
+    emitJump(hdr)
+
+    setIrBlock(done)
+    return emitLoad64(cSlot)
+}
+
+fn emitRemLtRhs(rem: SsaRef, rhs: SsaRef, count: i64, sec: i64) -> SsaRef {
+    let kSlot: SsaRef = emitAlloca(8)
+    let ltSlot: SsaRef = emitAlloca(8)
+    emitStore64(kSlot, emitConstI64(0))
+    emitStore64(ltSlot, emitConstI64(0))
+    let hdr: BlockId = newIrBlock()
+    let body: BlockId = newIrBlock()
+    let done: BlockId = newIrBlock()
+    emitJump(hdr)
+
+    setIrBlock(hdr)
+    let kv: SsaRef = emitLoad64(kSlot)
+    emitBranch(emitCmp(OpSLt, kv, emitConstI64(count)), body, done)
+
+    setIrBlock(body)
+    let off: SsaRef = emitMul(kv, emitConstI64(8))
+    let a: SsaRef = emitLoad64Typed(emitAdd(rem, off), TyI64, sec)
+    let b: SsaRef = emitLoad64Typed(emitAdd(rhs, off), TyI64, sec)
+    let isLt: SsaRef = emitBinop(OpULt, sec, TyBool, a, b)
+    let isEq: SsaRef = emitBinop(OpEq, sec, TyBool, a, b)
+    let nextLt: SsaRef = emitBinop(OpOr, sec, TyBool, isLt, emitBinop(OpAnd, sec, TyBool, isEq, emitLoad64(ltSlot)))
+    emitStore64(ltSlot, nextLt)
+    emitStore64(kSlot, emitAdd(kv, emitConstI64(1)))
+    emitJump(hdr)
+
+    setIrBlock(done)
+    return emitLoad64(ltSlot)
+}
+
+fn emitSubRemInPlace(rem: SsaRef, rhs: SsaRef, count: i64, sec: i64) {
+    let kSlot: SsaRef = emitAlloca(8)
+    let bSlot: SsaRef = emitAlloca(8)
+    emitStore64(kSlot, emitConstI64(0))
+    emitStore64(bSlot, emitConstI64(0))
+    let hdr: BlockId = newIrBlock()
+    let body: BlockId = newIrBlock()
+    let done: BlockId = newIrBlock()
+    emitJump(hdr)
+
+    setIrBlock(hdr)
+    let kv: SsaRef = emitLoad64(kSlot)
+    emitBranch(emitCmp(OpSLt, kv, emitConstI64(count)), body, done)
+
+    setIrBlock(body)
+    let off: SsaRef = emitMul(kv, emitConstI64(8))
+    let rAddr: SsaRef = emitAdd(rem, off)
+    let a: SsaRef = emitLoad64Typed(rAddr, TyI64, sec)
+    let b: SsaRef = emitLoad64Typed(emitAdd(rhs, off), TyI64, sec)
+    let bw: SsaRef = emitLoad64(bSlot)
+    let d1: SsaRef = emitBinop(OpSub, sec, TyI64, a, b)
+    let b1: SsaRef = emitBinop(OpULt, sec, TyBool, a, b)
+    let d2: SsaRef = emitBinop(OpSub, sec, TyI64, d1, bw)
+    let b2: SsaRef = emitBinop(OpULt, sec, TyBool, d1, bw)
+    emitStore64Sec(rAddr, d2, sec)
+    emitStore64(bSlot, emitBinop(OpOr, sec, TyI64, b1, b2))
+    emitStore64(kSlot, emitAdd(kv, emitConstI64(1)))
+    emitJump(hdr)
+
+    setIrBlock(done)
+}
+
+// Lower wide `/` (`isRem == false`) and `%` (`isRem == true`) with div-by-zero trap
+share fn lowerWideDivRem(isRem: bool, sec: i64, lhsPtr: SsaRef, rhsPtr: SsaRef, resTy: TypeId) -> SsaRef {
+    let base: TypeId = stripSecType(resTy)
+    let bits: i64 = typeP1(base)
+    let count: i64 = wideLimbsForType(base)
+    let isSigned: bool = typeP2(base) != 0
+    let zero: SsaRef = emitConstI64(0)
+
+    mut rhsNz: SsaRef = zero
+    for k of 0..count {
+        rhsNz = emitBinop(OpOr, sec, TyI64, rhsNz, emitLoad64Typed(emitAddOffset(rhsPtr, k * 8), TyI64, sec))
+    }
+    let okBlk: BlockId = newIrBlock()
+    let zeroBlk: BlockId = newIrBlock()
+    emitBranch(rhsNz, okBlk, zeroBlk)
+    setIrBlock(zeroBlk)
+    emitTrap(TrapDivZero)
+
+    setIrBlock(okBlk)
+    let uLhs: SsaRef = emitAlloca(count * 8)
+    let uRhs: SsaRef = emitAlloca(count * 8)
+    let quot: SsaRef = emitAlloca(count * 8)
+    let rem: SsaRef = emitAlloca(count * 8)
+    emitWideCopy(uLhs, lhsPtr, count, sec)
+    emitWideCopy(uRhs, rhsPtr, count, sec)
+    for k of 0..count {
+        emitStore64(emitAddOffset(quot, k * 8), zero)
+        emitStore64(emitAddOffset(rem, k * 8), zero)
+    }
+
+    mut lhsNeg: SsaRef = zero
+    mut rhsNeg: SsaRef = zero
+    if isSigned {
+        lhsNeg = emitBinop(OpSLt, sec, TyBool, emitLoad64Typed(emitAddOffset(uLhs, (count - 1) * 8), TyI64, sec), zero)
+        rhsNeg = emitBinop(OpSLt, sec, TyBool, emitLoad64Typed(emitAddOffset(uRhs, (count - 1) * 8), TyI64, sec), zero)
+        emitCondWideNeg(uLhs, lhsNeg, bits, count, true, sec)
+        emitCondWideNeg(uRhs, rhsNeg, bits, count, true, sec)
+    }
+
+    let bitSlot: SsaRef = emitAlloca(8)
+    emitStore64(bitSlot, emitConstI64(bits - 1))
+    let divHdr: BlockId = newIrBlock()
+    let divBody: BlockId = newIrBlock()
+    let subBlk: BlockId = newIrBlock()
+    let divStep: BlockId = newIrBlock()
+    let divDone: BlockId = newIrBlock()
+    emitJump(divHdr)
+
+    setIrBlock(divHdr)
+    let bit: SsaRef = emitLoad64(bitSlot)
+    emitBranch(emitCmp(OpSGe, bit, zero), divBody, divDone)
+
+    setIrBlock(divBody)
+    let wOff: SsaRef = emitMul(emitBinop(OpLShr, sec, TyI64, bit, emitConstI64(6)), emitConstI64(8))
+    let bPos: SsaRef = emitBinop(OpAnd, sec, TyI64, bit, emitConstI64(63))
+    let inBit: SsaRef = emitBinop(
+        OpAnd, sec, TyI64, emitBinop(OpLShr, sec, TyI64, emitLoad64Typed(emitAdd(uLhs, wOff), TyI64, sec), bPos),
+        emitConstI64(1)
+    )
+    let carryOut: SsaRef = emitShiftRemLeft1(rem, inBit, count, sec)
+    let lt: SsaRef = emitRemLtRhs(rem, uRhs, count, sec)
+    let ge: SsaRef = emitBinop(OpOr, sec, TyBool, carryOut, emitUnop(OpLNot, sec, TyBool, lt))
+    emitBranch(ge, subBlk, divStep)
+
+    setIrBlock(subBlk)
+    emitSubRemInPlace(rem, uRhs, count, sec)
+    let qAddr: SsaRef = emitAdd(quot, wOff)
+    let qSet: SsaRef = emitBinop(
+        OpOr, sec, TyI64, emitLoad64Typed(qAddr, TyI64, sec), emitBinop(OpShl, sec, TyI64, emitConstI64(1), bPos)
+    )
+    emitStore64Sec(qAddr, qSet, sec)
+    emitJump(divStep)
+
+    setIrBlock(divStep)
+    emitStore64(bitSlot, emitBinop(OpSub, sec, TyI64, bit, emitConstI64(1)))
+    emitJump(divHdr)
+
+    setIrBlock(divDone)
+    let resBuf: SsaRef = if isRem { rem } else { quot }
+    if isSigned {
+        let negRes: SsaRef = if isRem { lhsNeg } else { emitBinop(OpXor, sec, TyBool, lhsNeg, rhsNeg) }
+        emitCondWideNeg(resBuf, negRes, bits, count, false, sec)
+    }
+    emitWideNorm(resBuf, resTy, sec)
+    return resBuf
+}
+
+share fn emitNarrowNorm(val: SsaRef, ty: TypeId, sec: i64) -> SsaRef {
+    let base: TypeId = stripSecType(ty)
+    if typeKind(base) != KindInt { return val }
+    let bits: i64 = typeP1(base)
+    if bits >= 64 { return val }
+    if bits == 0 { return emitConstI64(0) }
+    if typeP2(base) == 0 {
+        let mask: i64 = (1 << bits) - 1
+        return emitBinop(OpAnd, sec, ty, val, emitConstI64(mask))
+    }
+    let sh: SsaRef = emitConstI64(64 - bits)
+    return emitBinop(OpAShr, sec, ty, emitBinop(OpShl, sec, TyI64, val, sh), sh)
+}
+
+share fn ensureWideBuf(val: SsaRef, valTy: TypeId, targetTy: TypeId, sec: i64) -> SsaRef {
+    let dstBase: TypeId = stripSecType(targetTy)
+    let dstCount: i64 = wideLimbsForType(dstBase)
+    let dstSigned: bool = typeP2(dstBase) != 0
+    let srcBase: TypeId = stripSecType(valTy)
+    let zero: SsaRef = emitConstI64(0)
+
+    if not isWideType(srcBase) {
+        let norm: SsaRef = emitNarrowNorm(val, srcBase, sec)
+        let buf: SsaRef = emitAlloca(dstCount * 8)
+        emitStore64Sec(buf, norm, sec)
+        let srcExplicitUnsigned: bool = typeKind(srcBase) == KindInt and typeP2(srcBase) == 0
+        let signExt: bool = dstSigned and not srcExplicitUnsigned
+        let fill: SsaRef = if signExt { emitBinop(OpAShr, sec, TyI64, norm, emitConstI64(63)) } else { zero }
+        for i of 1..dstCount { emitStore64Sec(emitAddOffset(buf, i * 8), fill, sec) }
+        emitWideNorm(buf, dstBase, sec)
+        return buf
+    }
+
+    let srcCount: i64 = wideLimbsForType(srcBase)
+    if srcCount == dstCount {
+        let dstBits: i64 = typeP1(dstBase)
+        let srcBits: i64 = typeP1(srcBase)
+        if dstBits == srcBits and typeP2(dstBase) == typeP2(srcBase) { return val }
+        let buf: SsaRef = emitAlloca(dstCount * 8)
+        emitWideCopy(buf, val, dstCount, sec)
+        emitWideNorm(buf, dstBase, sec)
+        return buf
+    }
+
+    let buf: SsaRef = emitAlloca(dstCount * 8)
+    let copyN: i64 = if srcCount < dstCount { srcCount } else { dstCount }
+    emitWideCopy(buf, val, copyN, sec)
+    if srcCount < dstCount {
+        let srcSigned: bool = typeP2(srcBase) != 0
+        let fill: SsaRef = if srcSigned {
+            emitBinop(
+                OpAShr, sec, TyI64, emitLoad64Typed(emitAddOffset(val, (srcCount - 1) * 8), TyI64, sec),
+                emitConstI64(63)
+            )
+        } else {
+            zero
+        }
+        for i of srcCount..dstCount { emitStore64Sec(emitAddOffset(buf, i * 8), fill, sec) }
+    }
+    emitWideNorm(buf, dstBase, sec)
+    return buf
+}
+
+share fn lowerWideLit(wideIdx: i64) -> SsaRef {
+    let ptr: Ptr = lexWidePtr(wideIdx)
+    let buf: SsaRef = emitAlloca(WideBytes)
+    for i of 0..WideLimbs {
+        let limbVal: i64 = if ptr != 0 { get64(ptr + i * 8) } else { 0 }
+        emitStore64(emitAddOffset(buf, i * 8), emitConstI64(limbVal))
+    }
+    lowerLastType = TyU1024
+    lowerLastWideLit = true
+    return buf
+}
+
+share fn lowerWideUnary(op: i64, sec: i64, val: SsaRef, valTy: TypeId, wasWideLit: bool) -> SsaRef {
+    let count: i64 = if wasWideLit { WideLimbs } else { wideLimbsForType(valTy) }
+    let dst: SsaRef = emitAlloca(count * 8)
+    if op == TokMinus {
+        emitWideNegate(dst, val, count, sec)
+    } else {
+        for i of 0..count {
+            let v: SsaRef = emitLoad64Typed(emitAddOffset(val, i * 8), TyI64, sec)
+            emitStore64Sec(emitAddOffset(dst, i * 8), emitUnop(OpBNot, sec, TyI64, v), sec)
+        }
+    }
+    if not wasWideLit { emitWideNorm(dst, valTy, sec) }
+    lowerLastType = if wasWideLit and op == TokMinus { TyI1024 } else { valTy }
+    lowerLastWideLit = wasWideLit
+    return dst
+}
+
+fn pickWideTargetType(lhsTy: TypeId, lhsLit: bool, rhsTy: TypeId, rhsLit: bool) -> TypeId {
+    if isWideType(lhsTy) and not lhsLit { return stripSecType(lhsTy) }
+    if isWideType(rhsTy) and not rhsLit { return stripSecType(rhsTy) }
+    if isWideType(lhsTy) { return stripSecType(lhsTy) }
+    return stripSecType(rhsTy)
+}
+
+share fn lowerWideBinary(
+    op: i64, sec: i64, lhs: SsaRef, lhsTy: TypeId, lhsLit: bool, rhs: SsaRef, rhsTy: TypeId, rhsLit: bool
+) -> SsaRef {
+    let combSec: i64 = typeSec(lhsTy) | typeSec(rhsTy)
+    let resBase: TypeId = pickWideTargetType(lhsTy, lhsLit, rhsTy, rhsLit)
+    let count: i64 = wideLimbsForType(resBase)
+    let isSigned: bool = typeP2(resBase) != 0
+    lowerLastWideLit = false
+
+    if op == TokShl or op == TokShr {
+        let lhsBuf: SsaRef = ensureWideBuf(lhs, lhsTy, resBase, sec)
+        let amtVal: SsaRef = if isWideType(rhsTy) { emitLoad64Typed(rhs, TyI64, sec) } else { rhs }
+        lowerLastType = withSecType(resBase, combSec)
+        return lowerWideShift(op == TokShl, sec, lhsBuf, amtVal, resBase)
+    }
+
+    let lhsBuf: SsaRef = ensureWideBuf(lhs, lhsTy, resBase, sec)
+    let rhsBuf: SsaRef = ensureWideBuf(rhs, rhsTy, resBase, sec)
+
+    if op == TokEqEq or op == TokBangEq {
+        mut acc: SsaRef = emitConstI64(0)
+        for i of 0..count {
+            let a: SsaRef = emitLoad64Typed(emitAddOffset(lhsBuf, i * 8), TyI64, sec)
+            let b: SsaRef = emitLoad64Typed(emitAddOffset(rhsBuf, i * 8), TyI64, sec)
+            acc = emitBinop(OpOr, sec, TyI64, acc, emitBinop(OpXor, sec, TyI64, a, b))
+        }
+        lowerLastType = withSecType(TyBool, combSec)
+        return emitBinop(if op == TokEqEq { OpEq } else { OpNe }, sec, TyBool, acc, emitConstI64(0))
+    }
+    if op == TokLt or op == TokLe or op == TokGt or op == TokGe {
+        lowerLastType = withSecType(TyBool, combSec)
+        return lowerWideCmp(op, sec, lhsBuf, rhsBuf, count, isSigned)
+    }
+
+    lowerLastType = withSecType(resBase, combSec)
+    if op == TokStar { return lowerWideMul(sec, lhsBuf, rhsBuf, resBase) }
+    if op == TokSlash or op == TokPercent { return lowerWideDivRem(op == TokPercent, sec, lhsBuf, rhsBuf, resBase) }
+
+    let dst: SsaRef = emitAlloca(count * 8)
+    if op == TokAmp or op == TokPipe or op == TokCaret {
+        let bitOp: i64 = if op == TokAmp { OpAnd } else if op == TokPipe { OpOr } else { OpXor }
+        for i of 0..count {
+            let a: SsaRef = emitLoad64Typed(emitAddOffset(lhsBuf, i * 8), TyI64, sec)
+            let b: SsaRef = emitLoad64Typed(emitAddOffset(rhsBuf, i * 8), TyI64, sec)
+            emitStore64Sec(emitAddOffset(dst, i * 8), emitBinop(bitOp, sec, TyI64, a, b), sec)
+        }
+    } else if op == TokPlus {
+        mut carry: SsaRef = emitConstI64(0)
+        for i of 0..count {
+            let a: SsaRef = emitLoad64Typed(emitAddOffset(lhsBuf, i * 8), TyI64, sec)
+            let b: SsaRef = emitLoad64Typed(emitAddOffset(rhsBuf, i * 8), TyI64, sec)
+            let s1: SsaRef = emitBinop(OpAdd, sec, TyI64, a, b)
+            let c1: SsaRef = emitBinop(OpULt, sec, TyBool, s1, a)
+            let s2: SsaRef = emitBinop(OpAdd, sec, TyI64, s1, carry)
+            let c2: SsaRef = emitBinop(OpULt, sec, TyBool, s2, s1)
+            emitStore64Sec(emitAddOffset(dst, i * 8), s2, sec)
+            carry = emitBinop(OpOr, sec, TyI64, c1, c2)
+        }
+    } else if op == TokMinus {
+        mut borrow: SsaRef = emitConstI64(0)
+        for i of 0..count {
+            let a: SsaRef = emitLoad64Typed(emitAddOffset(lhsBuf, i * 8), TyI64, sec)
+            let b: SsaRef = emitLoad64Typed(emitAddOffset(rhsBuf, i * 8), TyI64, sec)
+            let d1: SsaRef = emitBinop(OpSub, sec, TyI64, a, b)
+            let b1: SsaRef = emitBinop(OpULt, sec, TyBool, a, b)
+            let d2: SsaRef = emitBinop(OpSub, sec, TyI64, d1, borrow)
+            let b2: SsaRef = emitBinop(OpULt, sec, TyBool, d1, borrow)
+            emitStore64Sec(emitAddOffset(dst, i * 8), d2, sec)
+            borrow = emitBinop(OpOr, sec, TyI64, b1, b2)
+        }
+    }
+    emitWideNorm(dst, resBase, sec)
+    return dst
+}
+
+share fn lowerNumConv(recvVal: SsaRef, recvTy: TypeId, methodName: InternId) -> SsaRef {
+    let ptr: Ptr = internPtr(methodName)
+    let len: i64 = internLen(methodName)
+    if len < 5 or get8(ptr) != 't' or get8(ptr + 1) != 'o' or get8(ptr + 2) != '_' { return RefNone }
+    let sufId: InternId = internSlice(ptr + 3, len - 3)
+    let dstTy: TypeId = lookupPrimType(sufId)
+    if dstTy < 0 or isErrorType(dstTy) { return RefNone }
+
+    let sec: i64 = secFlagsFromType(recvTy)
+    lowerLastWideLit = false
+    if isWideType(dstTy) {
+        let srcVal: SsaRef =
+            if isFloatType(stripSecType(recvTy)) { emitUnop(OpF64ToI64, sec, TyI64, recvVal) } else { recvVal }
+        let srcTy: TypeId = if isFloatType(stripSecType(recvTy)) { TyI64 } else { recvTy }
+        lowerLastType = withSecType(dstTy, typeSec(recvTy))
+        return ensureWideBuf(srcVal, srcTy, dstTy, sec)
+    }
+
+    let scalarVal: SsaRef = if isWideType(recvTy) {
+        emitLoad64Typed(recvVal, TyI64, sec)
+    } else if isFloatType(stripSecType(recvTy)) {
+        emitUnop(OpF64ToI64, sec, TyI64, recvVal)
+    } else {
+        recvVal
+    }
+    if dstTy == TyF64 or dstTy == TyF32 {
+        lowerLastType = withSecType(dstTy, typeSec(recvTy))
+        if isFloatType(stripSecType(recvTy)) { return recvVal }
+        return emitUnop(OpI64ToF64, sec, dstTy, scalarVal)
+    }
+    lowerLastType = withSecType(dstTy, typeSec(recvTy))
+    return emitNarrowNorm(scalarVal, dstTy, sec)
+}

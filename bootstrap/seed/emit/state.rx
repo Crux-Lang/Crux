@@ -1,0 +1,376 @@
+summon {
+    core/bytes
+    core/map
+    abi/layout
+    driver/target
+    verify {
+        w128/cfg
+        relax
+        eia/format
+    }
+    abi/contract/entry
+    seed/parse/types
+}
+
+// Wide arithmetic operator kinds
+share enum WideAlu {
+    Add,
+    Sub,
+    Neg,
+    And,
+    Or,
+    Xor,
+}
+
+// Wide shift operator kinds
+share enum WideShift {
+    Left,
+    RightUnsigned,
+    RightSigned,
+}
+
+// Division and remainder variants
+share enum DivKind {
+    Udiv,
+    Urem,
+    Sdiv,
+    Srem,
+}
+
+// Codegen relocation patch kinds
+share const PatchFn: i64        = 0
+share const PatchRo: i64        = 1
+share const PatchBss: i64       = 2
+share const PatchHelperLo: i64  = 3
+share const PatchHelperHi: i64  = 18
+share const PatchWinIat: i64    = 19
+share const PatchMachoStub: i64 = 20
+share const PatchThumbVec: i64  = 21
+share const PatchMcuJump: i64   = 22
+
+// Global symbol record layout (48 bytes)
+share const GlobRecSize: i64 = 48
+share const GlobName: i64    = 0
+share const GlobLen: i64     = 8
+share const GlobBssOff: i64  = 16
+share const GlobFlags: i64   = 24
+share const GlobType: i64    = 32
+share const GlobRoOff: i64   = 40
+
+// Function symbol record layout (48 bytes)
+share const FnRecSize: i64      = 48
+share const FnRecName: i64      = 0
+share const FnRecLen: i64       = 8
+share const FnRecOff: i64       = 16
+share const FnRecParams: i64    = 24
+share const FnRecRet: i64       = 32
+share const FnRecParamNode: i64 = 40
+
+// Local slot record layout (40 bytes)
+share const LocRecSize: i64 = 40
+share const LocName: i64    = 0
+share const LocLen: i64     = 8
+share const LocOff: i64     = 16
+share const LocFlags: i64   = 24
+share const LocType: i64    = 32
+
+// Relocation patch record layout (24 bytes)
+share const PatchRecSize: i64 = 24
+share const PatchAt: i64      = 0
+share const PatchKind: i64    = 8
+share const PatchIdx: i64     = 16
+
+share const EmitMaxW64: i64 = 32768
+share const EmitMaxSyms: i64 = 8192
+
+const EmitCodeCap: i64  = 12582912
+const EmitRoCap: i64    = 2097152
+const EmitPatchCap: i64 = 196608
+const EmitErrCap: i64   = 70
+
+// Output code and read-only buffers
+share mut emitCode: i64  = 0
+share mut emitLen: i64   = 0
+share mut emitCap: i64   = 0
+share mut emitRo: i64    = 0
+share mut emitRoLen: i64 = 0
+share mut emitRoCap: i64 = 0
+share mut emitRoMap: i64 = 0
+
+// Global variable table and BSS size
+share mut emitGlobs: i64      = 0
+share mut emitGlobCount: i64  = 0
+share mut emitGlobMap: i64    = 0
+share mut emitGlobMapped: i64 = 0
+share mut emitBssSize: i64    = 0
+
+// Function table
+share mut emitFns: i64      = 0
+share mut emitFnCount: i64  = 0
+share mut emitFnMap: i64    = 0
+share mut emitFnMapped: i64 = 0
+
+// Active function locals and frame state
+share mut emitLocs: i64     = 0
+share mut emitLocCount: i64 = 0
+share mut emitFrame: i64    = 0
+share mut emitRetType: i64  = 0
+share mut emitSretOff: i64  = 0
+
+// Pending relocations
+share mut emitPatches: i64    = 0
+share mut emitPatchCount: i64 = 0
+
+// Loop break and continue stacks
+share mut emitLoopStart: i64      = 0
+share mut emitLoopBreak: i64      = 0
+share mut emitLoopBreakCount: i64 = 0
+share mut emitLoopDepth: i64      = 0
+
+// Target OS, error, and syscall pin tracking
+share mut emitErr: i64     = 0
+share mut emitX64Os: i64   = 0
+share mut emitOsMask: i64  = 0
+share mut emitCslMask: i64 = 0
+share mut emitUefiBss: i64 = 0
+share mut emitScOffs: i64  = 0
+share mut emitScNums: i64  = 0
+share mut emitScCount: i64 = 0
+
+// W64 CFG witness blocks and branch records
+share mut emitW64Blks: i64     = 0
+share mut emitW64Count: i64    = 0
+share mut emitW64Cur: i64      = -1
+share mut emitW64Closed: bool  = true
+share mut emitBrRecs: i64      = 0
+share mut emitBrCount: i64     = 0
+share mut emitBlkLens: i64     = 0
+share mut emitBlkOffs: i64     = 0
+share mut emitLoopHdrBlk: i64  = 0
+share mut emitLoopExitBlk: i64 = 0
+
+fn initBuffers() -> i64 {
+    emitCap = EmitCodeCap
+    emitRoCap = EmitRoCap
+    emitCode = mem_alloc(emitCap)
+    emitRo = mem_alloc(emitRoCap)
+    emitLen = 0
+    emitRoLen = 0
+    emitRoMap = map_new(8192)
+    emitGlobs = mem_alloc(EmitMaxSyms * GlobRecSize)
+    emitGlobCount = 0
+    emitGlobMap = map_new(8192)
+    emitGlobMapped = 0
+    emitBssSize = 0
+    emitFns = mem_alloc(EmitMaxSyms * FnRecSize)
+    emitFnCount = 0
+    emitFnMap = map_new(8192)
+    emitFnMapped = 0
+    emitLocs = mem_alloc(1024 * LocRecSize)
+    emitLocCount = 0
+    emitFrame = 0
+    emitRetType = TyI64
+    emitSretOff = 0
+    return 0
+}
+
+fn initAuxTables() -> i64 {
+    emitPatches = mem_alloc(EmitPatchCap * PatchRecSize)
+    emitPatchCount = 0
+    emitLoopStart = mem_alloc(64 * 8)
+    emitLoopBreak = mem_alloc(64 * 64 * 8)
+    emitLoopBreakCount = mem_alloc(64 * 8)
+    emitLoopDepth = 0
+    emitErr = 0
+    emitOsMask = 0
+    emitUefiBss = 0
+    emitScOffs = mem_alloc(64 * 8)
+    emitScNums = mem_alloc(64 * 8)
+    emitScCount = 0
+    emitW64Blks = mem_alloc(EmitMaxW64 * W64_SIZE)
+    emitW64Count = 0
+    emitW64Cur = -1
+    emitW64Closed = true
+    emitBrRecs = mem_alloc(EmitMaxW64 * 32)
+    emitBrCount = 0
+    emitBlkLens = mem_alloc(EmitMaxW64 * 8)
+    emitBlkOffs = mem_alloc(EmitMaxW64 * 8)
+    emitLoopHdrBlk = mem_alloc(64 * 8)
+    emitLoopExitBlk = mem_alloc(64 * 8)
+    return 0
+}
+
+share fn emitInit() -> i64 {
+    initBuffers()
+    initAuxTables()
+    return 0
+}
+
+share fn emitByte(val: i64) -> i64 {
+    if emitLen >= emitCap {
+        emitErr = EmitErrCap
+        return 0
+    }
+    set8(emitCode + emitLen, val)
+    emitLen += 1
+    return 0
+}
+
+// Append little-endian 32-bit word
+share fn emitU32(val: i64) -> i64 {
+    emitByte(val)
+    emitByte(val >> 8)
+    emitByte(val >> 16)
+    emitByte(val >> 24)
+    return 0
+}
+
+// Append little-endian 64-bit word
+share fn emitU64(val: i64) -> i64 {
+    emitU32(val)
+    emitU32(val >> 32)
+    return 0
+}
+
+share fn patchRel32(at: i64, target: i64) -> i64 {
+    let delta: i64 = target - (at + 4)
+    if delta < -2147483648 or delta > 2147483647 {
+        emitErr = EmitErrCap
+        return 0
+    }
+    set32(emitCode + at, delta)
+    return 0
+}
+
+share fn addRoString(ptr: i64, len: i64) -> i64 {
+    if emitRoMap != 0 and len >= 0 {
+        let hit: i64 = map_get_slice(emitRoMap, ptr, len, -1)
+        if hit >= 0 { return hit }
+    }
+    let off: i64 = emitRoLen
+    if emitRoLen + len + 1 > emitRoCap {
+        emitErr = EmitErrCap
+        return 0
+    }
+    mem_copy(emitRo + emitRoLen, ptr, len)
+    set8(emitRo + emitRoLen + len, 0)
+    emitRoLen += len + 1
+    if emitRoMap != 0 and len >= 0 {
+        map_set_slice(emitRoMap, emitRo + off, len, off)
+    }
+    return off
+}
+
+// Append 8-byte aligned raw bytes to rodata
+share fn addRoRaw(ptr: i64, len: i64) -> i64 {
+    let aligned: i64 = alignUp(emitRoLen, 8)
+    if aligned + len > emitRoCap {
+        emitErr = EmitErrCap
+        return 0
+    }
+    while emitRoLen < aligned {
+        set8(emitRo + emitRoLen, 0)
+        emitRoLen += 1
+    }
+    let off: i64 = emitRoLen
+    mem_copy(emitRo + emitRoLen, ptr, len)
+    emitRoLen += len
+    return off
+}
+
+// Record pending relocation patch
+share fn addPatch(at: i64, kind: i64, idx: i64) -> i64 {
+    if emitPatchCount >= EmitPatchCap {
+        emitErr = EmitErrCap
+        return 0
+    }
+    let rec: i64 = emitPatches + emitPatchCount * PatchRecSize
+    set64(rec + PatchAt, at)
+    set64(rec + PatchKind, kind)
+    set64(rec + PatchIdx, idx)
+    emitPatchCount += 1
+    return 0
+}
+
+share fn sameIdent(a: i64, alen: i64, b: i64, blen: i64) -> bool {
+    return bytes_id_eq(a, alen, b, blen)
+}
+
+share fn emitFindLocal(name: i64, len: i64) -> i64 {
+    mut idx: i64 = emitLocCount - 1
+    while idx >= 0 {
+        let rec: i64 = emitLocs + idx * LocRecSize
+        if sameIdent(get64(rec + LocName), get64(rec + LocLen), name, len) { return idx }
+        idx -= 1
+    }
+    return -1
+}
+
+fn syncGlobMap() -> i64 {
+    while emitGlobMapped < emitGlobCount {
+        let rec: i64 = emitGlobs + emitGlobMapped * GlobRecSize
+        map_set_slice(emitGlobMap, get64(rec + GlobName), get64(rec + GlobLen), emitGlobMapped)
+        emitGlobMapped += 1
+    }
+    return 0
+}
+
+share fn emitFindGlob(name: i64, len: i64) -> i64 {
+    if emitGlobMap != 0 {
+        syncGlobMap()
+        return map_get_slice(emitGlobMap, name, len, -1)
+    }
+    for i of 0..emitGlobCount {
+        let rec: i64 = emitGlobs + i * GlobRecSize
+        if sameIdent(get64(rec + GlobName), get64(rec + GlobLen), name, len) { return i }
+    }
+    return -1
+}
+
+fn syncFnMap() -> i64 {
+    while emitFnMapped < emitFnCount {
+        let rec: i64 = emitFns + emitFnMapped * FnRecSize
+        map_set_slice(emitFnMap, get64(rec + FnRecName), get64(rec + FnRecLen), emitFnMapped)
+        emitFnMapped += 1
+    }
+    return 0
+}
+
+share fn emitFindFn(name: i64, len: i64) -> i64 {
+    if emitFnMap != 0 {
+        syncFnMap()
+        return map_get_slice(emitFnMap, name, len, -1)
+    }
+    for i of 0..emitFnCount {
+        let rec: i64 = emitFns + i * FnRecSize
+        if sameIdent(get64(rec + FnRecName), get64(rec + FnRecLen), name, len) { return i }
+    }
+    return -1
+}
+
+share fn countLocalSlots(node: i64) -> i64 {
+    if node == 0 { return 0 }
+    let kind: i64 = astGet(node, AstKind)
+    when kind {
+        Ast.Let => {
+            if typeWide(astGet(node, AstType)) { return 16 }
+            return 1
+        }
+        Ast.Block => {
+            mut sum: i64 = 0
+            mut cur: i64 = astGet(node, AstA)
+            while cur != 0 {
+                sum += countLocalSlots(cur)
+                cur = astGet(cur, AstNext)
+            }
+            return sum
+        }
+        Ast.If => {
+            return countLocalSlots(astGet(node, AstB)) + countLocalSlots(astGet(node, AstC))
+        }
+        Ast.While => {
+            return countLocalSlots(astGet(node, AstB))
+        }
+        _ => { return 0 }
+    }
+}

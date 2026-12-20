@@ -1,0 +1,508 @@
+summon parse/types
+
+// Pratt expression parser with explicit precedence levels. `allowStructLit`
+// suppresses `Ident { ... }` inside control-flow headers (if/while/for/when).
+
+const PrecNot: i64    = 17
+const PrecPrefix: i64 = 33
+
+fn parseParenOrTuple() -> CstNode {
+    let openTok: TokenId = advance()
+    if eat(TokRParen) {
+        return makeNode(NodeTupleLit, CstFlagNone, openTok)
+    }
+    let saved: bool = allowStructLit
+    allowStructLit = true
+    let first: CstNode = parseExpr()
+
+    if eat(TokComma) {
+        let tup: CstNode = makeNode(NodeTupleLit, CstFlagNone, openTok)
+        addChild(tup, first)
+        while not atEof() and not atKind(TokRParen) {
+            addChild(tup, parseExpr())
+            if not eat(TokComma) {
+                break
+            }
+        }
+        allowStructLit = saved
+        expect(TokRParen, "expected ')' closing tuple literal")
+        return tup
+    }
+
+    allowStructLit = saved
+    expect(TokRParen, "expected ')' closing parenthesized expression")
+    return first
+}
+
+fn parseArrayLit() -> CstNode {
+    let openTok: TokenId = advance()
+    if eat(TokRBrack) {
+        return makeNode(NodeArrayLit, CstFlagNone, openTok)
+    }
+    let saved: bool = allowStructLit
+    allowStructLit = true
+    let first: CstNode = parseExpr()
+
+    if eat(TokSemi) {
+        let rep: CstNode = makeNode(NodeArrayRepeat, CstFlagNone, openTok)
+        addChild(rep, first)
+        addChild(rep, parseExpr())
+        allowStructLit = saved
+        expect(TokRBrack, "expected ']' closing array repeat literal")
+        return rep
+    }
+
+    let arr: CstNode = makeNode(NodeArrayLit, CstFlagNone, openTok)
+    addChild(arr, first)
+    while eat(TokComma) {
+        if atKind(TokRBrack) {
+            break
+        }
+        addChild(arr, parseExpr())
+    }
+    allowStructLit = saved
+    expect(TokRBrack, "expected ']' closing array literal")
+    return arr
+}
+
+// Parse `Name { field: expr, ..spread }` once the caller confirms a struct literal is allowed.
+fn parseStructLit(nameNode: CstNode) -> CstNode {
+    let openTok: TokenId = advance()
+    let lit: CstNode = makeNode(NodeStructLit, CstFlagNone, openTok)
+    addChild(lit, nameNode)
+    while not atEof() and not atKind(TokRBrace) {
+        if atKind(TokDotDot) {
+            let spread: CstNode = makeNode(NodeSpread, CstFlagNone, advance())
+            addChild(spread, parseExpr())
+            addChild(lit, spread)
+        } else {
+            let fieldTok: TokenId = expect(TokIdent, "expected field name in struct literal")
+            let field: CstNode = makeNode(NodeFieldInit, CstFlagNone, fieldTok)
+            if eat(TokColon) {
+                addChild(field, parseExpr())
+            }
+            addChild(lit, field)
+        }
+        if not eat(TokComma) {
+            break
+        }
+    }
+    expect(TokRBrace, "expected close-brace closing struct literal")
+    return lit
+}
+
+fn parseKeywordExpr(kind: i64) -> CstNode {
+    if kind == TokBake {
+        let node: CstNode = makeNode(NodeBakeExpr, CstFlagNone, advance())
+        if atKind(TokLBrace) {
+            addChild(node, parseBlock())
+        } else {
+            addChild(node, parseExpr())
+        }
+        return node
+    }
+    if kind == TokUnchecked {
+        let node: CstNode = makeNode(NodeStmtUnchecked, CstFlagNone, advance())
+        addChild(node, parseBlock())
+        return node
+    }
+    if kind == TokFail {
+        let node: CstNode = makeNode(NodeStmtFail, CstFlagNone, advance())
+        addChild(node, parseExpr())
+        return node
+    }
+    let node: CstNode = makeNode(NodeStmtPanic, CstFlagNone, advance())
+    expect(TokLParen, "expected '(' after 'panic'")
+    addChild(node, parseExpr())
+    expect(TokRParen, "expected ')' closing panic(...)")
+    return node
+}
+
+share fn parsePrimary() -> CstNode {
+    let kind: i64 = peekKind()
+    if kind == TokInt       { return makeNode(NodeLitInt,   CstFlagNone, advance()) }
+    if kind == TokFloat     { return makeNode(NodeLitFloat, CstFlagNone, advance()) }
+    if kind == TokChar      { return makeNode(NodeLitChar,  CstFlagNone, advance()) }
+    if kind == TokStr       { return makeNode(NodeLitStr,   CstFlagNone, advance()) }
+    if kind == TokStrHead  { return parseInterpStr() }
+    if kind == TokTrue   { return makeNode(NodeLitBool,  CstFlagNone, advance()) }
+    if kind == TokFalse  { return makeNode(NodeLitBool,  CstFlagNone, advance()) }
+    if kind == TokNone   { return makeNode(NodeLitNone,  CstFlagNone, advance()) }
+    if kind == TokIf     { return parseIfExpr() }
+    if kind == TokWhen   { return parseWhenExpr() }
+
+    if kind == TokBake or kind == TokUnchecked or kind == TokFail or kind == TokPanic {
+        return parseKeywordExpr(kind)
+    }
+
+    if kind == TokNot {
+        let node: CstNode = makeNode(NodeUnary, CstFlagNone, advance())
+        addChild(node, parseExprPrec(PrecNot))
+        return node
+    }
+    if kind == TokMinus or kind == TokTilde or kind == TokPass or kind == TokMut or kind == TokAmp or kind == TokStar {
+        let node: CstNode = makeNode(NodeUnary, CstFlagNone, advance())
+        addChild(node, parseExprPrec(PrecPrefix))
+        return node
+    }
+
+    if kind == TokDot {
+        advance()
+        let fieldTok: TokenId = expect(TokIdent, "expected field name after leading '.'")
+        return makeNode(NodeRecvField, CstFlagNone, fieldTok)
+    }
+    if kind == TokPipe   { return parseClosureExpr() }
+    if kind == TokLParen { return parseParenOrTuple() }
+    if kind == TokLBrack { return parseArrayLit() }
+
+    if kind == TokIdent {
+        let ident: CstNode = makeNode(NodeIdent, CstFlagNone, advance())
+        if allowStructLit and atKind(TokLBrace) and not hasNewline() {
+            return parseStructLit(ident)
+        }
+        return ident
+    }
+    if kind == TokLBrace { return parseBlock() }
+
+    let err: CstNode = parseError("E-SYN-001", "expected expression", 0)
+    if not atEof() and not atKind(TokRBrace) and not atKind(TokRParen) and not atKind(TokRBrack) {
+        advance()
+    }
+    return err
+}
+
+share fn parseIfExpr() -> CstNode {
+    let ifTok: TokenId = expect(TokIf, "expected 'if'")
+    let node: CstNode = makeNode(NodeIf, CstFlagNone, ifTok)
+    let saved: bool = allowStructLit
+    allowStructLit = false
+    addChild(node, parseExpr())
+    allowStructLit = saved
+    addChild(node, parseBlock())
+
+    if eat(TokElse) {
+        if atKind(TokIf) {
+            addChild(node, parseIfExpr())
+        } else {
+            addChild(node, parseBlock())
+        }
+    }
+    return node
+}
+
+struct WhenState {
+    seenWild: bool
+}
+
+fn parseWhenArm(mut st: WhenState) -> CstNode {
+    let armTok: TokenId = parsePos
+    let pat: CstNode = parsePattern()
+    if cstKind(parseTree, pat) == NodePatWild {
+        if st.seenWild {
+            emitDiag(
+                "E-SYN-003", DiagExitSyn, cstSpan(parseTree, pat), "duplicate wildcard '_' arm in 'when'",
+                "keep at most one '_' default arm", 0, 0
+            )
+        }
+        st.seenWild = true
+    }
+
+    let arm: CstNode = makeNode(NodeWhenArm, CstFlagNone, armTok)
+    addChild(arm, pat)
+    if eat(TokIf) {
+        addChild(arm, parseExpr())
+    }
+    expect(TokFatArrow, "expected '=>' after 'when' pattern")
+    if atKind(TokLBrace) {
+        addChild(arm, parseBlock())
+    } else {
+        addChild(arm, parseExpr())
+    }
+    return arm
+}
+
+share fn parseWhenExpr() -> CstNode {
+    let whenTok: TokenId = expect(TokWhen, "expected 'when'")
+    let node: CstNode = makeNode(NodeWhen, CstFlagNone, whenTok)
+    let saved: bool = allowStructLit
+    allowStructLit = false
+    addChild(node, parseExpr())
+    allowStructLit = saved
+    expect(TokLBrace, "expected open-brace opening 'when' arms")
+
+    mut st: WhenState = WhenState { seenWild: false }
+    while not atEof() and not atKind(TokRBrace) {
+        let before: TokenId = parsePos
+        addChild(node, parseWhenArm(st))
+        eat(TokComma)
+        if parsePos == before {
+            advance()
+        }
+    }
+    expect(TokRBrace, "expected close-brace closing 'when' expression")
+    return node
+}
+
+share fn parseInterpStr() -> CstNode {
+    let headTok: TokenId = advance()
+    let node: CstNode = makeNode(NodeInterpStr, CstFlagNone, headTok)
+    addChild(node, makeNode(NodeLitStr, CstFlagNone, headTok))
+    while not atEof() {
+        addChild(node, parseExpr())
+        if atKind(TokStrMid) {
+            addChild(node, makeNode(NodeLitStr, CstFlagNone, advance()))
+            continue
+        }
+        if atKind(TokStrTail) {
+            addChild(node, makeNode(NodeLitStr, CstFlagNone, advance()))
+            break
+        }
+        parseError("E-SYN-009", "unclosed string interpolation expression", "close interpolation with matching brace")
+        break
+    }
+    return node
+}
+
+share fn parseClosureExpr() -> CstNode {
+    let openTok: TokenId = advance()
+    let closure: CstNode = makeNode(NodeClosure, CstFlagNone, openTok)
+    let params: CstNode = makeNode(NodeParamList, CstFlagNone, openTok)
+    while not atEof() and not atKind(TokPipe) {
+        mut flags: i64 = CstFlagNone
+        if eat(TokMut) {
+            flags |= CstFlagMut
+        }
+        let nameTok: TokenId = expect(TokIdent, "expected closure parameter name")
+        let param: CstNode = makeNode(NodeParam, flags, nameTok)
+        if eat(TokColon) {
+            addChild(param, parseType())
+        }
+        addChild(params, param)
+        if not eat(TokComma) {
+            break
+        }
+    }
+    expect(TokPipe, "expected '|' closing closure parameter list")
+    addChild(closure, params)
+    if eat(TokArrow) {
+        addChild(closure, parseType())
+    }
+    if atKind(TokLBrace) {
+        addChild(closure, parseBlock())
+    } else {
+        addChild(closure, parseExpr())
+    }
+    return closure
+}
+
+const PrecCatch: i64    = 4
+const PrecCoalesce: i64 = 6
+const PrecPipe: i64     = 8
+const PrecRange: i64    = 10
+const PrecOr: i64       = 12
+const PrecAnd: i64      = 14
+const PrecCmp: i64      = 18
+const PrecBitOr: i64    = 20
+const PrecBitXor: i64   = 22
+const PrecBitAnd: i64   = 24
+const PrecShift: i64    = 26
+const PrecAdd: i64      = 28
+const PrecMul: i64      = 30
+
+fn leftPrec(kind: i64) -> i64 {
+    when kind {
+        TokCatch                                         => { return PrecCatch }
+        TokQMark2                                           => { return PrecCoalesce }
+        TokPipeFwd                                         => { return PrecPipe }
+        TokDotDot | TokDotDotEq                             => { return PrecRange }
+        TokOr                                            => { return PrecOr }
+        TokAnd                                           => { return PrecAnd }
+        TokEqEq | TokBangEq | TokLt | TokLe | TokGt | TokGe => { return PrecCmp }
+        TokPipe                                             => { return PrecBitOr }
+        TokCaret                                            => { return PrecBitXor }
+        TokAmp                                              => { return PrecBitAnd }
+        TokShl | TokShr                                     => { return PrecShift }
+        TokPlus | TokMinus                                  => { return PrecAdd }
+        TokStar | TokSlash | TokPercent                     => { return PrecMul }
+        _                                                   => { return 0 }
+    }
+}
+
+fn rightPrec(kind: i64) -> i64 {
+    if kind == TokQMark2 { return PrecCoalesce }
+    if isCmpOp(kind) { return PrecCmp + 1 }
+    return leftPrec(kind) + 1
+}
+
+fn parseCall(callee: CstNode) -> CstNode {
+    let call: CstNode = makeNode(NodeCall, CstFlagNone, advance())
+    addChild(call, callee)
+
+    let saved: bool = allowStructLit
+    allowStructLit = true
+    while not atEof() and not atKind(TokRParen) {
+        if atKind(TokIdent) and peekAt(1) == TokColon {
+            let nameTok: TokenId = advance()
+            advance()
+            let named: CstNode = makeNode(NodeNamedArg, CstFlagNone, nameTok)
+            addChild(named, parseExpr())
+            addChild(call, named)
+        } else {
+            addChild(call, parseExpr())
+        }
+        if not eat(TokComma) {
+            break
+        }
+    }
+    allowStructLit = saved
+    expect(TokRParen, "expected ')' after call arguments")
+    return call
+}
+
+fn parseIndex(target: CstNode) -> CstNode {
+    let node: CstNode = makeNode(NodeIndex, CstFlagNone, advance())
+    addChild(node, target)
+    let saved: bool = allowStructLit
+    allowStructLit = true
+    addChild(node, parseExpr())
+    allowStructLit = saved
+    expect(TokRBrack, "expected ']' after index expression")
+    return node
+}
+
+fn parseField(target: CstNode) -> CstNode {
+    advance()
+    let fieldTok: TokenId = if atKind(TokInt) or atKind(TokFrom) {
+        advance()
+    } else {
+        expect(TokIdent, "expected field or method name after '.'")
+    }
+    let node: CstNode = makeNode(NodeField, CstFlagNone, fieldTok)
+    addChild(node, target)
+    return node
+}
+
+fn parsePostfix(base: CstNode) -> CstNode {
+    mut expr: CstNode = base
+    while not atEof() {
+        let kind: i64 = peekKind()
+        if kind == TokLParen and not hasNewline() {
+            expr = parseCall(expr)
+            continue
+        }
+        if kind == TokLBrack and not hasNewline() {
+            expr = parseIndex(expr)
+            continue
+        }
+        // Do not consume '.' across a newline: methods use leading '.field = ...' statements.
+        if kind == TokDot and not hasNewline() {
+            expr = parseField(expr)
+            continue
+        }
+        if kind == TokQMark and not hasNewline() {
+            let tryNode: CstNode = makeNode(NodeTry, CstFlagNone, advance())
+            addChild(tryNode, expr)
+            expr = tryNode
+            continue
+        }
+        break
+    }
+    return expr
+}
+
+fn parseCatch(lhs: CstNode, opTok: TokenId) -> CstNode {
+    let node: CstNode = makeNode(NodeCatch, CstFlagNone, opTok)
+    addChild(node, lhs)
+    if atKind(TokIdent) and peekAt(1) == TokLBrace {
+        addChild(node, makeNode(NodeIdent, CstFlagNone, advance()))
+        addChild(node, parseBlock())
+    } else if atKind(TokLBrace) {
+        addChild(node, parseBlock())
+    } else {
+        addChild(node, parseExprPrec(PrecCatch + 1))
+    }
+    return node
+}
+
+fn makeInfixNode(kind: i64, opTok: TokenId, lhs: CstNode, rhs: CstNode) -> CstNode {
+    mut nodeKind: i64  = NodeBinary
+    mut nodeFlags: i64 = CstFlagNone
+    if kind == TokDotDot {
+        nodeKind = NodeRange
+    } else if kind == TokDotDotEq {
+        nodeKind  = NodeRange
+        nodeFlags = CstFlagInclusive
+    } else if kind == TokPipeFwd {
+        nodeKind = NodePipe
+    } else if kind == TokQMark2 {
+        nodeKind = NodeCoalesce
+    }
+    let node: CstNode = makeNode(nodeKind, nodeFlags, opTok)
+    addChild(node, lhs)
+    addChild(node, rhs)
+    return node
+}
+
+share fn parseExprPrec(minPrec: i64) -> CstNode {
+    if not enterParse() {
+        return makeNode(NodeError, CstFlagNone, parsePos)
+    }
+
+    mut lhs: CstNode = parsePostfix(parsePrimary())
+
+    while not atEof() {
+        let kind: i64 = peekKind()
+        if kind == TokAs and not hasNewline() {
+            parseError(
+                "E-SYN-008", "'as' cast is forbidden in expressions", "use explicit conversion methods like x.to_i64()"
+            )
+            advance()
+            parseType()
+            break
+        }
+        if hasNewline() and kind != TokQMark2 and kind != TokCatch and kind != TokPipeFwd {
+            break
+        }
+        let prec: i64 = leftPrec(kind)
+        if prec == 0 or prec < minPrec {
+            break
+        }
+        let opTok: TokenId = advance()
+
+        if kind == TokCatch {
+            lhs = parseCatch(lhs, opTok)
+            continue
+        }
+
+        let rhs: CstNode = parseExprPrec(rightPrec(kind))
+
+        if isCmpOp(kind) and isCmpOp(peekKind()) and not hasNewline() {
+            parseError("E-SYN-004", "chained comparison is forbidden", "write 'a < b and b < c' explicitly")
+        }
+        if (kind == TokDotDot or kind == TokDotDotEq) and (peekKind() == TokDotDot or peekKind() == TokDotDotEq) and
+            not hasNewline() {
+            parseError(
+                "E-SYN-004", "range operator '..'/'..=' is non-associative",
+                "parenthesize or split chained range expressions"
+            )
+        }
+
+        lhs = makeInfixNode(kind, opTok, lhs, rhs)
+    }
+
+    leaveParse()
+    return lhs
+}
+
+share fn parseExpr() -> CstNode {
+    let expr: CstNode = parseExprPrec(1)
+    if not allowStructLit and isAssignOp(peekKind()) and not hasNewline() {
+        parseError(
+            "E-SYN-005", "assignment is forbidden inside condition or expression",
+            "use '==' for equality or move assignment to its own statement"
+        )
+        advance()
+        parseExprPrec(1)
+    }
+    return expr
+}

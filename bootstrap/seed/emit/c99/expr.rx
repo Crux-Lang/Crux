@@ -1,0 +1,287 @@
+summon ./ops
+
+const C99ErrConst: i64 = 31
+
+fn c99UnaryExpr(node: i64) -> i64 {
+    let op: i64 = astGet(node, AstOp)
+    let sub: i64 = astGet(node, AstA)
+    let ty: i64 = emitExprType(node)
+    when op {
+        Tok.Minus => {
+            let wrap: bool = c99NormOpen(ty)
+            c99Str(if typeWide(ty) { "rt_w_neg(" } else { "rt_neg(" })
+            c99ExprAs(sub, ty)
+            c99Str(")")
+            return c99NormClose(ty, wrap)
+        }
+        Tok.Tilde => {
+            let wrap: bool = c99NormOpen(ty)
+            c99Str("((int64_t)(~(uint64_t)(")
+            c99ExprAs(sub, ty)
+            c99Str(")))")
+            return c99NormClose(ty, wrap)
+        }
+        _ => {
+            c99Str("((int64_t)(!(")
+            c99Truthy(sub)
+            return c99Str(")))")
+        }
+    }
+}
+
+// Emit conditional or constant-time select expression
+fn c99IfExpr(node: i64) -> i64 {
+    let cond: i64 = astGet(node, AstA)
+    let arm: i64 = astGet(node, AstB)
+    let alt: i64 = astGet(node, AstC)
+    let ty: i64 = emitExprType(node)
+    if astGet(node, AstOp) == 1 {
+        c99Str(if typeWide(ty) { "rt_w_ct_sel(" } else { "rt_ct_sel(" })
+        c99Truthy(cond)
+        c99Str(", ")
+        c99ExprAs(arm, ty)
+        c99Str(", ")
+        c99ExprAs(alt, ty)
+        return c99Str(")")
+    }
+    c99Str("((")
+    c99Truthy(cond)
+    c99Str(") ? (")
+    c99ExprAs(arm, ty)
+    c99Str(") : (")
+    c99ExprAs(alt, ty)
+    return c99Str("))")
+}
+
+fn c99NarrowRel(op: i64, lhs: i64, rhs: i64, ty: i64, uns: bool) -> i64 {
+    c99Str(if uns { "((int64_t)((uint64_t)(" } else { "((int64_t)((" })
+    c99ExprAs(lhs, ty)
+    c99Str(")")
+    when op {
+        Tok.Lt => { c99Str(" < ") }
+        Tok.Le => { c99Str(" <= ") }
+        Tok.Gt => { c99Str(" > ") }
+        _      => { c99Str(" >= ") }
+    }
+    c99Str(if uns { "(uint64_t)(" } else { "(" })
+    c99ExprAs(rhs, ty)
+    return c99Str(")))")
+}
+
+fn c99NarrowCall(head: i64, lhs: i64, rhs: i64, lty: i64, rty: i64) -> i64 {
+    c99Str(head)
+    c99ExprAs(lhs, lty)
+    c99Str(", ")
+    c99ExprAs(rhs, rty)
+    return c99Str(")")
+}
+
+fn c99NarrowBit(mid: i64, lhs: i64, rhs: i64, ty: i64) -> i64 {
+    c99Str("((")
+    c99ExprAs(lhs, ty)
+    c99Str(mid)
+    c99ExprAs(rhs, ty)
+    return c99Str("))")
+}
+
+fn c99NarrowAlu(op: i64, lhs: i64, rhs: i64, ty: i64, uns: bool) -> i64 {
+    let wrap: bool = c99NormOpen(ty)
+    when op {
+        Tok.Plus    => { c99NarrowCall("rt_add(", lhs, rhs, ty, ty) }
+        Tok.Minus   => { c99NarrowCall("rt_sub(", lhs, rhs, ty, ty) }
+        Tok.Star    => { c99NarrowCall("rt_mul(", lhs, rhs, ty, ty) }
+        Tok.Slash   => { c99NarrowCall(if uns { "rt_div_u(" } else { "rt_div_s(" }, lhs, rhs, ty, ty) }
+        Tok.Percent => { c99NarrowCall(if uns { "rt_mod_u(" } else { "rt_mod_s(" }, lhs, rhs, ty, ty) }
+        Tok.Shl     => { c99NarrowCall("rt_shl(", lhs, rhs, ty, TyI64) }
+        Tok.Shr     => { c99NarrowCall(if uns { "rt_shr_u(" } else { "rt_shr_s(" }, lhs, rhs, ty, TyI64) }
+        Tok.Amp     => { c99NarrowBit(") & (", lhs, rhs, ty) }
+        Tok.Pipe    => { c99NarrowBit(") | (", lhs, rhs, ty) }
+        _           => { c99NarrowBit(") ^ (", lhs, rhs, ty) }
+    }
+    return c99NormClose(ty, wrap)
+}
+
+fn c99BinExpr(node: i64) -> i64 {
+    let op: i64 = astGet(node, AstOp)
+    let lhs: i64 = astGet(node, AstA)
+    let rhs: i64 = astGet(node, AstB)
+    if op == Tok.And or op == Tok.Or {
+        c99Str("((int64_t)((")
+        c99Truthy(lhs)
+        c99Str(if op == Tok.And { ") && (" } else { ") || (" })
+        c99Truthy(rhs)
+        return c99Str(")))")
+    }
+    let ty: i64 = if op == Tok.Shl or op == Tok.Shr {
+        typeConcrete(emitExprType(lhs))
+    } else {
+        combineTypes(emitExprType(lhs), emitExprType(rhs))
+    }
+    if typeWide(ty) { return c99WideBin(op, lhs, rhs, ty) }
+    let uns: bool = typeSigned(ty) == 0
+    when op {
+        Tok.Eq | Tok.Ne => {
+            c99Str("((int64_t)((")
+            c99ExprAs(lhs, ty)
+            c99Str(if op == Tok.Eq { ") == (" } else { ") != (" })
+            c99ExprAs(rhs, ty)
+            return c99Str(")))")
+        }
+        Tok.Lt | Tok.Le | Tok.Gt | Tok.Ge => {
+            return c99NarrowRel(op, lhs, rhs, ty, uns)
+        }
+        _ => {
+            return c99NarrowAlu(op, lhs, rhs, ty, uns)
+        }
+    }
+}
+
+share fn c99Expr(node: i64) -> i64 {
+    if c99Err != 0 or node == 0 { return c99Str("0LL") }
+    when astGet(node, AstKind) {
+        Ast.Int => {
+            let big: i64 = astGet(node, AstBig)
+            if big != 0 { return c99U1024Lit(big) }
+            return c99I64Lit(astGet(node, AstVal))
+        }
+        Ast.Str    => { return c99StrLit(astGet(node, AstName), astGet(node, AstNameLen)) }
+        Ast.Var    => { return c99VarIdent(astGet(node, AstName), astGet(node, AstNameLen)) }
+        Ast.Unary  => { return c99UnaryExpr(node) }
+        Ast.IfExpr => { return c99IfExpr(node) }
+        Ast.Bin    => { return c99BinExpr(node) }
+        Ast.Call   => { return c99CallExpr(node) }
+        _          => { return c99Str("0LL") }
+    }
+}
+
+fn c99BlockStmt(node: i64, depth: i64) -> i64 {
+    let saved: i64 = emitLocCount
+    c99Indent(depth)
+    c99Lbrace()
+    c99Nl()
+    mut cur: i64 = astGet(node, AstA)
+    while cur != 0 and c99Err == 0 {
+        c99Stmt(cur, depth + 1)
+        cur = astGet(cur, AstNext)
+    }
+    c99Indent(depth)
+    c99Rbrace()
+    c99Nl()
+    emitLocCount = saved
+    return 0
+}
+
+fn c99LetStmt(node: i64, depth: i64) -> i64 {
+    let ty: i64 = astGet(node, AstType)
+    let name: i64 = astGet(node, AstName)
+    let len: i64 = astGet(node, AstNameLen)
+    c99Uid += 1
+    let uid: i64 = c99Uid
+
+    c99Indent(depth)
+    c99Str(if typeWide(ty) { "rt_u1024 " } else { "int64_t " })
+    c99IdentUid(name, len, uid)
+    c99Str(" = ")
+    c99ExprAs(astGet(node, AstA), ty)
+    c99Str("; (void)")
+    c99IdentUid(name, len, uid)
+    c99Line(";")
+
+    let slot: i64 = emitLocs + emitLocCount * LocRecSize
+    set64(slot + LocName, name)
+    set64(slot + LocLen, len)
+    set64(slot + LocOff, uid)
+    set64(slot + LocFlags, 0)
+    set64(slot + LocType, ty)
+    emitLocCount += 1
+    return 0
+}
+
+fn c99AssignStmt(node: i64, depth: i64) -> i64 {
+    let name: i64 = astGet(node, AstName)
+    let len: i64 = astGet(node, AstNameLen)
+    mut dst: i64 = TyI64
+    let loc: i64 = emitFindLocal(name, len)
+    if loc >= 0 {
+        dst = get64(emitLocs + loc * LocRecSize + LocType)
+    } else {
+        let glob: i64 = emitFindGlob(name, len)
+        if glob >= 0 {
+            let rec: i64 = emitGlobs + glob * GlobRecSize
+            if get64(rec + GlobFlags) != 0 {
+                c99Err = C99ErrConst
+                return 0
+            }
+            dst = get64(rec + GlobType)
+        }
+    }
+    c99Indent(depth)
+    c99VarIdent(name, len)
+    c99Str(" = ")
+    c99ExprAs(astGet(node, AstA), dst)
+    return c99Line(";")
+}
+
+fn c99RetStmt(node: i64, depth: i64) -> i64 {
+    let val: i64 = astGet(node, AstA)
+    c99Indent(depth)
+    c99Str("return ")
+    if val != 0 {
+        c99ExprAs(val, emitRetType)
+    } else if typeWide(emitRetType) {
+        c99Str("rt_w_from64(0LL, 0)")
+    } else {
+        c99Str("0LL")
+    }
+    return c99Line(";")
+}
+
+fn c99IfStmt(node: i64, depth: i64) -> i64 {
+    c99Indent(depth)
+    c99Str("if (")
+    c99Truthy(astGet(node, AstA))
+    c99Line(")")
+    c99Stmt(astGet(node, AstB), depth)
+    let alt: i64 = astGet(node, AstC)
+    if alt != 0 {
+        c99Indent(depth)
+        c99Line("else")
+        c99Stmt(alt, depth)
+    }
+    return 0
+}
+
+fn c99WhileStmt(node: i64, depth: i64) -> i64 {
+    c99Indent(depth)
+    c99Str("while (")
+    c99Truthy(astGet(node, AstA))
+    c99Line(")")
+    return c99Stmt(astGet(node, AstB), depth)
+}
+
+share fn c99Stmt(node: i64, depth: i64) -> i64 {
+    if c99Err != 0 or node == 0 { return 0 }
+    when astGet(node, AstKind) {
+        Ast.Block  => { return c99BlockStmt(node, depth) }
+        Ast.Let    => { return c99LetStmt(node, depth) }
+        Ast.Assign => { return c99AssignStmt(node, depth) }
+        Ast.Ret    => { return c99RetStmt(node, depth) }
+        Ast.If     => { return c99IfStmt(node, depth) }
+        Ast.While  => { return c99WhileStmt(node, depth) }
+        Ast.Break  => {
+            c99Indent(depth)
+            return c99Line("break;")
+        }
+        Ast.Cont   => {
+            c99Indent(depth)
+            return c99Line("continue;")
+        }
+        Ast.ExprStmt => {
+            c99Indent(depth)
+            c99Str("(void)(")
+            c99Expr(astGet(node, AstA))
+            return c99Line(");")
+        }
+        _ => { return 0 }
+    }
+}

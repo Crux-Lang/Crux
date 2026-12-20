@@ -1,0 +1,149 @@
+summon {
+    ./harness
+    ssa/lower/module
+    ssa/verify
+    link/elf64
+    security
+}
+
+struct RelRunRes {
+    rc:    i64,
+    stats: OptStats
+}
+
+fn relRunErr(code: i64) -> RelRunRes {
+    return RelRunRes { rc: code, stats: optStatsNew() }
+}
+
+fn relCompileAndRun(tmpl: Ptr, binPath: Ptr, isRelease: bool) -> RelRunRes {
+    resetDiags()
+    let src: Ptr = makeCode(tmpl)
+    registerDiagFile(0, "rel_test.rx", src, str_len(src))
+    let ts: Ptr = lexSource(0, src, str_len(src), true)
+    let tree: Ptr = parseModule(ts)
+    if hasDiagErrors() {
+        return relRunErr(-2001)
+    }
+    let trees: Ptr = mem_alloc(8)
+    let fids: Ptr = mem_alloc(8)
+    set64(trees, tree)
+    set64(fids, 0)
+    if not typeCheckProgram(trees, fids, 1) {
+        return relRunErr(-2002)
+    }
+    lowerProgram()
+    if verifyIrModule() != 0 {
+        return relRunErr(-2003)
+    }
+
+    mut stats: OptStats = optStatsNew()
+    if isRelease {
+        stats = runReleaseOptPipeline()
+        if not compileReleaseX64Module() {
+            return relRunErr(-2004)
+        }
+    } else {
+        if not compileDevX64Module() {
+            return relRunErr(-2004)
+        }
+    }
+    if certifyIr(isRelease, stats.wipesAfter == stats.wipesBefore) != CertOk {
+        return relRunErr(-2005)
+    }
+    let img: Ptr = linkElf64X64()
+    if certifyElf64(img, elfOutLen) != CertOk {
+        return relRunErr(-2006)
+    }
+    if w128VerifyElfBuf(img, elfOutLen) != W128_OK {
+        return relRunErr(-2008)
+    }
+    if eiaVerifyContainer(img, elfOutLen) != EIA_OK {
+        return relRunErr(-2009)
+    }
+    if not write_whole_file(binPath, img, elfOutLen, 493) {
+        return relRunErr(-2007)
+    }
+    let rc: i64 = runBinary(binPath)
+    os_unlink(binPath)
+    return RelRunRes { rc: rc, stats: stats }
+}
+
+share fn runReleaseTests() -> i64 {
+    put_str("[Release] Optimizer passes, code-size shrink, secret wipes, and parity\n")
+
+    let loopSrc: Ptr =
+        str_join(
+            "fn main() -> i64 $ let arr = [5, 10, 15, 20, 25]\n let dead_c: i64 = (10 + 20) * 3 - 90\n",
+            str_join(
+                " mut sum: i64 = 0\n for i of 0..arr.len $ sum += arr[i] + dead_c `\n",
+                " if false $ return 99 `\n return sum `\n"
+            )
+        )
+    let runDev: RelRunRes = relCompileAndRun(loopSrc, "/tmp/rel_o0", false)
+    let lenDev: i64 = mcLen
+    let runRel: RelRunRes = relCompileAndRun(loopSrc, "/tmp/rel_o2", true)
+    let lenRel: i64 = mcLen
+    let loopSt: OptStats = runRel.stats
+
+    checkEq("loop+BCE dev == 75",                         runDev.rc, 75)
+    checkEq("loop+BCE release == 75",                     runRel.rc, 75)
+    checkTrue("mem forward pass forwarded > 0",           loopSt.memForwarded > 0)
+    checkTrue("constant folding folded > 0",              loopSt.instFolded > 0)
+    checkTrue("dead-code elimination removed > 0",        loopSt.dceRemoved > 0)
+    checkTrue("bounds-check elimination removed >= 1",    loopSt.boundsElim >= 1)
+    checkTrue("dead block pruning removed >= 2",          loopSt.deadBlocks >= 2)
+    checkTrue("release codegen shrank .text vs dev",      lenRel < lenDev)
+    checkTrue("immediate folding fired > 0",              relStatImmFold > 0)
+    checkTrue("fallthrough jump elision fired > 0",       relStatFallthru > 0)
+
+    let secSrc: Ptr =
+        str_join(
+            str_join(
+                "fn secret_work(flag: secret bool, a: secret i64, b: secret i64) -> i64 $ with secret ",
+                "extent vault(cap: 256) $ let picked: secret i64 = ct_select(flag, a, b)\n"
+            ),
+            str_join(
+                " return release_secret(picked) `\n return 0 `\n",
+                "fn main() -> i64 $ return secret_work(true, 42, 7) + secret_work(false, 99, 13) `\n"
+            )
+        )
+    let sec0: RelRunRes = relCompileAndRun(secSrc, "/tmp/rel_s0", false)
+    let sec2: RelRunRes = relCompileAndRun(secSrc, "/tmp/rel_s2", true)
+    let secSt: OptStats = sec2.stats
+
+    checkEq("secret+wipe dev == 55",                     sec0.rc, 55)
+    checkEq("secret+wipe release == 55",                 sec2.rc, 55)
+    checkTrue(
+        "OpWipe survived release pipeline intact",
+        secSt.wipesBefore > 0 and secSt.wipesAfter == secSt.wipesBefore
+    )
+    checkTrue("secret fn epilogue scrubbed (>= 1)",      relSecWipedFns >= 1)
+
+    let parSrc: Ptr =
+        str_join(
+            str_join(
+                "bake fn pure_calc(a: i64, b: i64, k: i64) -> i64 $ mut acc: i64 = 0\n mut i: i64 = 0\n",
+                str_join(
+                    " while i < k $ let inv: i64 = a * 7 + b\n acc += inv ^ (i << 1)\n i += 1 `\n",
+                    " return acc & 127 `\nconst BAKED: i64 = pure_calc(3, 5, 6)\n"
+                )
+            ),
+            str_join(
+                str_join(
+                    "fn runtime_calc(a: i64, b: i64, k: i64) -> i64 $ mut acc: i64 = 0\n mut i: i64 = 0\n",
+                    " while i < k $ let inv: i64 = a * 7 + b\n acc += inv ^ (i << 1)\n i += 1 `\n"
+                ),
+                str_join(
+                    " return acc & 127 `\nfn main() -> i64 $ let rt: i64 = runtime_calc(3, 5, 6)\n",
+                    " if rt == BAKED $ return rt `\n return 99 `\n"
+                )
+            )
+        )
+    let d0: RelRunRes = relCompileAndRun(parSrc, "/tmp/rel_d0", false)
+    let d2: RelRunRes = relCompileAndRun(parSrc, "/tmp/rel_d2", true)
+    let parSt: OptStats = d2.stats
+    checkEq("3-way parity (bake VM == dev == release)",  d2.rc, d0.rc)
+    checkTrue("runtime matched baked constant (!= 99)",  d2.rc != 99 and d2.rc > 0)
+    checkTrue("LICM hoisted loop-invariant expr (>= 1)", parSt.hoisted >= 1)
+    return 0
+}

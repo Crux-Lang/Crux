@@ -1,0 +1,145 @@
+// Shared PE32+ header constants, unwind metadata builder, and Windows/UEFI entry stubs.
+
+summon {
+    ssa/builders
+    eia/contract
+    pe/reloc
+    pe/iat
+    ./unwind
+    ./elfhdr
+}
+
+share const PeImageBase: i64  = 0x140000000
+share const PeSectAlign: i64  = 4096
+share const PeFileAlign: i64  = 512
+share const PeHdrOff: i64     = 0x40
+share const PeArchAmd64: i64  = 0x8664
+share const PeArchArm64: i64  = 0xAA64
+share const PeMagicPlus: i64  = 0x020B
+share const PeExecLarge: i64  = 0x0022
+share const PeNxAslr: i64     = 0x8160
+share const PeSubsysCon: i64  = 3
+share const PeSubsysUefi: i64 = 10
+share const PeScnRdata: i64   = 0x40000040
+share const PeScnText: i64    = 0x60000020
+share const PeScnData: i64    = 0xC0000040
+share const PeScnDiscard: i64 = 0x42000040
+
+// Round an offset or size up to a power-of-two alignment.
+share fn peAlign(val: i64, align: i64) -> i64 { return (val + align - 1) & (-align) }
+
+share fn writePeSection(
+    img: Ptr, off: i64, name: Ptr, nameLen: i64, virtSz: i64, rva: i64, rawSz: i64, rawOff: i64, flags: i64
+) {
+    mem_copy(img + off, name, nameLen)
+    set32(img + off + 8, virtSz)
+    set32(img + off + 12, rva)
+    set32(img + off + 16, rawSz)
+    set32(img + off + 20, rawOff)
+    set32(img + off + 36, flags)
+}
+
+share fn writeDataDir(img: Ptr, ddOff: i64, idx: i64, rva: i64, size: i64) {
+    set32(img + ddOff + idx * 8, rva)
+    set32(img + ddOff + idx * 8 + 4, size)
+}
+
+share struct PeFnMeta {
+    ptr:   Ptr,
+    count: i64
+}
+
+share fn buildPeFnMeta(textLen: i64) -> PeFnMeta {
+    mut count: i64 = 0
+    let meta: Ptr = mem_alloc((irFnCount + 2) * 24)
+    for i of 0..irFnCount {
+        let off: i64 = get64(mcFnOffs + i * 8)
+        if off <= 0 and i > 0 { continue }
+        mut size: i64 = textLen - off
+        for j of 0..irFnCount {
+            let next: i64 = get64(mcFnOffs + j * 8)
+            if next > off and next - off < size { size = next - off }
+        }
+        if size <= 0 { continue }
+        let rec: Ptr = meta + count * 24
+        set64(rec + 0, off)
+        set64(rec + 8, size)
+        set64(rec + 16, 12)
+        count += 1
+    }
+    if count == 0 {
+        set64(meta + 0, 0)
+        set64(meta + 8, textLen)
+        set64(meta + 16, 8)
+        count = 1
+    }
+    let tmp: Ptr = mem_alloc(24)
+    for i of 1..count {
+        mem_copy(tmp, meta + i * 24, 24)
+        let key: i64 = get64(tmp)
+        mut j: i64 = i - 1
+        while j >= 0 and get64(meta + j * 24) > key {
+            mem_copy(meta + (j + 1) * 24, meta + j * 24, 24)
+            j -= 1
+        }
+        mem_copy(meta + (j + 1) * 24, tmp, 24)
+    }
+    return PeFnMeta { ptr: meta, count: count }
+}
+
+share fn emitPeX64Stub(buf: Ptr, off: i64, textRva: i64, mainOff: i64, iatExitRva: i64, isUefi: bool) -> i64 {
+    set16(buf + off + 0, 0x5657)
+    set32(buf + off + 2, 0x28EC8348)
+    set8(buf + off + 6, 0xE8)
+    set32(buf + off + 7, mainOff - (off + 11))
+    if isUefi {
+        set32(buf + off + 11, 0x28C48348)
+        set8(buf + off + 15, 0x5E)
+        set8(buf + off + 16, 0x5F)
+        set8(buf + off + 17, 0xC3)
+        return 18
+    }
+    set32(buf + off + 11, 0xFFC18948)
+    set8(buf + off + 15, 0x15)
+    set32(buf + off + 16, iatExitRva - (textRva + off + 20))
+    set16(buf + off + 20, 0x0B0F)
+    return 22
+}
+
+share fn emitPeArm64Stub(buf: Ptr, off: i64, textRva: i64, mainOff: i64, iatExitRva: i64) -> i64 {
+    set32(buf + off + 0, 0xA9BF7BFD)
+    let blDisp: i64 = (mainOff - (off + 4)) >> 2
+    set32(buf + off + 4, 0x94000000 | (blDisp & 0x3FFFFFF))
+    let pcRva: i64 = textRva + off + 8
+    let pageDelta: i64 = (iatExitRva & (-4096)) - (pcRva & (-4096))
+    let immlo: i64 = (pageDelta >> 12) & 3
+    let immhi: i64 = (pageDelta >> 14) & 0x7FFFF
+    set32(buf + off + 8, 0x90000010 | (immlo << 29) | (immhi << 5))
+    let imm12: i64 = (iatExitRva & 0xFFF) >> 3
+    set32(buf + off + 12, 0xF9400210 | ((imm12 & 0xFFF) << 10))
+    set32(buf + off + 16, 0xD63F0200)
+    set32(buf + off + 20, 0xD4200000)
+    return 24
+}
+
+// Patch text relocations for x86-64 or ARM64 PE32+.
+share fn patchPe64Relocs(isArm64: bool, roRva: i64, textRva: i64, dataRva: i64) {
+    if isArm64 {
+        patchRelocs(ElfArchArm64, PeImageBase + roRva, PeImageBase + textRva, PeImageBase + dataRva)
+        return
+    }
+    for i of 0..mcRelCnt {
+        let rec: Ptr  = mcRels + i * 24
+        let kind: i64 = get64(rec + McRlKind)
+        let off: i64  = get64(rec + McRlOff)
+        let tgt: i64  = get64(rec + McRlTgt)
+        let rip: i64  = textRva + off + 4
+        if kind == McRelCall or kind == McRelFaddr {
+            mcPatch4(off, (textRva + get64(mcFnOffs + tgt * 8)) - rip)
+        } else if kind == McRelRodata {
+            mcPatch4(off, (roRva + tgt) - rip)
+        } else if kind == McRelData {
+            mcPatch4(off, (dataRva + tgt * 8) - rip)
+        }
+    }
+}

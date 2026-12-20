@@ -1,0 +1,78 @@
+summon bootstrap/core/bytes
+summon bootstrap/core/blake3
+
+// Capability permission bit flags.
+share const CapFlagRead:  i64 = 1
+share const CapFlagWrite: i64 = 2
+share const CapFlagExec:  i64 = 4
+share const CapFlagNet:   i64 = 8
+share const CapFlagAdmin: i64 = 16
+
+share struct CapToken {
+    resourceId: i64,
+    rights:     i64,
+    expiryNs:   i64,
+    depth:      i64,
+    mac:        Ptr
+}
+
+// Compute the keyed BLAKE3 authentication tag for a token header.
+fn capComputeMac(secretKey: Ptr, resourceId: i64, rights: i64, expiryNs: i64, depth: i64, outMac: Ptr) -> i64 {
+    let buf: Ptr = mem_alloc(64)
+    mem_copy(buf, secretKey, 32)
+    set64(buf + 32, resourceId)
+    set64(buf + 40, rights)
+    set64(buf + 48, expiryNs)
+    set64(buf + 56, depth)
+    return blake3_domain("CRUX:CAP:TOKEN:v1", buf, 64, outMac)
+}
+
+share fn capMint(secretKey: Ptr, resourceId: i64, rights: i64, expiryNs: i64) -> CapToken {
+    let mac: Ptr = mem_alloc(32)
+    capComputeMac(secretKey, resourceId, rights, expiryNs, 0, mac)
+    return CapToken {
+        resourceId: resourceId,
+        rights:     rights,
+        expiryNs:   expiryNs,
+        depth:      0,
+        mac:        mac
+    }
+}
+
+share fn CapToken.attenuate(secretKey: Ptr, allowedRights: i64, maxExpiryNs: i64) -> CapToken {
+    let childRights: i64 = .rights & allowedRights
+    mut childExp: i64 = .expiryNs
+    if maxExpiryNs < childExp {
+        childExp = maxExpiryNs
+    }
+    let childDepth: i64 = .depth + 1
+    let mac: Ptr = mem_alloc(32)
+    capComputeMac(secretKey, .resourceId, childRights, childExp, childDepth, mac)
+    return CapToken {
+        resourceId: .resourceId,
+        rights:     childRights,
+        expiryNs:   childExp,
+        depth:      childDepth,
+        mac:        mac
+    }
+}
+
+// Verify token expiry, required rights, and constant-time MAC authenticity.
+share fn CapToken.verify(secretKey: Ptr, requiredRights: i64, nowNs: i64) -> bool {
+    if .mac == 0 {
+        return false
+    }
+    if nowNs > .expiryNs {
+        return false
+    }
+    if (.rights & requiredRights) != requiredRights {
+        return false
+    }
+    let expect: Ptr = mem_alloc(32)
+    capComputeMac(secretKey, .resourceId, .rights, .expiryNs, .depth, expect)
+    mut diff: i64 = 0
+    for i of 0..32 {
+        diff |= get8(expect + i) ^ get8(.mac + i)
+    }
+    return diff == 0
+}

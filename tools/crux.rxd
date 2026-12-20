@@ -1,0 +1,30 @@
+// Crux Developer Tooling Manifest (RXD v1)
+
+pkg: {
+    name: "@crux/tools"
+    version: "0.1.0"
+    edition: "2026"
+    license: "MIT"
+    entry: "main.rx"
+}
+
+limits: {
+    arena_budget: 128MB
+    foreign_files: 0
+}
+
+tools: {
+    fmt: "fmt.rx"
+    lint: "lint.rx"
+    doc: "doc.rx"
+    rxd_codegen: "rxd/codegen.rx"
+    rxd_reverse: "rxd/reverse.rx"
+    pkg_semver: "pkg/semver.rx"
+    pkg_resolver: "pkg/resolver.rx"
+    pkg_firewall: "pkg/firewall.rx"
+    pkg_lockfile: "pkg/lockfile.rx"
+    pkg_sbom: "pkg/sbom.rx"
+    pkg_registry: "pkg/registry.rx"
+    repl: "repl.rx"
+    tests: "tests/run_all.rx"
+}

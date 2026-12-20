@@ -1,0 +1,108 @@
+summon bootstrap/core/bytes
+
+// Cacheline-padded deque header layout (192 bytes).
+const WsHdrBytes: i64 = 192
+const WsOffTop:   i64 = 0
+const WsOffBot:   i64 = 64
+const WsOffMask:  i64 = 128
+const WsOffBuf:   i64 = 136
+
+// Result codes returned by wsNextTask.
+share const WsNone:  i64 = 0
+share const WsLocal: i64 = 1
+share const WsStole: i64 = 2
+
+share alias WorkDeque = i64
+
+// Round capacity up to a power of two (>= 2).
+fn wsPow2(cap: i64) -> i64 {
+    mut size: i64 = 2
+    while size < cap {
+        size = size << 1
+    }
+    return size
+}
+
+share fn wsDequeNew(cap: i64) -> WorkDeque {
+    let slots: i64 = wsPow2(cap)
+    let deque: WorkDeque = mem_alloc(WsHdrBytes)
+    let buf: Ptr = mem_alloc(slots * 8)
+    mem_zero(deque, WsHdrBytes)
+    mem_zero(buf, slots * 8)
+    set64(deque + WsOffMask, slots - 1)
+    set64(deque + WsOffBuf, buf)
+    return deque
+}
+
+share fn wsPush(deque: WorkDeque, taskId: i64) -> i64 {
+    if deque == 0 {
+        return 0
+    }
+    let top: i64 = get64(deque + WsOffTop)
+    let bot: i64 = get64(deque + WsOffBot)
+    let mask: i64 = get64(deque + WsOffMask)
+    if (bot - top) > mask {
+        return 0
+    }
+    let buf: Ptr = get64(deque + WsOffBuf)
+    set64(buf + (bot & mask) * 8, taskId)
+    set64(deque + WsOffBot, bot + 1)
+    return 1
+}
+
+share fn wsPop(deque: WorkDeque, outPtr: Ptr) -> i64 {
+    if deque == 0 {
+        return 0
+    }
+    let top: i64 = get64(deque + WsOffTop)
+    let bot: i64 = get64(deque + WsOffBot)
+    if bot <= top {
+        return 0
+    }
+    let nextBot: i64 = bot - 1
+    let mask: i64 = get64(deque + WsOffMask)
+    let buf: Ptr = get64(deque + WsOffBuf)
+    set64(outPtr, get64(buf + (nextBot & mask) * 8))
+    set64(deque + WsOffBot, nextBot)
+    return 1
+}
+
+// Steal the oldest task ID from the top of another worker's deque.
+share fn wsSteal(deque: WorkDeque, outPtr: Ptr) -> i64 {
+    if deque == 0 {
+        return 0
+    }
+    let top: i64 = get64(deque + WsOffTop)
+    let bot: i64 = get64(deque + WsOffBot)
+    if top >= bot {
+        return 0
+    }
+    let mask: i64 = get64(deque + WsOffMask)
+    let buf: Ptr = get64(deque + WsOffBuf)
+    set64(outPtr, get64(buf + (top & mask) * 8))
+    set64(deque + WsOffTop, top + 1)
+    return 1
+}
+
+share fn wsLen(deque: WorkDeque) -> i64 {
+    if deque == 0 {
+        return 0
+    }
+    return get64(deque + WsOffBot) - get64(deque + WsOffTop)
+}
+
+share fn wsNextTask(deques: Ptr, numWorkers: i64, workerId: i64, outPtr: Ptr) -> i64 {
+    if numWorkers <= 0 or workerId < 0 or workerId >= numWorkers {
+        return WsNone
+    }
+    if wsPop(get64(deques + workerId * 8), outPtr) == 1 {
+        return WsLocal
+    }
+    for offset of 1..numWorkers {
+        let peer: i64 = (workerId + offset) % numWorkers
+        if wsSteal(get64(deques + peer * 8), outPtr) == 1 {
+            return WsStole
+        }
+    }
+    return WsNone
+}

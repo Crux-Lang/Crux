@@ -1,0 +1,206 @@
+summon opt {
+    analysis/calls
+    cost
+    stats
+    passes/fold
+}
+
+const MaxTcoInsts: i64 = 262144
+
+share mut tcoTailFlag: Ptr = 0
+
+// Estimate machine code byte size of a function for inline cache budgeting
+fn estHotBytes(fnId: FnId) -> i64 {
+    return irFnInstCount(fnId) * 4
+}
+
+struct LeafMatch {
+    matched: bool,
+    val:     i64
+}
+
+fn matchConstLeaf(fnId: FnId) -> LeafMatch {
+    let miss: LeafMatch = LeafMatch { matched: false, val: 0 }
+    if irFnIsSecret(fnId) or irFnBlockCount(fnId) != 1 { return miss }
+    let blk: BlockId = irFnBlockStart(fnId)
+    let tail: InstId = blockTail(blk)
+    if tail == 0 or instOp(tail) != OpRet { return miss }
+    mut cur: InstId = blockHead(blk)
+    mut count: i64 = 0
+    while cur != 0 and cur != tail {
+        let op: i64 = instOp(cur)
+        if op != OpNop and op != OpIConst and op != OpAlloca and op != OpStore64 and op != OpCopy { return miss }
+        if op == OpStore64 and (refTag(instA(cur)) != RefTagInst or instOp(refIdx(instA(cur))) != OpAlloca) {
+            return miss
+        }
+        count += 1
+        if count > 16 { return miss }
+        cur = instNext(cur)
+    }
+    let retVal: SsaRef = resolveCopyRef(instA(tail))
+    if isIConstRef(retVal) {
+        return LeafMatch { matched: true, val: iConstVal(retVal) }
+    }
+    return miss
+}
+
+fn isParamIdentLeaf(fnId: FnId) -> bool {
+    if irFnIsSecret(fnId) or irFnBlockCount(fnId) != 1 or irFnParamCount(fnId) != 1 { return false }
+    let blk: BlockId = irFnBlockStart(fnId)
+    let tail: InstId = blockTail(blk)
+    if tail == 0 or instOp(tail) != OpRet { return false }
+    let retVal: SsaRef = resolveCopyRef(instA(tail))
+    if refTag(retVal) == RefTagParam and refIdx(retVal) == 0 {
+        mut cur: InstId = blockHead(blk)
+        while cur != 0 and cur != tail {
+            let op: i64 = instOp(cur)
+            if op != OpNop and op != OpAlloca and op != OpCopy and op != OpIConst and op != OpStore64 { return false }
+            if op == OpStore64 and (refTag(instA(cur)) != RefTagInst or instOp(refIdx(instA(cur))) != OpAlloca) {
+                return false
+            }
+            cur = instNext(cur)
+        }
+        return true
+    }
+    return false
+}
+
+fn matchBinopLeaf(fnId: FnId) -> LeafMatch {
+    let miss: LeafMatch = LeafMatch { matched: false, val: 0 }
+    if irFnIsSecret(fnId) or irFnBlockCount(fnId) != 1 or irFnParamCount(fnId) != 2 { return miss }
+    let blk: BlockId = irFnBlockStart(fnId)
+    let tail: InstId = blockTail(blk)
+    if tail == 0 or instOp(tail) != OpRet { return miss }
+    let retVal: SsaRef = resolveCopyRef(instA(tail))
+    if refTag(retVal) != RefTagInst { return miss }
+    let rid: InstId = refIdx(retVal)
+    let rop: i64 = instOp(rid)
+    if rop != OpAdd and rop != OpSub and rop != OpMul and rop != OpAnd and rop != OpOr and rop != OpXor { return miss }
+    if instA(rid) != makeParamRef(0) or instB(rid) != makeParamRef(1) { return miss }
+    mut cur: InstId = blockHead(blk)
+    while cur != 0 and cur != tail {
+        let op: i64 = instOp(cur)
+        if cur != rid and op != OpNop and op != OpAlloca and op != OpCopy and op != OpIConst and op != OpStore64 {
+            return miss
+        }
+        if op == OpStore64 and (refTag(instA(cur)) != RefTagInst or instOp(refIdx(instA(cur))) != OpAlloca) {
+            return miss
+        }
+        cur = instNext(cur)
+    }
+    return LeafMatch { matched: true, val: rop }
+}
+
+share fn runInlinePass(mut stats: OptStats) -> i64 {
+    if irFnCount <= 0 { return 0 }
+    buildCallGraph()
+
+    let leafKind: Ptr = mem_alloc(irFnCount)
+    let leafVal: Ptr = mem_alloc(irFnCount * 8)
+    mem_zero(leafKind, irFnCount)
+
+    for oi of 0..irFnCount {
+        let fid: FnId = get32(cgSccOrder + oi * 4)
+        if fid == irEntryFn or fnIsRecursive(fid) { continue }
+        let constHit: LeafMatch = matchConstLeaf(fid)
+        if constHit.matched {
+            set8(leafKind + fid, 1)
+            set64(leafVal + fid * 8, constHit.val)
+        } else if isParamIdentLeaf(fid) {
+            set8(leafKind + fid, 2)
+        } else {
+            let binHit: LeafMatch = matchBinopLeaf(fid)
+            if binHit.matched {
+                set8(leafKind + fid, 3)
+                set64(leafVal + fid * 8, binHit.val)
+            }
+        }
+    }
+
+    for oi of 0..irFnCount {
+        let fid: FnId = get32(cgSccOrder + oi * 4)
+        let callerBytes: i64 = estHotBytes(fid)
+        let start: BlockId = irFnBlockStart(fid)
+        let end: BlockId = start + irFnBlockCount(fid)
+        for blk of start..end {
+            mut id: InstId = blockHead(blk)
+            while id != 0 {
+                if instOp(id) == OpCall and (instSec(id) & (SecFlagVolatile | SecFlagSecret)) == 0 {
+                    let tgt: FnId = instImm(id)
+                    let nextId: InstId = instNext(id)
+                    let hasErrFlag: bool = nextId != 0 and instOp(nextId) == OpErrFlag
+                    if tgt >= 0 and tgt < irFnCount and not hasErrFlag {
+                        let lk: i64 = get8(leafKind + tgt)
+                        if lk != 0 {
+                            let singleCaller: bool = fnCallerCount(tgt) == 1 and not fnIsAddrTaken(tgt)
+                            if shouldInlineFn(4, 1, callerBytes, estHotBytes(tgt), singleCaller) {
+                                if lk == 1 {
+                                    setInstOp(id, OpIConst)
+                                    setInstA(id, RefNone)
+                                    setInstB(id, RefNone)
+                                    setInstImm(id, get64(leafVal + tgt * 8))
+                                    stats.inlined += 1
+                                } else if lk == 2 and instB(id) == 1 {
+                                    setInstOp(id, OpCopy)
+                                    setInstA(id, irArgAt(instA(id), 0))
+                                    setInstB(id, RefNone)
+                                    stats.inlined += 1
+                                } else if lk == 3 and instB(id) == 2 {
+                                    let a0: SsaRef = irArgAt(instA(id), 0)
+                                    let a1: SsaRef = irArgAt(instA(id), 1)
+                                    setInstOp(id, get64(leafVal + tgt * 8))
+                                    setInstA(id, a0)
+                                    setInstB(id, a1)
+                                    setInstImm(id, 0)
+                                    stats.inlined += 1
+                                }
+                            }
+                        }
+                    }
+                }
+                id = instNext(id)
+            }
+        }
+    }
+    return stats.inlined
+}
+
+share fn isTailCallInst(id: InstId) -> bool {
+    return tcoTailFlag != 0 and id > 0 and id < MaxTcoInsts and get8(tcoTailFlag + id) != 0
+}
+
+// Identify self-recursive tail calls eligible for loop jump lowering
+share fn analyzeTailCalls(fnId: FnId, mut stats: OptStats) -> i64 {
+    if tcoTailFlag == 0 {
+        tcoTailFlag = mem_alloc(MaxTcoInsts)
+        mem_zero(tcoTailFlag, MaxTcoInsts)
+    }
+    let iStart: InstId = irFnInstStart(fnId)
+    let iCount: i64 = irFnInstCount(fnId)
+    for id of iStart..(iStart + iCount) {
+        if id > 0 and id < MaxTcoInsts { set8(tcoTailFlag + id, 0) }
+    }
+    if irFnIsSecret(fnId) or irFnBlockCount(fnId) < 2 { return 0 }
+    let paramCount: i64 = irFnParamCount(fnId)
+    if paramCount <= 0 or paramCount > 6 { return 0 }
+
+    let bStart: BlockId = irFnBlockStart(fnId)
+    let bEnd: BlockId = bStart + irFnBlockCount(fnId)
+    mut found: i64 = 0
+    for blk of bStart..bEnd {
+        let tail: InstId = blockTail(blk)
+        if tail == 0 or instOp(tail) != OpRet { continue }
+        let retRef: SsaRef = instA(tail)
+        if refTag(retRef) != RefTagInst { continue }
+        let cid: InstId = refIdx(retRef)
+        if instOp(cid) == OpCall and instNext(cid) == tail and instB(cid) <= 6 {
+            let tgt: FnId = instImm(cid)
+            if tgt == fnId and not irFnIsSecret(tgt) and instB(cid) == paramCount {
+                set8(tcoTailFlag + cid, 1)
+                found += 1
+                stats.tcoRewritten += 1
+            }
+        }
+    }
+    return found
+}

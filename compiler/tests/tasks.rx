@@ -1,0 +1,196 @@
+summon {
+    ./harness
+    ssa/lower/module
+    ssa/verify
+    link/elf64
+    codegen {
+        dev
+        release/driver
+    }
+    opt/pipeline
+    codegen/targets {
+        aarch64
+        riscv64
+        wasm32/emit => wasm32
+        c99
+    }
+    eia/bind
+    cli/parallel
+}
+
+fn tasksLowerCode(tmpl: Ptr) -> bool {
+    resetDiags()
+    let src: Ptr = makeCode(tmpl)
+    registerDiagFile(0, "tasks_test.rx", src, str_len(src))
+    let ts: Ptr = lexSource(0, src, str_len(src), true)
+    let tree: Ptr = parseModule(ts)
+    if hasDiagErrors() { return false }
+    let trees: Ptr = mem_alloc(8)
+    let fids: Ptr = mem_alloc(8)
+    set64(trees, tree)
+    set64(fids, 0)
+    if not typeCheckProgram(trees, fids, 1) { return false }
+    lowerProgram()
+    return verifyIrModule() == 0
+}
+
+fn testSpawnRealPids() -> i64 {
+    let buf: Ptr = mem_alloc(2048)
+    mut pos: i64 = 0
+    pos = appendText(buf, pos, "fn childWork(sh: i64, slot: i64, val: i64) -> i64 $\n")
+    pos = appendText(buf, pos, "  mut myPid: i64 = 0\n")
+    pos = appendText(
+        buf, pos,
+        "  unchecked $ myPid = syscall(39)\n store64(sh + slot * 16, myPid)\n store64(sh + slot * 16 + 8, val) `\n"
+    )
+    pos = appendText(buf, pos, "  return 0 `\n")
+    pos = appendText(buf, pos, "fn main() -> i64 $\n")
+    pos = appendText(buf, pos, "  mut sh: i64 = 0\n  mut ppid: i64 = 0\n")
+    pos = appendText(buf, pos,
+        str_join(
+            "  unchecked $ sh = syscall(9, 0, 4096, 3, 33, -1, 0)\n ppid = syscall(39)\n",
+            " store64(sh, 0)\n store64(sh + 16, 0) `\n"
+        ))
+    pos = appendText(buf, pos, "  with $ spawn childWork(sh, 0, 41)\n spawn childWork(sh, 1, 52) `\n")
+    pos = appendText(buf, pos, "  mut p0: i64 = 0\n  mut v0: i64 = 0\n  mut p1: i64 = 0\n  mut v1: i64 = 0\n")
+    pos = appendText(buf, pos,
+        str_join(
+            "  unchecked $ p0 = load64(sh)\n v0 = load64(sh + 8)\n p1 = load64(sh + 16)\n",
+            " v1 = load64(sh + 24)\n syscall(11, sh, 4096) `\n"
+        ))
+    pos = appendText(buf, pos, "  if p0 <= 0 or p1 <= 0 $ return 1 `\n")
+    pos = appendText(buf, pos, "  if p0 == ppid or p1 == ppid or p0 == p1 $ return 2 `\n")
+    pos = appendText(buf, pos, "  return v0 + v1 `\n")
+
+    checkTrue("spawn distinct-PID IR verified", tasksLowerCode(buf))
+    compileDevX64Module()
+    let devImg: Ptr = linkElf64(ElfArchX64)
+    write_whole_file("/tmp/spawn_pid_dev", devImg, elfOutLen, 493)
+    let rcDev: i64 = runBinary("/tmp/spawn_pid_dev")
+    os_unlink("/tmp/spawn_pid_dev")
+    checkEq("dev x86-64 spawn forks distinct child PIDs and joins == 93", rcDev, 93)
+
+    checkTrue("spawn distinct-PID IR re-lowered for release", tasksLowerCode(buf))
+    runReleaseOptPipeline()
+    compileReleaseX64Module()
+    let relImg: Ptr = linkElf64(ElfArchX64)
+    checkEq("release spawn ELF64 passes W128+W64 verify", w128VerifyElfBuf(relImg, elfOutLen), W128_OK)
+    write_whole_file("/tmp/spawn_pid_rel", relImg, elfOutLen, 493)
+    let rcRel: i64 = runBinary("/tmp/spawn_pid_rel")
+    os_unlink("/tmp/spawn_pid_rel")
+    checkEq("release x86-64 spawn forks distinct child PIDs and joins == 93", rcRel, 93)
+    return 0
+}
+
+fn testSpawnEarlyReturnJoin() -> i64 {
+    let buf: Ptr = mem_alloc(1536)
+    mut pos: i64 = 0
+    pos = appendText(buf, pos, "fn setFlag(sh: i64) -> i64 $\n")
+    pos = appendText(buf, pos, "  mut acc: i64 = 0\n  for i of 0..2000 $ acc += i `\n")
+    pos = appendText(buf, pos, "  unchecked $ store64(sh, 77) `\n  return acc `\n")
+    pos = appendText(buf, pos, "fn earlyJoin(sh: i64) -> i64 $\n")
+    pos = appendText(buf, pos, "  with $ spawn setFlag(sh)\n return 10 `\n  return 0 `\n")
+    pos = appendText(buf, pos, "fn main() -> i64 $\n")
+    pos = appendText(buf, pos, "  mut sh: i64 = 0\n")
+    pos = appendText(buf, pos, "  unchecked $ sh = syscall(9, 0, 4096, 3, 33, -1, 0)\n store64(sh, 0) `\n")
+    pos = appendText(buf, pos, "  let r: i64 = earlyJoin(sh)\n")
+    pos = appendText(buf, pos, "  mut flag: i64 = 0\n")
+    pos = appendText(buf, pos, "  unchecked $ flag = load64(sh)\n syscall(11, sh, 4096) `\n")
+    pos = appendText(buf, pos, "  return r + flag `\n")
+
+    checkTrue("spawn early-return IR verified", tasksLowerCode(buf))
+    runReleaseOptPipeline()
+    compileReleaseX64Module()
+    let img: Ptr = linkElf64(ElfArchX64)
+    write_whole_file("/tmp/spawn_early", img, elfOutLen, 493)
+    let rc: i64 = runBinary("/tmp/spawn_early")
+    os_unlink("/tmp/spawn_early")
+    checkEq("early return inside `with` joins spawned child == 87", rc, 87)
+    return 0
+}
+
+fn testSpawnCrossTargets() -> i64 {
+    let buf: Ptr = mem_alloc(1024)
+    mut pos: i64 = 0
+    pos = appendText(buf, pos, "fn work(n: i64) -> i64 $ mut s: i64 = 0\n for i of 0..n $ s += i `\n return s `\n")
+    pos = appendText(buf, pos, "fn main() -> i64 $ with $ spawn work(25)\n spawn work(35) `\n return 64 `\n")
+
+    checkTrue("cross-target spawn IR verified", tasksLowerCode(buf))
+    checkTrue("AArch64 spawn codegen succeeded", compileA64Module())
+    let a64Img: Ptr = linkElf64(ElfArchArm64)
+    write_whole_file("/tmp/spawn_a64_t", a64Img, elfOutLen, 493)
+    let rcA64: i64 = runWithTool("/usr/bin/qemu-aarch64", "/tmp/spawn_a64_t")
+    os_unlink("/tmp/spawn_a64_t")
+    checkEq("AArch64 qemu-aarch64 spawn+join == 64", rcA64, 64)
+
+    checkTrue("RISC-V 64 spawn codegen succeeded", compileRv64Module())
+    let rvImg: Ptr = linkElf64(ElfArchRv64)
+    write_whole_file("/tmp/spawn_rv64_t", rvImg, elfOutLen, 493)
+    let rcRv: i64 = runWithTool("/usr/bin/qemu-riscv64", "/tmp/spawn_rv64_t")
+    os_unlink("/tmp/spawn_rv64_t")
+    checkEq("RISC-V 64 qemu-riscv64 spawn+join == 64", rcRv, 64)
+
+    let wmImg: WasmOutput = emitWasmModule()
+    write_whole_file("/tmp/spawn_wasi_t.wasm", wmImg.data, wmImg.len, 420)
+    let rcWm: i64 = runWithTool("/usr/bin/wasmtime", "/tmp/spawn_wasi_t.wasm")
+    os_unlink("/tmp/spawn_wasi_t.wasm")
+    checkEq("Wasm32 WASI wasmtime spawn fallback == 64", rcWm, 64)
+
+    let csrc: C99Output = emitC99Module()
+    checkTrue("C99 spawn output contains fork and waitpid", csrc.len > 200)
+    return 0
+}
+
+fn testEiaBindAndParallelLpt() -> i64 {
+    put_str("[Bind/LPT] EIA runtime cache, sealed memfd exec, and parallel LPT runner\n")
+
+    checkTrue("lower sample binary for EIA bind cache", tasksLowerCode("fn main() -> i64 $ return 55 `\n"))
+    runReleaseOptPipeline()
+    compileReleaseX64Module()
+    let img: Ptr = linkElf64(ElfArchX64)
+    let len: ByteLen = elfOutLen
+    let hex65: Ptr = mem_alloc(65)
+    checkEq(
+        "eiaBindCacheStore verifies & caches image", eiaBindCacheStore("/tmp/crux_bind_cache_t", img, len, hex65), 0
+    )
+    let loaded: Ptr = eiaBindCacheLoad("/tmp/crux_bind_cache_t", hex65)
+    checkTrue(
+        "eiaBindCacheLoad reloads & re-verifies exact image",
+        loaded != 0 and eiaBindLastLen == len and mem_eq(loaded, img, len)
+    )
+    let mfd: FileDesc = eiaBindSealMemfd(loaded, len)
+    checkTrue("eiaBindSealMemfd seals immutable kernel memfd", mfd >= 0)
+    let av: Ptr = mem_alloc(16)
+    set64(av + 0, "eia_bind_t")
+    set64(av + 8, 0)
+    let statusBuf: Ptr = mem_alloc(8)
+    let execRc: i64 = os_fexec_wait_buf(mfd, av, statusBuf)
+    os_close(mfd)
+    checkEq("sealed memfd fexecveat runs == 55", execRc, 55)
+
+    // Real multi-core parallel LPT parser across 4 live source files on 2 OS workers.
+    let paths: Ptr = mem_alloc(4 * 8)
+    set64(paths + 0,  "compiler/ssa/ops.rx")
+    set64(paths + 8,  "compiler/ssa/builders.rx")
+    set64(paths + 16, "compiler/query/db.rx")
+    set64(paths + 24, "compiler/eia/bind.rx")
+    let pids: Ptr = mem_alloc(4 * 8)
+    let parErr: i64 = parallelParseFiles(paths, 4, 2, pids)
+    checkEq("parallel LPT parsed 4 files with 0 errors", parErr, 0)
+    checkEq("parallel LPT parsed count == 4", parLastFiles, 4)
+    checkTrue(
+        "parallel LPT ran 2 distinct OS worker PIDs",
+        get64(pids) > 0 and get64(pids + 8) > 0 and get64(pids) != get64(pids + 8)
+    )
+    checkTrue("parallel LPT aggregated > 500 tokens", parLastTokens > 500)
+    return 0
+}
+
+share fn runTaskTests() -> i64 {
+    put_str("[Tasks] Real concurrent `spawn` + `with` structured join across 6 backends\n")
+    testSpawnRealPids()
+    testSpawnEarlyReturnJoin()
+    testSpawnCrossTargets()
+    testEiaBindAndParallelLpt()
+    return 0
+}

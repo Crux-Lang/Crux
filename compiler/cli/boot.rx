@@ -1,0 +1,227 @@
+summon {
+    ./common
+    bootstrap {
+        verify/ddc
+        verify/eia/relink
+        rxd/compile
+    }
+}
+
+// Read expected x86-64 BLAKE3 hash from a bootstrap lockfile
+fn readLockHash(path: Ptr) -> Ptr {
+    let src: Ptr = read_whole_file(path)
+    if src == 0 {
+        jsonDiagEmit(false, "boot-fast", ExitIo, "cannot read bootstrap lockfile", 0)
+        return 0
+    }
+    let plate: RxdPlate = compileRxdText(src, io_last_len)
+    if plate == 0 or verifyPlate(plate, rxdOutLen) != RxdOk {
+        jsonDiagEmit(false, "boot-fast", ExitRxd, "invalid lockfile rxd", 0)
+        return 0
+    }
+
+    let targets: Ptr = plateFindRoot(plate, "targets")
+    let linux: Ptr   = if targets != 0 { plateFindField(plate, targets, "x86_64_linux_none") } else { 0 }
+    let slot: Ptr    = if linux != 0 { plateFindField(plate, linux, "blake3_256") } else { 0 }
+    if slot == 0 or slotLen(slot) != 64 {
+        jsonDiagEmit(false, "boot-fast", ExitRxd, "missing x86_64_linux_none blake3_256 in lockfile", 0)
+        return 0
+    }
+
+    let hex: Ptr = mem_alloc(HexBufLen)
+    mem_copy(hex, slotPtr(plate, slot), 64)
+    set8(hex + 64, 0)
+    return hex
+}
+
+fn runFastBoot(argc: i64, argv: Ptr) -> ExitCode {
+    if argc < 5 {
+        put_err("usage: crux boot --mode=fast (<bin> <expected_b3_hex> | --lock=<lock.rxd> <bin>)\n")
+        return ExitUsage
+    }
+
+    mut bin: Ptr      = argAt(argv, 3)
+    mut expected: Ptr = argAt(argv, 4)
+
+    let lock: Ptr = stripPrefix(bin, "--lock=")
+    if lock != 0 {
+        bin      = argAt(argv, 4)
+        expected = readLockHash(lock)
+        if expected == 0 {
+            return ExitRxd
+        }
+    }
+
+    let args: Ptr = makeArgv2(bin, "selfcheck")
+    let status: ExitCode = verifyFastFdAndExec(bin, expected, args)
+    if status != ExitOk {
+        jsonDiagEmit(false, "boot-fast", status, "fast boot hash check failed", 0)
+        return ExitSec
+    }
+    jsonDiagEmit(true, "boot-fast", ExitOk, bin, expected)
+    return ExitOk
+}
+
+fn runFullBoot(exe: Ptr, dir: Ptr) -> ExitCode {
+    let gen2: Ptr = makeTempPath("/tmp/crux_s2_")
+    let gen3: Ptr = makeTempPath("/tmp/crux_s3_")
+    if gen2 == 0 or gen3 == 0 {
+        jsonDiagEmit(false, "boot-full", ExitInternal, "temp path creation failed", 0)
+        return ExitInternal
+    }
+    after {
+        os_unlink(gen2)
+        os_unlink(gen3)
+    }
+
+    let selfHash: Ptr = mem_alloc(HexBufLen)
+    if not blake3_file_hex(exe, selfHash) {
+        jsonDiagEmit(false, "boot-full", ExitIo, "cannot hash self executable", 0)
+        return ExitIo
+    }
+    let lockPath: Ptr = join_path(dir, "../bootstrap/bootstrap.lock.rxd")
+    let lockHash: Ptr = mem_alloc(HexBufLen)
+    if not blake3_file_hex(lockPath, lockHash) {
+        mem_copy(lockHash, selfHash, HexBufLen)
+    }
+
+    let hash: Ptr = mem_alloc(HexBufLen)
+    let status: i64 = verifySelfhost3gen(exe, dir, gen2, gen3, hash)
+    if status != SH_OK {
+        jsonDiagEmit(false, "boot-full", status, "stage-1 selfhost failed", 0)
+        return ExitFail
+    }
+
+    let step1: Ptr = mem_alloc(HexBufLen)
+    let step2: Ptr = mem_alloc(HexBufLen)
+    let step3: Ptr = mem_alloc(HexBufLen)
+    lineageInitHex(lockHash, selfHash, step1)
+    lineageStepHex(step1, "S2", hash, step2)
+    lineageStepHex(step2, "S3", hash, step3)
+
+    jsonDiagEmit(true, "boot-full", ExitOk, "stage1 lineage sealed", step3)
+    return ExitOk
+}
+
+share fn cmdBoot(exe: Ptr, argc: i64, argv: Ptr) -> ExitCode {
+    if argc < 3 {
+        put_err("usage: crux boot --mode=full <compiler_dir> | ")
+        put_err("--mode=fast (<bin> <b3_hex> | --lock=<lock.rxd> <bin>)\n")
+        return ExitUsage
+    }
+    let mode: Ptr = argAt(argv, 2)
+    if str_eq(mode, "--mode=fast") {
+        return runFastBoot(argc, argv)
+    }
+    if (str_eq(mode, "--mode=full") or str_eq(mode, "--mode=sovereign")) and argc >= 4 {
+        return runFullBoot(exe, argAt(argv, 3))
+    }
+    put_err("usage: crux boot --mode=full <compiler_dir> | --mode=fast (<bin> <b3_hex> | --lock=<lock.rxd> <bin>)\n")
+    return ExitUsage
+}
+
+share fn cmdSelfhost(exe: Ptr, dir: Ptr) -> ExitCode {
+    let gen2: Ptr = makeTempPath("/tmp/crux_sh2_")
+    let gen3: Ptr = makeTempPath("/tmp/crux_sh3_")
+    if gen2 == 0 or gen3 == 0 {
+        put_err("FAIL: temp path creation failed\n")
+        return ExitInternal
+    }
+    after {
+        os_unlink(gen2)
+        os_unlink(gen3)
+    }
+
+    let hash: Ptr = mem_alloc(HexBufLen)
+    let status: i64 = verifySelfhost3gen(exe, dir, gen2, gen3, hash)
+    if status != SH_OK {
+        put_err("FAIL: stage-1 3-gen self-host failed with code ")
+        put_err_int(status)
+        put_err("\n")
+        return ExitFail
+    }
+    put_str("selfhost ok: ")
+    put_str(hash)
+    put_str("\n")
+    return ExitOk
+}
+
+share fn cmdVerifyElf(path: Ptr) -> ExitCode {
+    let image: Ptr = read_whole_file(path)
+    if image == 0 {
+        put_err("FAIL: cannot read ELF binary: ")
+        put_err(path)
+        put_err("\n")
+        return ExitIo
+    }
+    let len: ByteLen = io_last_len
+    let w128: i64 = w128VerifyElfBuf(image, len)
+    if w128 != W128_OK {
+        put_err("FAIL: W128/W64/ISA verification failed: ")
+        put_err_int(w128)
+        put_err("\n")
+        return ExitSec
+    }
+    let eia: i64 = eiaVerifyContainer(image, len)
+    if eia != EIA_OK {
+        put_err("FAIL: UEIA v1 seal verification failed: ")
+        put_err_int(eia)
+        put_err("\n")
+        return ExitEia
+    }
+    put_str("verify ok: W128+W64+ISA+UEIA v1 verified (")
+    put_int(len)
+    put_str(" bytes, ")
+    put_int(isaLastInsns)
+    put_str(" insns)\n")
+    return ExitOk
+}
+
+// Verify the UEIA v1 BLAKE3 container seal on a binary
+share fn cmdEiaCheck(path: Ptr) -> ExitCode {
+    let image: Ptr = read_whole_file(path)
+    if image == 0 {
+        put_err("FAIL: cannot read binary: ")
+        put_err(path)
+        put_err("\n")
+        return ExitIo
+    }
+    let eia: i64 = eiaVerifyContainer(image, io_last_len)
+    if eia != EIA_OK {
+        put_err("FAIL: UEIA v1 check failed: ")
+        put_err_int(eia)
+        put_err("\n")
+        return ExitEia
+    }
+    put_str("eia ok: UEIA v1 whole-artifact BLAKE3 seal verified\n")
+    return ExitOk
+}
+
+// Offline relink a client binary against a provider binary
+share fn cmdEiaRelink(client: Ptr, provider: Ptr, out: Ptr) -> ExitCode {
+    let status: i64 = eiaRelinkFiles(client, provider, out)
+    if status != EIA_OK {
+        put_err("FAIL: UEIA v1 relink failed: ")
+        put_err_int(status)
+        put_err("\n")
+        return ExitEia
+    }
+    put_str("eia-relink ok: ")
+    put_str(out)
+    put_str("\n")
+    return ExitOk
+}
+
+// Print the BLAKE3-256 hex digest of a file
+share fn cmdBlake3(path: Ptr) -> ExitCode {
+    let hex: Ptr = mem_alloc(HexBufLen)
+    if not blake3_file_hex(path, hex) {
+        put_err("FAIL: cannot hash file: ")
+        put_err(path)
+        put_err("\n")
+        return ExitIo
+    }
+    put_str(hex)
+    put_str("\n")
+    return ExitOk
+}

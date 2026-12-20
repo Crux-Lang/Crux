@@ -1,0 +1,81 @@
+summon core/bytes
+
+// Standard process exit codes
+share const ExitOk: ExitCode       = 0
+share const ExitFail: ExitCode     = 1
+share const ExitIo: ExitCode       = 2
+share const ExitHygiene: ExitCode  = 10
+share const ExitSubset: ExitCode   = 11
+share const ExitWitness: ExitCode  = 12
+share const ExitSelfhost: ExitCode = 13
+share const ExitBin: ExitCode      = 14
+share const ExitEia: ExitCode      = 15
+share const ExitRelink: ExitCode   = 16
+share const ExitRxd: ExitCode      = 17
+share const ExitUsage: ExitCode    = 64
+share const ExitInternal: ExitCode = 70
+
+share const Hex64BufLen: ByteLen = 65
+const MaxDecI64: i64             = 9223372036854775807
+
+share fn parseDecimal(text: Ptr) -> i64 {
+    let len: ByteLen = str_len(text)
+    if len <= 0 { return -1 }
+    mut val: i64 = 0
+    for i of 0..len {
+        let ch: i64 = get8(text + i)
+        if ch < '0' or ch > '9' { return -1 }
+        let digit: i64 = ch - '0'
+        if val > (MaxDecI64 - digit) / 10 { return -1 }
+        val = val * 10 + digit
+    }
+    return val
+}
+
+share fn makeTempPath(prefix: Ptr) -> Ptr {
+    let raw: Ptr = mem_alloc(8)
+    let hex: Ptr = mem_alloc(17)
+    if os_random_bytes(raw, 8) != 8 { return 0 }
+    bytes_to_hex(raw, 8, hex)
+    let plen: ByteLen = str_len(prefix)
+    let out: Ptr = mem_alloc(plen + 17)
+    mem_copy(out, prefix, plen)
+    mem_copy(out + plen, hex, 17)
+    return out
+}
+
+share fn errMsg(msg: Ptr) -> i64 {
+    put_err("error: ")
+    put_err(msg)
+    put_err("\n")
+    return 0
+}
+
+share fn errStr(label: Ptr, val: Ptr) -> i64 {
+    put_err("error: ")
+    put_err(label)
+    put_err(": ")
+    put_err(val)
+    put_err("\n")
+    return 0
+}
+
+share fn errCode(label: Ptr, code: i64) -> i64 {
+    put_err("error: ")
+    put_err(label)
+    put_err(" (code ")
+    put_err_int(code)
+    put_err(")\n")
+    return 0
+}
+
+share fn errRatio(label: Ptr, got: i64, want: i64) -> i64 {
+    put_err("error: ")
+    put_err(label)
+    put_err(": ")
+    put_err_int(got)
+    put_err("/")
+    put_err_int(want)
+    put_err("\n")
+    return 0
+}

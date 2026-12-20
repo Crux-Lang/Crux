@@ -1,0 +1,127 @@
+// Cost models shared by LICM, liveness, ICF, and the leaf inliner.
+
+summon {
+    bootstrap/core/bytes
+    bootstrap/core/blake3
+    ssa/ops
+}
+
+share const BisimRounds: i64 = 7
+
+// Refine per-node 128-bit structural hashes over `BisimRounds` neighbor mixing passes.
+share fn runBisimHash(count: i64, curHash: Ptr, edgeOff: Ptr, edgeCount: Ptr, edgeDst: Ptr) -> i64 {
+    if count <= 0 { return 0 }
+    let nextHash: Ptr = mem_alloc(count * 16)
+    let mixCap: i64 = 16 + 256 * 16
+    let mixBuf: Ptr = mem_alloc(mixCap)
+    let digest: Ptr = mem_alloc(32)
+
+    for round of 0..BisimRounds {
+        for u of 0..count {
+            mem_copy(mixBuf, curHash + u * 16, 16)
+            mut pos: i64 = 16
+            let off: i64 = get64(edgeOff + u * 8)
+            let deg: i64 = get64(edgeCount + u * 8)
+            for k of 0..deg {
+                let dst: i64 = get64(edgeDst + (off + k) * 8)
+                if dst >= 0 and dst < count and pos + 16 <= mixCap {
+                    mem_copy(mixBuf + pos, curHash + dst * 16, 16)
+                    pos += 16
+                }
+            }
+            blake3_hash(mixBuf, pos, digest)
+            mem_copy(nextHash + u * 16, digest, 16)
+        }
+        mem_copy(curHash, nextHash, count * 16)
+    }
+    return BisimRounds
+}
+
+share const HoistSpillWeight: i64 = 4
+share const HoistFoldBonus: i64   = -3
+share const HoistMaxDepth: i64    = 6
+
+// Estimate relative execution count for a block at `loopDepth` (10^depth).
+share fn blockExecWeight(loopDepth: i64) -> i64 {
+    if loopDepth <= 0 { return 1 }
+    if loopDepth == 1 { return 10 }
+    if loopDepth == 2 { return 100 }
+    if loopDepth == 3 { return 1000 }
+    if loopDepth == 4 { return 10000 }
+    if loopDepth == 5 { return 100000 }
+    return 1000000
+}
+
+share fn instExecCost(op: i64) -> i64 {
+    if op == OpIConst or op == OpFConst or op == OpCopy { return 1 }
+    if op == OpAdd or op == OpSub or op == OpAnd or op == OpOr or op == OpXor or
+       op == OpShl or op == OpAShr or op == OpLShr or op == OpNeg or op == OpBNot or op == OpLNot {
+        return 2
+    }
+    if op == OpMul or (op >= OpEq and op <= OpULe) or op == OpCtSelect { return 4 }
+    if op == OpLoad64 or op == OpLoad32 or op == OpLoad8 { return 5 }
+    if op == OpFAdd or op == OpFSub or op == OpFMul or op == OpI64ToF64 or op == OpF64ToI64 { return 6 }
+    if op == OpFDiv { return 16 }
+    if op == OpSDiv or op == OpSRem or op == OpUDiv or op == OpURem { return 24 }
+    return 4
+}
+
+// Estimate quadratic register-spill penalty when live count exceeds available registers.
+share fn hoistSpillPenalty(blkWeight: i64, liveCount: i64, deltaLive: i64, regLimit: i64) -> i64 {
+    let excess: i64 = liveCount + deltaLive - regLimit
+    if excess <= 0 { return 0 }
+    let clamped: i64 = if excess > 64 { 64 } else { excess }
+    return HoistSpillWeight * blkWeight * clamped * clamped
+}
+
+share fn hoistNetCost(op: i64, blkDepth: i64, spillSum: i64, foldable: bool) -> i64 {
+    let execCost: i64 = blockExecWeight(blkDepth) * instExecCost(op)
+    let foldTerm: i64 = if foldable { HoistFoldBonus * blockExecWeight(blkDepth) } else { 0 }
+    return execCost + spillSum + foldTerm
+}
+
+share const InlineL1IBytes: i64      = 32768
+share const InlineCallCost: i64      = 24
+share const InlineConstBonus: i64    = 12
+share const InlineWeightScale: i64   = 2
+share const InlineCallSiteBytes: i64 = 8
+
+// Approximate exp(bytes / L1I) in Q12 fixed point (1.0 == 4096).
+share fn inlineSizePenaltyQ12(bytes: i64) -> i64 {
+    if bytes <= 0 { return 4096 }
+    let whole: i64 = bytes / InlineL1IBytes
+    let rem: i64 = bytes % InlineL1IBytes
+    if whole >= 8 { return 12200000 }
+
+    mut base: i64 = 4096
+    if whole == 1      { base = 11134 }
+    else if whole == 2 { base = 30266 }
+    else if whole == 3 { base = 82270 }
+    else if whole == 4 { base = 223632 }
+    else if whole == 5 { base = 607894 }
+    else if whole == 6 { base = 1652426 }
+    else if whole == 7 { base = 4491764 }
+
+    let xQ12: i64 = (rem * 4096) / InlineL1IBytes
+    let t2: i64 = (xQ12 * xQ12) / 8192
+    let t3: i64 = (t2 * xQ12) / 12288
+    let fracQ12: i64 = 4096 + xQ12 + t2 + t3
+    return (base * fracQ12) / 4096
+}
+
+share fn computeInlineGain(
+    edgeWeight: i64, constArgs: i64, callerBytes: i64, calleeBytes: i64, singleCaller: bool
+) -> i64 {
+    let benefit: i64 = edgeWeight * (InlineCallCost + constArgs * InlineConstBonus)
+    let growth: i64 = if singleCaller { -InlineCallSiteBytes } else { calleeBytes - InlineCallSiteBytes }
+    if growth <= 0 { return benefit + (-growth) * InlineWeightScale }
+    let scaleQ12: i64 = inlineSizePenaltyQ12(callerBytes + growth)
+    let penalty: i64 = (InlineWeightScale * growth * scaleQ12) / 4096
+    return benefit - penalty
+}
+
+share fn shouldInlineFn(
+    edgeWeight: i64, constArgs: i64, callerBytes: i64, calleeBytes: i64, singleCaller: bool
+) -> bool {
+    return computeInlineGain(edgeWeight, constArgs, callerBytes, calleeBytes, singleCaller) > 0
+}

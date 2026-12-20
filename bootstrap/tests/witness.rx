@@ -1,0 +1,203 @@
+fn testW128AndAttacks() -> i64 {
+    btCheckEq("w128 catches 12/12 mutations", w128Run12Attacks(), 12)
+
+    let elfRo: i64 = mem_alloc(512)
+    mem_zero(elfRo, 512)
+    set8(elfRo, 0x7F)
+    set8(elfRo + 1, 'E')
+    set8(elfRo + 2, 'L')
+    set8(elfRo + 3, 'F')
+    set8(elfRo + 4, 2)
+    set8(elfRo + 5, 1)
+    set16(elfRo + 18, 62)
+    set64(elfRo + 32, 64)
+    set16(elfRo + 54, 56)
+    set16(elfRo + 56, 2)
+    set32(elfRo + 64 + 0, 1)
+    set32(elfRo + 64 + 4, 5)
+    set64(elfRo + 64 + 8, 0)
+    btCheckEq("rejects executable rodata", w128VerifyElfBuf(elfRo, 512), W128_ERR_ELF_RO_EXEC)
+
+    let textOff: i64 = 4096
+    let codeLen: i64 = 16
+    let roLen: i64 = 8
+    let totalLen: i64 = textOff + codeLen + 128
+    let obsd: i64 = mem_alloc(totalLen)
+    mem_zero(obsd, totalLen)
+    set8(obsd, 0x7F)
+    set8(obsd + 1, 'E')
+    set8(obsd + 2, 'L')
+    set8(obsd + 3, 'F')
+    set8(obsd + 4, 2)
+    set8(obsd + 5, 1)
+    set16(obsd + 18, 62)
+    set64(obsd + 32, 64)
+    set16(obsd + 54, 56)
+    set16(obsd + 56, 4)
+
+    set32(obsd + 64 + 0, 1)
+    set32(obsd + 64 + 4, 4)
+    set64(obsd + 64 + 8, 0)
+    set32(obsd + 64 + 56 + 0, 1)
+    set32(obsd + 64 + 56 + 4, 5)
+    set64(obsd + 64 + 56 + 8, textOff)
+    set32(obsd + 64 + 112 + 0, 1)
+    set32(obsd + 64 + 112 + 4, 6)
+    set64(obsd + 64 + 112 + 8, textOff + codeLen)
+    set32(obsd + 64 + 168 + 0, 0x65A3DBE9)
+    set32(obsd + 64 + 168 + 4, 0)
+
+    let hdrSz: i64 = 64 + 4 * 56
+    mem_copy(obsd + hdrSz, "OPENBSD\0", roLen)
+    mem_copy(obsd + textOff, "1234567890abcdef", codeLen)
+
+    let f: i64 = obsd + textOff + codeLen
+    mem_copy(f, "CRUXW128", 8)
+    set32(f + 8, 2)
+    set32(f + 12, 1)
+    set32(f + 16, 1)
+    set32(f + 20, codeLen)
+    set32(f + 24, roLen)
+    set32(f + 28, textOff)
+    blake3_hash(obsd + textOff, codeLen, f + 32)
+    blake3_hash(obsd + hdrSz, roLen, f + 64)
+    blake3_hash(obsd, textOff + codeLen, f + 96)
+
+    btCheckEq("accepts 4-phdr openbsd elf", w128VerifyElfBuf(obsd, totalLen), W128_OK)
+
+    set8(obsd + textOff + 3, get8(obsd + textOff + 3) ^ 1)
+    btCheckEq("catches 1-bit text tamper", w128VerifyElfBuf(obsd, totalLen), W128_ERR_ELF_HASH)
+    return 0
+}
+
+fn testMonotonicRelaxation() -> i64 {
+    let lens: i64 = mem_alloc(3 * 8)
+    set64(lens + 0, 4)
+    set64(lens + 8, 4090)
+    set64(lens + 16, 16)
+
+    let brs: i64 = mem_alloc(2 * 32)
+    set64(brs + 0, BR_RV64_BTYPE)
+    set64(brs + 8, BR_STATE_SHORT)
+    set64(brs + 16, 0)
+    set64(brs + 24, 2)
+    set64(brs + 32 + 0, BR_X64_REL8)
+    set64(brs + 32 + 8, BR_STATE_SHORT)
+    set64(brs + 32 + 16, 1)
+    set64(brs + 32 + 24, 0)
+
+    let offs: i64 = mem_alloc(3 * 8)
+    let passes: i64 = relaxBranches(lens, 3, brs, 2, offs)
+    btCheckTrue("relaxation converges", passes >= 2 and passes <= 5)
+    btCheckEq("x64 rel8 grew to long", get64(brs + 32 + 8), BR_STATE_LONG)
+    btCheckEq("rv64 b-type grew on cascade", get64(brs + 8), BR_STATE_LONG)
+    btCheckEq("final offset matches grown sizes", get64(offs + 16), (4 + 8) + (4090 + 6))
+
+    let lens2: i64 = mem_alloc(3 * 8)
+    set64(lens2 + 0, 300)
+    set64(lens2 + 8, 200)
+    set64(lens2 + 16, 16)
+    let brs2: i64 = mem_alloc(2 * 32)
+    set64(brs2 + 0, BR_X64_REL8)
+    set64(brs2 + 8, BR_STATE_SHORT)
+    set64(brs2 + 16, 0)
+    set64(brs2 + 24, 1)
+    set64(brs2 + 32 + 0, BR_X64_JMP_REL8)
+    set64(brs2 + 32 + 8, BR_STATE_SHORT)
+    set64(brs2 + 32 + 16, 0)
+    set64(brs2 + 32 + 24, 2)
+    let offs2: i64 = mem_alloc(3 * 8)
+    let p2: i64 = relaxBranches(lens2, 3, brs2, 2, offs2)
+    btCheckTrue("forward exact-end relaxation converges", p2 >= 1 and p2 <= 4)
+    btCheckEq("adjacent forward jcc stays 2B SHORT", get64(brs2 + 8), BR_STATE_SHORT)
+    btCheckEq("far forward jmp grows to 5B LONG", get64(brs2 + 32 + 8), BR_STATE_LONG)
+    btCheckEq("block1 offset reflects 300 + 2 + 5", get64(offs2 + 8), 307)
+    return 0
+}
+
+fn testEiaRelinkPolicies() -> i64 {
+    btCheckEq("valid widening passes", eiaRelinkPolicyCheck(true, 2, 2, 10, 12, 7, 3, 4, 8), EIA_POLICY_OK)
+    btCheckEq("bad hash -> -3", eiaRelinkPolicyCheck(false, 2, 2, 10, 12, 7, 3, 4, 8), EIA_ERR_HASH)
+    btCheckEq("major epoch mismatch -> -9", eiaRelinkPolicyCheck(true, 2, 3, 10, 12, 7, 3, 4, 8), EIA_ERR_EPOCH_MAJOR)
+    btCheckEq("epoch rollback -> -16", eiaRelinkPolicyCheck(true, 2, 2, 10, 9, 7, 3, 4, 8), EIA_ERR_EPOCH_REPLAY)
+    btCheckEq("auth expansion -> -15", eiaRelinkPolicyCheck(true, 2, 2, 10, 12, 3, 7, 4, 8), EIA_ERR_AUTH)
+    btCheckEq("field narrowing -> -13", eiaRelinkPolicyCheck(true, 2, 2, 10, 12, 7, 3, 8, 4), EIA_ERR_NARROW)
+    return 0
+}
+
+fn testElf64Bisector() -> i64 {
+    let sz: i64 = 1024
+    let a: i64 = mem_alloc(sz)
+    let b: i64 = mem_alloc(sz)
+    mem_zero(a, sz)
+    set32(a + 0, 0x464C457F)
+    set8(a + 4, 2)
+    set8(a + 5, 1)
+    set16(a + 18, 62)
+    // Section table at offset 512: 4 sections (NULL, .text, .crux.eia, .shstrtab)
+    set64(a + 40, 512)
+    set16(a + 58, 64)
+    set16(a + 60, 4)
+    set16(a + 62, 3)
+
+    // .shstrtab at offset 400: "\0.text\0.crux.eia\0.shstrtab\0"
+    mem_copy(a + 401, ".text", 6)
+    mem_copy(a + 407, ".crux.eia", 10)
+    mem_copy(a + 417, ".shstrtab", 10)
+
+    // sec 1 (.text): off=128, sz=64, vaddr=0x401000
+    let s1: i64 = a + 512 + 64
+    set32(s1 + 0, 1)
+    set32(s1 + 4, 1)
+    set64(s1 + 16, 0x401000)
+    set64(s1 + 24, 128)
+    set64(s1 + 32, 64)
+    set8(a + 133, 0x90)
+
+    // sec 2 (.crux.eia): off=256, sz=64, vaddr=0x402000
+    let s2: i64 = a + 512 + 128
+    set32(s2 + 0, 7)
+    set32(s2 + 4, 1)
+    set64(s2 + 16, 0x402000)
+    set64(s2 + 24, 256)
+    set64(s2 + 32, 64)
+
+    // sec 3 (.shstrtab): off=400, sz=32
+    let s3: i64 = a + 512 + 192
+    set32(s3 + 0, 17)
+    set32(s3 + 4, 3)
+    set64(s3 + 24, 400)
+    set64(s3 + 32, 32)
+
+    mem_copy(b, a, sz)
+    let rep: i64 = mem_alloc(BISECT_REPORT_BYTES)
+    btCheckEq("bisector identical ELF64 -> SAME", bisectElf64Diff(a, sz, b, sz, rep), BISECT_CLASS_SAME)
+
+    set8(b + 133, 0xCC)
+    btCheckEq("bisector pinpoints .text diff", bisectElf64Diff(a, sz, b, sz, rep), BISECT_CLASS_TEXT)
+    btCheckEq("bisector .text file_off == 133", get64(rep + BISECT_OFF_FOFF), 133)
+    btCheckEq("bisector .text vaddr == 0x401005", get64(rep + BISECT_OFF_VADDR), 0x401005)
+    btCheckEq("bisector .text byteA/byteB exact", get64(rep + BISECT_OFF_BYTE_A) * 256 + get64(rep + BISECT_OFF_BYTE_B), 0x90CC)
+    set8(b + 133, 0x90)
+
+    set8(b + 260, 0x55)
+    btCheckEq("bisector pinpoints .crux.eia diff", bisectElf64Diff(a, sz, b, sz, rep), BISECT_CLASS_EIA)
+    btCheckEq("bisector .crux.eia file_off == 260", get64(rep + BISECT_OFF_FOFF), 260)
+    set8(b + 260, 0)
+
+    set8(b + 24, 0x42)
+    btCheckEq("bisector pinpoints ELF64 header diff", bisectElf64Diff(a, sz, b, sz, rep), BISECT_CLASS_HEADER)
+    set8(b + 24, 0)
+
+    btCheckEq("bisector detects trailing size diff", bisectElf64Diff(a, sz, b, sz - 8, rep), BISECT_CLASS_SIZE)
+    return 0
+}
+
+fn runTestWitnessRelax() -> i64 {
+    put_str("\n[3/7] test_witness_relax\n")
+    testW128AndAttacks()
+    testMonotonicRelaxation()
+    testEiaRelinkPolicies()
+    testElf64Bisector()
+    return 0
+}

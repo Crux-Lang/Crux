@@ -1,0 +1,56 @@
+// x86-64 register IDs, condition codes, and REX/ModRM encoding primitives.
+
+summon codegen/mc
+
+share const X64Rax: i64 = 0
+share const X64Rcx: i64 = 1
+share const X64Rdx: i64 = 2
+share const X64Rbx: i64 = 3
+share const X64Rsp: i64 = 4
+share const X64Rbp: i64 = 5
+share const X64Rsi: i64 = 6
+share const X64Rdi: i64 = 7
+share const X64R8: i64  = 8
+share const X64R9: i64  = 9
+share const X64R10: i64 = 10
+share const X64R11: i64 = 11
+share const X64R12: i64 = 12
+share const X64R13: i64 = 13
+share const X64R14: i64 = 14
+share const X64R15: i64 = 15
+
+share const X64CcE: i64  = 0x04
+share const X64CcNe: i64 = 0x05
+share const X64CcB: i64  = 0x02
+share const X64CcBe: i64 = 0x06
+share const X64CcA: i64  = 0x07
+share const X64CcAe: i64 = 0x03
+share const X64CcL: i64  = 0x0C
+share const X64CcGe: i64 = 0x0D
+share const X64CcLe: i64 = 0x0E
+share const X64CcG: i64  = 0x0F
+share const X64CcNp: i64 = 0x0B
+
+share fn x64Rex(w: i64, r: i64, x: i64, b: i64) {
+    let bits: i64 = 0x40 | ((w & 1) << 3) | (((r >> 3) & 1) << 2) | (((x >> 3) & 1) << 1) | ((b >> 3) & 1)
+    mcEmit1(bits)
+}
+
+share fn x64Modrm(modBits: i64, reg: i64, rm: i64) {
+    mcEmit1(((modBits & 3) << 6) | ((reg & 7) << 3) | (rm & 7))
+}
+
+share fn x64EmitRmIndirect(reg: i64, base: i64) {
+    let low3: i64 = base & 7
+    if low3 == 4 {
+        x64Modrm(0, reg, 4)
+        mcEmit1(0x24)
+        return
+    }
+    if low3 == 5 {
+        x64Modrm(1, reg, 5)
+        mcEmit1(0)
+        return
+    }
+    x64Modrm(0, reg, low3)
+}

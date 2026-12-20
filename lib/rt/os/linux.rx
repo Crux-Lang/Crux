@@ -1,0 +1,195 @@
+summon bootstrap/core/bytes
+summon rt/os/csl
+
+// Linux epoll and file descriptor flags.
+share const RtOCloexec:     i64 = 524288
+share const RtEpollCloexec: i64 = 524288
+share const RtEpollCtlAdd:  i64 = 1
+share const RtEpollCtlDel:  i64 = 2
+share const RtEpollCtlMod:  i64 = 3
+share const RtEpollin:      i64 = 1
+share const RtEpollout:     i64 = 4
+share const RtEpollEvSz:    i64 = 12
+
+// Linux socket and ioctl constants.
+share const RtAfUnix:       i64 = 1
+share const RtAfInet:       i64 = 2
+share const RtSockStream:   i64 = 1
+share const RtSockCloexec:  i64 = 524288
+share const RtSockNonblock: i64 = 2048
+share const RtSolSocket:    i64 = 1
+share const RtSoReuseaddr:  i64 = 2
+share const RtFicloneIoctl: i64 = 1074041865
+
+const NsecPerSec: i64 = 1000000000
+
+share fn rtGetpid() -> i64 {
+    return os_getpid()
+}
+
+share fn rtPipeOpen(outPair: Ptr) -> i64 {
+    let raw: Ptr = mem_alloc(8)
+    mem_zero(raw, 8)
+    let rc: i64 = os_pipe2(raw, RtOCloexec)
+    if rc < 0 {
+        return cslErrnoToOsErr(rc)
+    }
+    set64(outPair, get32(raw))
+    set64(outPair + 8, get32(raw + 4))
+    return OsOk
+}
+
+share fn rtEpollNew() -> FileCap {
+    let fd: FileDesc = os_epoll_create1(RtEpollCloexec)
+    if fd < 0 {
+        return cslErrnoToOsErr(fd)
+    }
+    return fd
+}
+
+share fn rtEpollAdd(epfd: FileCap, fd: FileCap, events: i64, userTag: i64) -> i64 {
+    if epfd < 0 or fd < 0 {
+        return OsErrBadf
+    }
+    let ev: Ptr = mem_alloc(16)
+    mem_zero(ev, 16)
+    set32(ev, events)
+    set64(ev + 4, userTag)
+    return cslErrnoToOsErr(os_epoll_ctl(epfd, RtEpollCtlAdd, fd, ev))
+}
+
+share fn rtEpollDel(epfd: FileCap, fd: FileCap) -> i64 {
+    if epfd < 0 or fd < 0 {
+        return OsErrBadf
+    }
+    return cslErrnoToOsErr(os_epoll_ctl(epfd, RtEpollCtlDel, fd, 0))
+}
+
+share fn rtEpollWait(epfd: FileCap, outEvents: Ptr, maxEvents: i64, timeoutMs: i64) -> i64 {
+    if epfd < 0 or maxEvents <= 0 {
+        return OsErrInval
+    }
+    let ready: i64 = os_epoll_wait(epfd, outEvents, maxEvents, timeoutMs)
+    if ready < 0 {
+        return cslErrnoToOsErr(ready)
+    }
+    return ready
+}
+
+share fn rtEpollEvMask(eventsBuf: Ptr, idx: i64) -> i64 {
+    return get32(eventsBuf + idx * RtEpollEvSz)
+}
+
+share fn rtEpollEvTag(eventsBuf: Ptr, idx: i64) -> i64 {
+    return get64(eventsBuf + idx * RtEpollEvSz + 4)
+}
+
+// Sleep on a private futex word while it equals expected, with a timeout.
+share fn rtFutexWaitTimeout(wordPtr: Ptr, expected: i64, timeoutNs: i64) -> i64 {
+    let ts: Ptr = mem_alloc(16)
+    set64(ts, timeoutNs / NsecPerSec)
+    set64(ts + 8, timeoutNs % NsecPerSec)
+    let rc: i64 = os_futex_wait(wordPtr, expected, ts)
+    if rc == 0 {
+        return OsOk
+    }
+    return cslErrnoToOsErr(rc)
+}
+
+// Wake up to count waiters on a private futex word.
+share fn rtFutexWake(wordPtr: Ptr, count: i64) -> i64 {
+    let rc: i64 = os_futex_wake(wordPtr, count)
+    if rc < 0 {
+        return cslErrnoToOsErr(rc)
+    }
+    return rc
+}
+
+// Ask the filesystem to copy-on-write clone srcFd into dstFd.
+share fn rtCowCloneFd(dstFd: FileCap, srcFd: FileCap) -> i64 {
+    if dstFd < 0 or srcFd < 0 {
+        return OsErrBadf
+    }
+    let rc: i64 = os_ioctl(dstFd, RtFicloneIoctl, srcFd)
+    if rc == 0 {
+        return OsOk
+    }
+    if rc == -95 or rc == -18 or rc == -22 {
+        return OsErrUnsupported
+    }
+    return cslErrnoToOsErr(rc)
+}
+
+// Invoke the raw Linux clone3 syscall with an 88-byte argument struct.
+share fn rtClone3Raw(argsBuf: Ptr) -> i64 {
+    return os_clone3(argsBuf, Clone3ArgsBytes)
+}
+
+share fn rtMmapSharedRw(size: ByteLen) -> Ptr {
+    return os_mmap_shared_rw(size)
+}
+
+// Sleep on a process-shared futex word while it equals expected.
+share fn rtFutexWaitShared(wordPtr: Ptr, expected: i64, timeoutNs: i64) -> i64 {
+    let ts: Ptr = mem_alloc(16)
+    set64(ts, timeoutNs / NsecPerSec)
+    set64(ts + 8, timeoutNs % NsecPerSec)
+    let rc: i64 = os_futex_wait_shared(wordPtr, expected, ts)
+    if rc == 0 {
+        return OsOk
+    }
+    return cslErrnoToOsErr(rc)
+}
+
+// Wake waiters on a process-shared futex word.
+share fn rtFutexWakeShared(wordPtr: Ptr, count: i64) -> i64 {
+    let rc: i64 = os_futex_wake_shared(wordPtr, count)
+    if rc < 0 {
+        return cslErrnoToOsErr(rc)
+    }
+    return rc
+}
+
+share fn rtWaitPid(pid: i64) -> ExitCode {
+    let status: Ptr = mem_alloc(8)
+    return os_wait_pid(pid, status)
+}
+
+share fn rtSockOpen(domain: i64, sockType: i64, proto: i64) -> FileCap {
+    let fd: FileDesc = os_socket(domain, sockType, proto)
+    if fd < 0 {
+        return cslErrnoToOsErr(fd)
+    }
+    return fd
+}
+
+share fn rtSockSetReuseaddr(fd: FileCap) -> i64 {
+    let one: Ptr = mem_alloc(8)
+    set32(one, 1)
+    return cslErrnoToOsErr(os_setsockopt(fd, RtSolSocket, RtSoReuseaddr, one, 4))
+}
+
+share fn rtSockBind(fd: FileCap, addr: Ptr, addrLen: i64) -> i64 {
+    return cslErrnoToOsErr(os_bind(fd, addr, addrLen))
+}
+
+// Put a bound socket into listening mode.
+share fn rtSockListen(fd: FileCap, backlog: i64) -> i64 {
+    return cslErrnoToOsErr(os_listen(fd, backlog))
+}
+
+share fn rtSockGetsockname(fd: FileCap, addr: Ptr, lenBuf: Ptr) -> i64 {
+    return cslErrnoToOsErr(os_getsockname(fd, addr, lenBuf))
+}
+
+share fn rtSockAccept(fd: FileCap, flags: i64) -> FileCap {
+    let clientFd: FileDesc = os_accept4(fd, 0, 0, flags)
+    if clientFd < 0 {
+        return cslErrnoToOsErr(clientFd)
+    }
+    return clientFd
+}
+
+share fn rtSockConnect(fd: FileCap, addr: Ptr, addrLen: i64) -> i64 {
+    return cslErrnoToOsErr(os_connect(fd, addr, addrLen))
+}

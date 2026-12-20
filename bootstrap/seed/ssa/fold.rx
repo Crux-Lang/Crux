@@ -1,0 +1,214 @@
+summon {
+    verify/proof
+    seed/parse/expr
+    math/divide
+}
+
+// Count of pure-AST rewrites applied
+share mut foldRewrites: i64 = 0
+
+fn isConstVal(node: AstNode, target: i64) -> bool {
+    if node == 0 or astGet(node, AstKind) != Ast.Int or astGet(node, AstBig) != 0 { return false }
+    if typeSecBits(astGet(node, AstType)) != 0 { return false }
+    return astGet(node, AstVal) == target
+}
+
+fn isPureNarrowLit(node: AstNode) -> bool {
+    if node == 0 or astGet(node, AstKind) != Ast.Int or astGet(node, AstBig) != 0 { return false }
+    let ty: i64 = astGet(node, AstType)
+    return ty == TyLitPos or ty == TyBool
+}
+
+fn isPureExpr(node: AstNode) -> bool {
+    if node == 0 { return true }
+    let kind: i64 = astGet(node, AstKind)
+    if kind == Ast.Int or kind == Ast.Var or kind == Ast.Str { return true }
+    if kind == Ast.Unary { return isPureExpr(astGet(node, AstA)) }
+    if kind == Ast.Bin {
+        let op: i64 = astGet(node, AstOp)
+        if op == Tok.Slash or op == Tok.Percent { return false }
+        return isPureExpr(astGet(node, AstA)) and isPureExpr(astGet(node, AstB))
+    }
+    return false
+}
+
+fn makeTypedInt(val: i64, ty: i64) -> AstNode {
+    let out: AstNode = astNew(Ast.Int)
+    astSet(out, AstVal, val)
+    astSet(out, AstType, ty)
+    return out
+}
+
+fn foldBinRules(node: AstNode, op: i64, lhs: AstNode, rhs: AstNode, nty: i64, cert: Ptr) -> AstNode {
+    let folded: AstNode = foldBin(op, lhs, rhs)
+    if astGet(folded, AstKind) == Ast.Int {
+        foldRewrites += 1
+        vcertChainRule(cert, 4)
+        return folded
+    }
+    if (op == Tok.Plus or op == Tok.Or or op == Tok.Caret) and isConstVal(rhs, 0) {
+        foldRewrites += 1
+        vcertChainRule(cert, 4)
+        return lhs
+    }
+    if (op == Tok.Plus or op == Tok.Or or op == Tok.Caret) and isConstVal(lhs, 0) {
+        foldRewrites += 1
+        vcertChainRule(cert, 4)
+        return rhs
+    }
+    if (op == Tok.Minus or op == Tok.Shl or op == Tok.Shr) and isConstVal(rhs, 0) {
+        foldRewrites += 1
+        vcertChainRule(cert, 4)
+        return lhs
+    }
+    if op == Tok.Star and isConstVal(rhs, 1) {
+        foldRewrites += 1
+        vcertChainRule(cert, 4)
+        return lhs
+    }
+    if op == Tok.Star and isConstVal(lhs, 1) {
+        foldRewrites += 1
+        vcertChainRule(cert, 4)
+        return rhs
+    }
+    if op == Tok.And and isConstVal(rhs, -1) {
+        foldRewrites += 1
+        vcertChainRule(cert, 4)
+        return lhs
+    }
+    if (op == Tok.Star or op == Tok.And) and isConstVal(rhs, 0) and isPureExpr(lhs) and typeSecBits(nty) == 0 {
+        foldRewrites += 1
+        vcertChainRule(cert, 4)
+        return makeTypedInt(0, nty)
+    }
+    if (op == Tok.Star or op == Tok.And) and isConstVal(lhs, 0) and isPureExpr(rhs) and typeSecBits(nty) == 0 {
+        foldRewrites += 1
+        vcertChainRule(cert, 4)
+        return makeTypedInt(0, nty)
+    }
+
+    if op == Tok.Star and astGet(rhs, AstKind) == Ast.Int and astGet(rhs, AstBig) == 0 and typeSecBits(nty) == 0 {
+        let rv: i64 = astGet(rhs, AstVal)
+        let sh: i64 = log2Pow2(rv)
+        if rv > 1 and sh > 0 and sh < 63 and (nty == TyI64 or nty == TyU64 or nty == TyLitPos) {
+            astSet(node, AstOp, Tok.Shl)
+            astSet(node, AstB, makeTypedInt(sh, TyLitPos))
+            foldRewrites += 1
+            vcertChainRule(cert, 6)
+        }
+    }
+    return node
+}
+
+fn foldCallArgs(node: AstNode, cert: Ptr) -> AstNode {
+    mut prev: AstNode = 0
+    mut arg: AstNode = astGet(node, AstA)
+    while arg != 0 {
+        let next: AstNode = astGet(arg, AstNext)
+        astSet(arg, AstNext, 0)
+        let opt: AstNode = foldExpr(arg, cert)
+        astSet(opt, AstNext, next)
+        if prev == 0 { astSet(node, AstA, opt) } else { astSet(prev, AstNext, opt) }
+        prev = opt
+        arg = next
+    }
+    return node
+}
+
+share fn foldExpr(node: AstNode, cert: Ptr) -> AstNode {
+    if node == 0 { return 0 }
+    let kind: i64 = astGet(node, AstKind)
+    if kind == Ast.Unary {
+        let sub: AstNode = foldExpr(astGet(node, AstA), cert)
+        astSet(node, AstA, sub)
+        if astGet(node, AstOp) == Tok.Not and isPureNarrowLit(sub) and (astGet(node, AstType) & (TyReleaseBit | TyBlessBit)) == 0 {
+            let inv: i64 = if astGet(sub, AstVal) == 0 { 1 } else { 0 }
+            foldRewrites += 1
+            vcertChainRule(cert, 4)
+            return makeTypedInt(inv, TyBool)
+        }
+        return node
+    }
+    if kind == Ast.Bin {
+        let lhs: AstNode = foldExpr(astGet(node, AstA), cert)
+        let rhs: AstNode = foldExpr(astGet(node, AstB), cert)
+        astSet(node, AstA, lhs)
+        astSet(node, AstB, rhs)
+        let nty: i64 = astGet(node, AstType)
+        if (nty & (TyReleaseBit | TyBlessBit)) == 0 {
+            return foldBinRules(node, astGet(node, AstOp), lhs, rhs, nty, cert)
+        }
+        return node
+    }
+    if kind == Ast.IfExpr {
+        let cond: AstNode = foldExpr(astGet(node, AstA), cert)
+        let yes: AstNode = foldExpr(astGet(node, AstB), cert)
+        let alt: AstNode = foldExpr(astGet(node, AstC), cert)
+        astSet(node, AstA, cond)
+        astSet(node, AstB, yes)
+        astSet(node, AstC, alt)
+        if astGet(node, AstOp) == 0 and isPureNarrowLit(cond) {
+            foldRewrites += 1
+            vcertChainRule(cert, 5)
+            return if astGet(cond, AstVal) != 0 { yes } else { alt }
+        }
+        return node
+    }
+    if kind == Ast.Call { return foldCallArgs(node, cert) }
+    return node
+}
+
+fn foldBlockStmts(node: AstNode, cert: Ptr) -> AstNode {
+    mut prev: AstNode = 0
+    mut stmt: AstNode = astGet(node, AstA)
+    while stmt != 0 {
+        let next: AstNode = astGet(stmt, AstNext)
+        astSet(stmt, AstNext, 0)
+        let opt: AstNode = foldStmt(stmt, cert)
+        if opt == 0 {
+            if prev == 0 { astSet(node, AstA, next) } else { astSet(prev, AstNext, next) }
+        } else {
+            astSet(opt, AstNext, next)
+            if prev == 0 { astSet(node, AstA, opt) } else { astSet(prev, AstNext, opt) }
+            prev = opt
+        }
+        stmt = next
+    }
+    return node
+}
+
+share fn foldStmt(node: AstNode, cert: Ptr) -> AstNode {
+    if node == 0 { return 0 }
+    let kind: i64 = astGet(node, AstKind)
+    if kind == Ast.Block { return foldBlockStmts(node, cert) }
+    if kind == Ast.Let or kind == Ast.Assign or kind == Ast.Ret or kind == Ast.ExprStmt {
+        if astGet(node, AstA) != 0 { astSet(node, AstA, foldExpr(astGet(node, AstA), cert)) }
+        return node
+    }
+    if kind == Ast.If {
+        let cond: AstNode = foldExpr(astGet(node, AstA), cert)
+        astSet(node, AstA, cond)
+        if isPureNarrowLit(cond) {
+            foldRewrites += 1
+            vcertChainRule(cert, 5)
+            if astGet(cond, AstVal) != 0 { return foldStmt(astGet(node, AstB), cert) }
+            if astGet(node, AstC) != 0 { return foldStmt(astGet(node, AstC), cert) }
+            return 0
+        }
+        astSet(node, AstB, foldStmt(astGet(node, AstB), cert))
+        if astGet(node, AstC) != 0 { astSet(node, AstC, foldStmt(astGet(node, AstC), cert)) }
+        return node
+    }
+    if kind == Ast.While {
+        let cond: AstNode = foldExpr(astGet(node, AstA), cert)
+        astSet(node, AstA, cond)
+        if isPureNarrowLit(cond) and astGet(cond, AstVal) == 0 {
+            foldRewrites += 1
+            vcertChainRule(cert, 5)
+            return 0
+        }
+        astSet(node, AstB, foldStmt(astGet(node, AstB), cert))
+        return node
+    }
+    return node
+}

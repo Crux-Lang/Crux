@@ -1,0 +1,77 @@
+// Deterministic ChaCha20 cryptographic pseudorandom number generator.
+
+summon ./chacha20
+
+share struct Csprng {
+    key:   Ptr,
+    nonce: Ptr,
+    ctr:   i64,
+    pos:   i64,
+    blk:   Ptr
+}
+
+share fn csprngFromSeed(seed: Ptr) -> Csprng {
+    let key: Ptr = mem_alloc(32)
+    let nonce: Ptr = mem_alloc(12)
+    let blk: Ptr = mem_alloc(64)
+    mem_copy(key, seed, 32)
+    mem_zero(nonce, 12)
+    mem_zero(blk, 64)
+    return Csprng {
+        key:   key,
+        nonce: nonce,
+        ctr:   0,
+        pos:   64,
+        blk:   blk
+    }
+}
+
+share fn csprngFromU64(seedVal: i64) -> Csprng {
+    let seed: Ptr = mem_alloc(32)
+    mem_zero(seed, 32)
+    set64(seed + 0, seedVal)
+    set64(seed + 8, seedVal ^ 0x9E3779B97F4A7C15)
+    return csprngFromSeed(seed)
+}
+
+// Generate the next 64-byte ChaCha20 block into the internal buffer.
+mut fn Csprng.refill() {
+    chacha20Block(.key, .ctr, .nonce, .blk)
+    .ctr += 1
+    .pos = 0
+}
+
+share mut fn Csprng.fill(dst: Ptr, len: ByteLen) {
+    mut off: i64 = 0
+    while off < len {
+        if .pos >= 64 {
+            .refill()
+        }
+        mut avail: i64 = 64 - .pos
+        if avail > len - off {
+            avail = len - off
+        }
+        mem_copy(dst + off, .blk + .pos, avail)
+        .pos += avail
+        off += avail
+    }
+}
+
+share mut fn Csprng.nextU64() -> i64 {
+    if .pos + 8 <= 64 {
+        let val: i64 = get64(.blk + .pos)
+        .pos += 8
+        return val
+    }
+    let out: Ptr = mem_alloc(8)
+    .fill(out, 8)
+    return get64(out)
+}
+
+share mut fn Csprng.range(bound: i64) -> i64 {
+    if bound <= 1 {
+        return 0
+    }
+    let raw: i64 = .nextU64() & 0x7FFFFFFFFFFFFFFF
+    return raw % bound
+}

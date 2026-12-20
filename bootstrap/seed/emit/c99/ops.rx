@@ -1,0 +1,294 @@
+summon ./runtime
+
+share fn c99Truthy(node: i64) -> i64 {
+    if typeWide(emitExprType(node)) {
+        c99Str("rt_w_truthy(")
+        c99Expr(node)
+        return c99Str(")")
+    }
+    return c99Expr(node)
+}
+
+share fn c99NormOpen(ty: i64) -> bool {
+    if typeIsLit(ty) { return false }
+    let bits: i64 = typeBits(ty)
+    if typeWide(ty) {
+        if bits < 1024 {
+            c99Str("rt_w_norm(")
+            return true
+        }
+        return false
+    }
+    if bits < 64 {
+        c99Str("rt_norm(")
+        return true
+    }
+    return false
+}
+
+share fn c99NormClose(ty: i64, wrap: bool) -> i64 {
+    if not wrap { return 0 }
+    c99Str(", ")
+    c99Dec(typeBits(ty))
+    c99Str(", ")
+    c99Dec(typeSigned(ty))
+    return c99Str(")")
+}
+
+// Widen 64-bit expression to 1024-bit type
+fn c99Widen(node: i64, src: i64, dst: i64) -> i64 {
+    let wrap: bool = c99NormOpen(dst)
+    c99Str("rt_w_from64(")
+    if typeBits(src) == 0 {
+        c99Str("((void)(")
+        c99Expr(node)
+        c99Str("), 0LL)")
+    } else {
+        c99Expr(node)
+    }
+    c99Str(", ")
+    c99Dec(typeSigned(src))
+    c99Str(")")
+    return c99NormClose(dst, wrap)
+}
+
+// Narrow 1024-bit expression to 64-bit type
+fn c99Narrow(node: i64, dst: i64) -> i64 {
+    let wrap: bool = c99NormOpen(dst)
+    c99Str("rt_w_to64(")
+    c99Expr(node)
+    c99Str(")")
+    return c99NormClose(dst, wrap)
+}
+
+share fn c99ExprAs(node: i64, dst: i64) -> i64 {
+    let src: i64 = emitExprType(node)
+    let sw: bool = typeWide(src)
+    let dw: bool = typeWide(dst)
+    if not sw and dw { return c99Widen(node, src, dst) }
+    if sw and not dw { return c99Narrow(node, dst) }
+    if not dw and typeBits(dst) == 0 {
+        c99Str("((void)(")
+        c99Expr(node)
+        return c99Str("), 0LL)")
+    }
+    if typeConcrete(src) != typeConcrete(dst) {
+        let wrap: bool = c99NormOpen(dst)
+        c99Expr(node)
+        return c99NormClose(dst, wrap)
+    }
+    return c99Expr(node)
+}
+
+fn c99WideShift(op: i64, lhs: i64, rhs: i64, ty: i64, sgn: i64) -> i64 {
+    let wrap: bool = c99NormOpen(ty)
+    if op == Tok.Shl {
+        c99Str("rt_w_shl(")
+        c99ExprAs(lhs, ty)
+        c99Str(", ")
+        c99ExprAs(rhs, TyI64)
+        c99Str(")")
+    } else {
+        c99Str("rt_w_shr(")
+        c99ExprAs(lhs, ty)
+        c99Str(", ")
+        c99ExprAs(rhs, TyI64)
+        c99Str(", ")
+        c99Dec(sgn)
+        c99Str(")")
+    }
+    return c99NormClose(ty, wrap)
+}
+
+fn c99WideCmp(op: i64, lhs: i64, rhs: i64, ty: i64, sgn: i64) -> i64 {
+    c99Str("((int64_t)(rt_w_cmp(")
+    c99ExprAs(lhs, ty)
+    c99Str(", ")
+    c99ExprAs(rhs, ty)
+    c99Str(", ")
+    c99Dec(sgn)
+    c99Str(")")
+    when op {
+        Tok.Eq => { c99Str(" == 0LL") }
+        Tok.Ne => { c99Str(" != 0LL") }
+        Tok.Lt => { c99Str(" < 0LL") }
+        Tok.Le => { c99Str(" <= 0LL") }
+        Tok.Gt => { c99Str(" > 0LL") }
+        _      => { c99Str(" >= 0LL") }
+    }
+    return c99Str("))")
+}
+
+fn c99WideAluName(op: i64, sgn: i64) -> i64 {
+    when op {
+        Tok.Plus    => { return "rt_w_add(" }
+        Tok.Minus   => { return "rt_w_sub(" }
+        Tok.Star    => { return "rt_w_mul(" }
+        Tok.Slash   => { return if sgn == 1 { "rt_w_div_s(" } else { "rt_w_div_u(" } }
+        Tok.Percent => { return if sgn == 1 { "rt_w_mod_s(" } else { "rt_w_mod_u(" } }
+        Tok.Amp     => { return "rt_w_and(" }
+        Tok.Pipe    => { return "rt_w_or(" }
+        _           => { return "rt_w_xor(" }
+    }
+}
+
+share fn c99WideBin(op: i64, lhs: i64, rhs: i64, ty: i64) -> i64 {
+    let sgn: i64 = typeSigned(ty)
+    when op {
+        Tok.Shl | Tok.Shr => { return c99WideShift(op, lhs, rhs, ty, sgn) }
+        Tok.Eq | Tok.Ne | Tok.Lt | Tok.Le | Tok.Gt | Tok.Ge => {
+            return c99WideCmp(op, lhs, rhs, ty, sgn)
+        }
+        _ => {}
+    }
+    let wrap: bool = c99NormOpen(ty)
+    c99Str(c99WideAluName(op, sgn))
+    c99ExprAs(lhs, ty)
+    c99Str(", ")
+    c99ExprAs(rhs, ty)
+    c99Str(")")
+    return c99NormClose(ty, wrap)
+}
+
+fn c99SayCall(args: i64) -> i64 {
+    if args != 0 and astGet(args, AstKind) == Ast.Str {
+        c99Str("rt_say_str(")
+        c99Expr(args)
+        return c99Str(")")
+    }
+    let ty: i64 = emitExprType(args)
+    if typeWide(ty) {
+        c99Str("rt_w_say(")
+        c99Expr(args)
+        c99Str(", ")
+        c99Dec(typeSigned(ty))
+        return c99Str(")")
+    }
+    let head: i64 = if typeBits(ty) == 64 and typeSigned(ty) == 0 { "rt_say_u64(" } else { "rt_say_i64(" }
+    c99Str(head)
+    c99Expr(args)
+    return c99Str(")")
+}
+
+fn c99LoadCall(name: i64, len: i64, args: i64) -> bool {
+    mut head: i64 = 0
+    if word_eq(name, 0, len, "load8")       { head = "rt_load8(" }
+    else if word_eq(name, 0, len, "load16") { head = "rt_load16(" }
+    else if word_eq(name, 0, len, "load32") { head = "rt_load32(" }
+    else if word_eq(name, 0, len, "load64") { head = "rt_load64(" }
+    if head != 0 {
+        c99Str(head)
+        c99ExprAs(args, TyI64)
+        c99Str(")")
+        return true
+    }
+    mut tail: i64 = 0
+    if word_eq(name, 0, len, "load128")       { tail = ", 16U)" }
+    else if word_eq(name, 0, len, "load256")  { tail = ", 32U)" }
+    else if word_eq(name, 0, len, "load512")  { tail = ", 64U)" }
+    else if word_eq(name, 0, len, "load1024") { tail = ", 128U)" }
+    if tail != 0 {
+        c99Str("rt_w_load(")
+        c99ExprAs(args, TyI64)
+        c99Str(tail)
+        return true
+    }
+    return false
+}
+
+fn c99WideStore(args: i64, ty: i64, tail: i64) -> bool {
+    c99Str("rt_w_store(")
+    c99ExprAs(args, TyI64)
+    c99Str(", ")
+    c99ExprAs(astGet(args, AstNext), ty)
+    c99Str(tail)
+    return true
+}
+
+fn c99StoreCall(name: i64, len: i64, args: i64) -> bool {
+    mut head: i64 = 0
+    if word_eq(name, 0, len, "store8")       { head = "rt_store8(" }
+    else if word_eq(name, 0, len, "store16") { head = "rt_store16(" }
+    else if word_eq(name, 0, len, "store32") { head = "rt_store32(" }
+    else if word_eq(name, 0, len, "store64") { head = "rt_store64(" }
+    if head != 0 {
+        c99Str(head)
+        c99ExprAs(args, TyI64)
+        c99Str(", ")
+        c99ExprAs(astGet(args, AstNext), TyI64)
+        c99Str(")")
+        return true
+    }
+    if word_eq(name, 0, len, "store128")  { return c99WideStore(args, TyU128, ", 16U)") }
+    if word_eq(name, 0, len, "store256")  { return c99WideStore(args, TyU256, ", 32U)") }
+    if word_eq(name, 0, len, "store512")  { return c99WideStore(args, TyU512, ", 64U)") }
+    if word_eq(name, 0, len, "store1024") { return c99WideStore(args, TyU1024, ", 128U)") }
+    return false
+}
+
+// Emit 7-argument runtime syscall call
+fn c99SysCall(args: i64) -> i64 {
+    c99Str("rt_syscall(")
+    mut cur: i64 = args
+    for i of 0..7 {
+        if i > 0 { c99Str(", ") }
+        if cur != 0 {
+            c99ExprAs(cur, TyI64)
+            cur = astGet(cur, AstNext)
+        } else {
+            c99Str("0LL")
+        }
+    }
+    return c99Str(")")
+}
+
+fn c99OsMemCall(name: i64, len: i64, args: i64) -> bool {
+    if word_eq(name, 0, len, "os_mem_alloc_rw") and emitFindFn(name, len) < 0 {
+        c99Str("rt_alloc_rw(")
+        c99ExprAs(args, TyI64)
+        c99Str(")")
+        return true
+    }
+    if word_eq(name, 0, len, "os_mem_free") and emitFindFn(name, len) < 0 {
+        c99Str("rt_free_rw(")
+        c99ExprAs(args, TyI64)
+        c99Str(", ")
+        c99ExprAs(astGet(args, AstNext), TyI64)
+        c99Str(")")
+        return true
+    }
+    return false
+}
+
+fn c99UserCall(name: i64, len: i64, args: i64) -> i64 {
+    let idx: i64 = emitFindFn(name, len)
+    mut param: i64 = if idx >= 0 { get64(emitFns + idx * FnRecSize + FnRecParamNode) } else { 0 }
+    c99Ident(name, len)
+    c99Str("(")
+    mut cur: i64 = args
+    mut first: bool = true
+    while cur != 0 {
+        if not first { c99Str(", ") }
+        if param != 0 {
+            c99ExprAs(cur, astGet(param, AstType))
+            param = astGet(param, AstNext)
+        } else {
+            c99Expr(cur)
+        }
+        first = false
+        cur = astGet(cur, AstNext)
+    }
+    return c99Str(")")
+}
+
+share fn c99CallExpr(node: i64) -> i64 {
+    let name: i64 = astGet(node, AstName)
+    let len: i64 = astGet(node, AstNameLen)
+    let args: i64 = astGet(node, AstA)
+    if word_eq(name, 0, len, "say")     { return c99SayCall(args) }
+    if c99LoadCall(name, len, args)     { return 0 }
+    if c99StoreCall(name, len, args)    { return 0 }
+    if word_eq(name, 0, len, "syscall") { return c99SysCall(args) }
+    if c99OsMemCall(name, len, args)    { return 0 }
+    return c99UserCall(name, len, args)
+}

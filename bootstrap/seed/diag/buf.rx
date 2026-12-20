@@ -1,0 +1,282 @@
+summon seed/lex/tokens
+summon seed/diag/codes
+
+// Diagnostic record field offsets
+share const DiagCode: i64    = 0
+share const DiagExit: i64    = 8
+share const DiagSpan: i64    = 16
+share const DiagSpanLen: i64 = 24
+share const DiagMsg: i64     = 32
+share const DiagHint: i64    = 40
+share const DiagSym: i64     = 48
+share const DiagSymLen: i64  = 56
+share const DiagRecSize: i64 = 64
+
+// Diagnostic table and buffer limits
+share const DiagMaxRecs: i64  = 64
+share const DiagMaxFiles: i64 = 512
+share const DiagOutCap: i64   = 32768
+share const DiagSnapMax: i64  = 4095
+const DiagIntMinLo: i64       = -9223372036854775807
+
+// Diagnostic queue and snapshot state
+share mut diagRecs: Ptr      = 0
+share mut diagCountVal: i64  = 0
+share mut diagOutLen: i64    = 0
+share mut diagSavedBuf: Ptr  = 0
+share mut diagSavedLen: i64  = 0
+
+// Active output buffer and source cursor state
+share mut diagBuf: Ptr       = 0
+share mut diagPos: i64       = 0
+share mut diagCap: ByteLen   = 0
+share mut diagLine: i64      = 1
+share mut diagCol: i64       = 1
+share mut diagLineStart: i64 = 0
+share mut diagLineEnd: i64   = 0
+
+share fn resetDiags() -> i64 {
+    diagRecs = mem_alloc(DiagMaxRecs * DiagRecSize)
+    mem_zero(diagRecs, DiagMaxRecs * DiagRecSize)
+    diagCountVal = 0
+    diagOutLen = 0
+    return 0
+}
+
+share fn detachDiags() -> i64 {
+    diagRecs = 0
+    diagCountVal = 0
+    diagOutLen = 0
+    return 0
+}
+
+share fn diagCount() -> i64 {
+    return diagCountVal
+}
+
+share fn addDiag(code: Ptr, exit: ExitCode, span: i64, spanLen: i64, msg: Ptr, hint: Ptr, sym: Ptr, symLen: ByteLen) -> i64 {
+    if diagRecs == 0 { resetDiags() }
+    if diagCountVal >= DiagMaxRecs { return 0 }
+
+    let rec: Ptr = diagRecs + diagCountVal * DiagRecSize
+    let width: i64 = if spanLen > 0 { spanLen } else { 1 }
+    set64(rec + DiagCode, code)
+    set64(rec + DiagExit, exit)
+    set64(rec + DiagSpan, span)
+    set64(rec + DiagSpanLen, width)
+    set64(rec + DiagMsg, msg)
+    set64(rec + DiagHint, hint)
+    set64(rec + DiagSym, sym)
+    set64(rec + DiagSymLen, symLen)
+    diagCountVal += 1
+    return 0
+}
+
+fn expectedHint(exp: i64, got: i64, text: Ptr, len: ByteLen) -> Ptr {
+    if got == Tok.Mut and exp == Tok.Id {
+        return "write 'mut x = ...' instead of 'let mut x = ...'"
+    }
+    if got == Tok.Id and text != 0 and word_eq(text, 0, len, "null") {
+        return "use 'none' instead of 'null'"
+    }
+    if got == Tok.Id and text != 0 and word_eq(text, 0, len, "match") {
+        return "use 'when' instead of 'match'"
+    }
+    if got == Tok.Amp { return "use 'and' for boolean logic instead of '&&'" }
+    if got == Tok.Pipe { return "use 'or' for boolean logic instead of '||'" }
+    return 0
+}
+
+fn buildExpectedMsg(exp: i64, got: i64) -> Ptr {
+    let msg: Ptr = mem_alloc(160)
+    mut pos: i64 = 0
+    mem_copy(msg + pos, "expected ", 9)
+    pos += 9
+
+    let want: Ptr = tokName(exp)
+    let wlen: ByteLen = str_len(want)
+    mem_copy(msg + pos, want, wlen)
+    pos += wlen
+
+    mem_copy(msg + pos, ", found ", 8)
+    pos += 8
+
+    let found: Ptr = tokName(got)
+    let flen: ByteLen = str_len(found)
+    mem_copy(msg + pos, found, flen)
+    pos += flen
+    set8(msg + pos, 0)
+    return msg
+}
+
+share fn addExpectedDiag(span: i64, exp: i64, got: i64, text: Ptr, len: ByteLen) -> i64 {
+    let msg: Ptr = buildExpectedMsg(exp, got)
+    let hint: Ptr = expectedHint(exp, got, text, len)
+    let width: i64 = if len > 0 { len } else { 1 }
+    return addDiag("E-SYN-001", 20, span, width, msg, hint, text, len)
+}
+
+share fn addLexDiag(code: i64) -> i64 {
+    if diagCountVal > 0 { return 0 }
+    when code {
+        10 => {
+            return addDiag("E-LEX-001", 10, lexErrSpan, lexErrLen, "invalid UTF-8 byte sequence", "save the source file as valid UTF-8", 0, 0)
+        }
+        11 => {
+            return addDiag("E-LEX-002", 11, lexErrSpan, lexErrLen, "hidden Unicode BiDi or invisible character", "remove bidirectional overrides and zero-width characters", 0, 0)
+        }
+        12 => {
+            return addDiag("E-LEX-003", 12, lexErrSpan, lexErrLen, "NUL byte in source file", "remove raw 0x00 bytes from source", 0, 0)
+        }
+        13 => {
+            return addDiag("E-LEX-004", 13, lexErrSpan, lexErrLen, "unterminated literal, comment, or invalid escape", 0, 0, 0)
+        }
+        14 => {
+            return addDiag("E-LEX-005", 14, lexErrSpan, lexErrLen, "malformed numeric literal", "check 0x/0b digits and separate numbers from identifiers", 0, 0)
+        }
+        15 => {
+            return addDiag("E-LEX-006", 15, lexErrSpan, lexErrLen, "integer literal exceeds 1024 bits", "keep constant within u1024", 0, 0)
+        }
+        16 => {
+            return addDiag("E-LEX-007", 16, lexErrSpan, lexErrLen, "invalid character literal", "escape quotes as '\\'' and newlines as '\\n'", 0, 0)
+        }
+        66 => {
+            return addDiag("E-RES-003", 66, lexErrSpan, lexErrLen, "cannot open source file or summoned module", "check the file path and summon name", 0, 0)
+        }
+        70 => {
+            return addDiag("E-CAP-001", 70, lexErrSpan, 1, "lexer or loader table capacity exceeded", 0, 0, 0)
+        }
+        _ => {
+            return addDiag("E-LEX-004", code, lexErrSpan, 1, "lexer error", 0, 0, 0)
+        }
+    }
+}
+
+share fn diagBufInit(cap: ByteLen) -> i64 {
+    diagBuf = mem_alloc(cap)
+    diagPos = 0
+    diagCap = cap
+    return 0
+}
+
+share fn diagPutChar(ch: i64) -> i64 {
+    if diagPos + 1 < diagCap {
+        set8(diagBuf + diagPos, ch)
+        diagPos += 1
+    }
+    return 0
+}
+
+share fn diagPutBytes(ptr: Ptr, len: ByteLen) -> i64 {
+    if ptr == 0 or len <= 0 { return 0 }
+    mut take: ByteLen = len
+    if diagPos + take >= diagCap { take = diagCap - diagPos - 1 }
+    if take > 0 {
+        mem_copy(diagBuf + diagPos, ptr, take)
+        diagPos += take
+    }
+    return 0
+}
+
+share fn diagPutStr(text: Ptr) -> i64 {
+    if text == 0 { return 0 }
+    return diagPutBytes(text, str_len(text))
+}
+
+mut bootDiagNumScratch: Ptr = 0
+
+share fn diagPutInt(val: i64) -> i64 {
+    if bootDiagNumScratch == 0 {
+        bootDiagNumScratch = mem_alloc(32)
+    }
+    let n: i64 = fmt_i64_dec(bootDiagNumScratch, val)
+    return diagPutBytes(bootDiagNumScratch, n)
+}
+
+fn diagPutHexEscape(ch: i64) -> i64 {
+    let hex: Ptr = "0123456789abcdef"
+    diagPutStr("\\u00")
+    diagPutChar(get8(hex + ((ch >> 4) & 15)))
+    diagPutChar(get8(hex + (ch & 15)))
+    return 0
+}
+
+share fn diagPutJson(ptr: Ptr, len: ByteLen) -> i64 {
+    if ptr == 0 or len <= 0 { return 0 }
+    for i of 0..len {
+        let ch: i64 = get8(ptr + i)
+        when ch {
+            '"' => {
+                diagPutChar(92)
+                diagPutChar('"')
+            }
+            92 => {
+                diagPutChar(92)
+                diagPutChar(92)
+            }
+            10 => {
+                diagPutChar(92)
+                diagPutChar('n')
+            }
+            13 => {
+                diagPutChar(92)
+                diagPutChar('r')
+            }
+            9 => {
+                diagPutChar(92)
+                diagPutChar('t')
+            }
+            _ => {
+                if ch < 32 {
+                    diagPutHexEscape(ch)
+                } else {
+                    diagPutChar(ch)
+                }
+            }
+        }
+    }
+    return 0
+}
+
+share fn locateSpan(file: i64, off: i64) -> i64 {
+    diagLine = 1
+    diagCol = 1
+    diagLineStart = 0
+    diagLineEnd = 0
+    if file < 0 or file >= DiagMaxFiles or lexFileBufs == 0 { return 0 }
+
+    let buf: Ptr = get64(lexFileBufs + file * 8)
+    let flen: ByteLen = get64(lexFileLens + file * 8)
+    if buf == 0 or flen <= 0 { return 0 }
+
+    mut target: i64 = off
+    if target < 0 { target = 0 }
+    if target > flen { target = flen }
+
+    mut start: i64 = 0
+    for i of 0..target {
+        if get8(buf + i) == '\n' {
+            diagLine += 1
+            diagCol = 1
+            start = i + 1
+        } else {
+            diagCol += 1
+        }
+    }
+
+    mut end: i64 = start
+    while end < flen and get8(buf + end) != '\n' and get8(buf + end) != '\r' {
+        end += 1
+    }
+    diagLineStart = start
+    diagLineEnd = end
+    return 0
+}
+
+share fn diagFileName(file: i64) -> Ptr {
+    if file >= 0 and file < DiagMaxFiles and lexSeen != 0 {
+        let name: Ptr = get64(lexSeen + file * 8)
+        if name != 0 { return name }
+    }
+    return "<source>"
+}

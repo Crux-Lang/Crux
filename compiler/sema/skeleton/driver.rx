@@ -1,0 +1,263 @@
+summon ./pass2
+summon bootstrap/abi/layout
+
+fn addConforms(tree: Ptr, structId: i64, listNode: CstNode) {
+    let tokens: Ptr = cstTokens(tree)
+    mut child: CstNode = cstFirst(tree, listNode)
+    while child != 0 {
+        let specId: i64 = resolveSpecForFile(skelCurFile, streamVal(tokens, cstTok(tree, child)))
+        if specId >= 0 {
+            ensureSkelConformCap(skelConformCount)
+            let idx: i64 = skelConformCount
+            skelConformCount += 1
+            set64(cfStructs + idx * 8, structId)
+            set64(cfSpecs + idx * 8, specId)
+            set64(cfSpans + idx * 8, cstSpan(tree, child))
+        }
+        child = cstNext(tree, child)
+    }
+}
+
+fn collectStructBody(file: i64, tree: Ptr, item: CstNode) {
+    let tokens: Ptr = cstTokens(tree)
+    let nameNode: CstNode = cstNthChild(tree, item, 0)
+    let structId: i64 = findStructInFile(file, streamVal(tokens, cstTok(tree, nameNode)))
+    if structId < 0 { return }
+    skelCurGenOff = structGenOff(structId)
+    skelCurGenCount = structGenCount(structId)
+    let start: i64 = skelFieldCount
+    mut count: i64 = 0
+
+    mut child: CstNode = cstNext(tree, nameNode)
+    while child != 0 {
+        let kind: i64 = cstKind(tree, child)
+        if kind == NodeSpecList {
+            addConforms(tree, structId, child)
+        } else if kind == NodeFieldDecl {
+            let fieldTy: TypeId = resolveTypeNode(tree, cstFirst(tree, child))
+            ensureSkelFieldCap(skelFieldCount)
+            let fid: i64 = skelFieldCount
+            skelFieldCount += 1
+            set64(fldNames + fid * 8, streamVal(tokens, cstTok(tree, child)))
+            set64(fldTypes + fid * 8, fieldTy)
+            set64(fldOffsets + fid * 8, 0)
+            set64(fldFlags + fid * 8, cstFlags(tree, child))
+            set64(fldSpans + fid * 8, cstSpan(tree, child))
+            count += 1
+        }
+        child = cstNext(tree, child)
+    }
+
+    mut totalBytes: i64 = 0
+    if count > 0 {
+        let sizes: Ptr = mem_alloc(count * 8)
+        let aligns: Ptr = mem_alloc(count * 8)
+        let offsets: Ptr = mem_alloc(count * 8)
+        let meta: Ptr = mem_alloc(16)
+        for fi of 0..count {
+            let fieldTy: TypeId = structFieldType(start + fi)
+            let bytes: i64 = fieldStorageBytes(fieldTy)
+            set64(sizes + fi * 8, bytes)
+            set64(aligns + fi * 8, bytes)
+        }
+        totalBytes = packFields(sizes, aligns, count, false, offsets, 0, meta)
+        for fi of 0..count {
+            set64(fldOffsets + (start + fi) * 8, get64(offsets + fi * 8))
+        }
+    }
+    set64(stFieldStarts + structId * 8, start)
+    set64(stFieldCounts + structId * 8, count)
+    set64(stSizes + structId * 8, totalBytes)
+    skelCurGenCount = 0
+}
+
+fn inlineArrayElemBytes(elemTy: TypeId, done: Ptr, depth: i64) -> i64 {
+    let base: TypeId = stripSecType(elemTy)
+    let kind: i64 = typeKind(base)
+    if kind == KindStruct {
+        let childSz: i64 = layoutOneStruct(typeP1(base), done, depth + 1)
+        let rounded: i64 = (childSz + 7) & (-8)
+        return if rounded < 8 { 8 } else { rounded }
+    }
+    if kind == KindArray {
+        mut n: i64 = typeP2(base)
+        if n < 1 { n = 1 }
+        return n * inlineArrayElemBytes(typeP1(base), done, depth + 1)
+    }
+    if kind == KindInt and typeP1(base) > 64 {
+        return ((typeP1(base) + 63) / 64) * 8
+    }
+    if kind == KindOpt {
+        let innerSz: i64 = inlineArrayElemBytes(typeP1(base), done, depth + 1)
+        return 8 + innerSz
+    }
+    return 8
+}
+
+fn layoutOneStruct(structId: i64, done: Ptr, depth: i64) -> i64 {
+    if structId < 0 or structId >= skelStructCount { return 0 }
+    if get8(done + structId) != 0 or depth > 64 {
+        return structSize(structId)
+    }
+    set8(done + structId, 1)
+
+    let start: i64 = structFieldStart(structId)
+    let count: i64 = structFieldCount(structId)
+    mut totalBytes: i64 = 0
+    if count > 0 {
+        let sizes: Ptr = mem_alloc(count * 8)
+        let aligns: Ptr = mem_alloc(count * 8)
+        let offsets: Ptr = mem_alloc(count * 8)
+        let meta: Ptr = mem_alloc(16)
+        for fi of 0..count {
+            let fieldTy: TypeId = structFieldType(start + fi)
+            let base: TypeId = stripSecType(fieldTy)
+            let kind: i64 = typeKind(base)
+            mut bytes: i64 = fieldStorageBytes(fieldTy)
+            mut align: i64 = bytes
+            if kind == KindStruct {
+                let childSz: i64 = layoutOneStruct(typeP1(base), done, depth + 1)
+                let rounded: i64 = (childSz + 7) & (-8)
+                bytes = if rounded < 8 { 8 } else { rounded }
+                align = 8
+            } else if kind == KindArray {
+                mut n: i64 = typeP2(base)
+                if n < 1 { n = 1 }
+                bytes = n * inlineArrayElemBytes(typeP1(base), done, depth + 1)
+                align = 8
+            } else if kind == KindInt and typeP1(base) > 64 {
+                bytes = ((typeP1(base) + 63) / 64) * 8
+                align = 8
+            }
+            set64(sizes + fi * 8, bytes)
+            set64(aligns + fi * 8, align)
+        }
+        totalBytes = packFields(sizes, aligns, count, false, offsets, 0, meta)
+        for fi of 0..count {
+            set64(fldOffsets + (start + fi) * 8, get64(offsets + fi * 8))
+        }
+    }
+    set64(stSizes + structId * 8, totalBytes)
+    return totalBytes
+}
+
+// Recompute struct layouts in topological order so nested struct fields are embedded inline.
+share fn finalizeStructLayouts() {
+    if skelStructCount <= 0 { return }
+    let done: Ptr = mem_alloc(skelStructCount)
+    mem_zero(done, skelStructCount)
+    for sid of 0..skelStructCount {
+        layoutOneStruct(sid, done, 0)
+    }
+}
+
+fn collectEnumBody(file: i64, tree: Ptr, item: CstNode) {
+    let tokens: Ptr = cstTokens(tree)
+    let nameNode: CstNode = cstNthChild(tree, item, 0)
+    let enumId: i64 = findEnumInFile(file, streamVal(tokens, cstTok(tree, nameNode)))
+    if enumId < 0 { return }
+    skelCurGenOff = enumGenOff(enumId)
+    skelCurGenCount = enumGenCount(enumId)
+    let start: i64 = skelVarCount
+    mut count: i64 = 0
+    mut nextDiscr: i64 = 0
+
+    mut child: CstNode = cstNext(tree, nameNode)
+    while child != 0 {
+        if cstKind(tree, child) == NodeVariantDecl {
+            ensureSkelVarCap(skelVarCount)
+            let vid: i64 = skelVarCount
+            skelVarCount += 1
+            mut discr: i64 = nextDiscr
+            mut payType: TypeId = TyVoid
+            let payCount: i64 = cstChildCount(tree, child)
+            if payCount == 1 and cstKind(tree, cstFirst(tree, child)) == NodeLitInt {
+                discr = streamVal(tokens, cstTok(tree, cstFirst(tree, child)))
+            } else if payCount > 0 {
+                payType = resolveTypeNode(tree, cstFirst(tree, child))
+            }
+            set64(vrNames + vid * 8, streamVal(tokens, cstTok(tree, child)))
+            set64(vrDiscrs + vid * 8, discr)
+            set64(vrPayTypes + vid * 8, payType)
+            set64(vrPayCounts + vid * 8, payCount)
+            set64(vrSpans + vid * 8, cstSpan(tree, child))
+            nextDiscr = discr + 1
+            count += 1
+        }
+        child = cstNext(tree, child)
+    }
+    set64(enVarStarts + enumId * 8, start)
+    set64(enVarCounts + enumId * 8, count)
+    skelCurGenCount = 0
+}
+
+fn collectGlobalDecl(file: i64, tree: Ptr, item: CstNode, kind: i64) {
+    ensureSkelGlobalCap(skelGlobalCount)
+    let tokens: Ptr = cstTokens(tree)
+    let gid: i64 = skelGlobalCount
+    skelGlobalCount += 1
+    let count: i64 = cstChildCount(tree, item)
+    mut globTy: TypeId = TyIntLit
+    mut initNode: CstNode = 0
+    if count >= 3 {
+        globTy = resolveTypeNode(tree, cstNthChild(tree, item, 1))
+        initNode = cstNthChild(tree, item, 2)
+    } else if count == 2 {
+        initNode = cstNthChild(tree, item, 1)
+    }
+    set64(glNames + gid * 8, streamVal(tokens, cstTok(tree, cstNthChild(tree, item, 0))))
+    set64(glFiles + gid * 8, file)
+    set64(glFlags + gid * 8, cstFlags(tree, item))
+    set64(glMuts + gid * 8, if kind == NodeGlobalMut { 1 } else { 0 })
+    set64(glTypes + gid * 8, globTy)
+    set64(glInits + gid * 8, initNode)
+    set64(glTrees + gid * 8, tree)
+    set64(glVals + gid * 8, 0)
+}
+
+share fn collectDeclPass2(file: i64, tree: Ptr) {
+    skelCurFile = file
+    let tokens: Ptr = cstTokens(tree)
+    mut item: CstNode = cstFirst(tree, 1)
+    while item != 0 {
+        let kind: i64 = cstKind(tree, item)
+        if kind == NodeStructDecl {
+            collectStructBody(file, tree, item)
+        } else if kind == NodeEnumDecl {
+            collectEnumBody(file, tree, item)
+        } else if kind == NodeSpecDecl {
+            let nameNode: CstNode = cstNthChild(tree, item, 0)
+            let specId: i64 = findSpecInFile(file, streamVal(tokens, cstTok(tree, nameNode)))
+            if specId >= 0 {
+                let start: i64 = skelFnCount
+                mut count: i64 = 0
+                mut child: CstNode = cstNext(tree, nameNode)
+                while child != 0 {
+                    if cstKind(tree, child) == NodeFnSig {
+                        registerFnDecl(file, tree, child, true)
+                        count += 1
+                    }
+                    child = cstNext(tree, child)
+                }
+                set64(spMethodStarts + specId * 8, start)
+                set64(spMethodCounts + specId * 8, count)
+            }
+        } else if kind == NodeSpecImpl {
+            let structId: i64 = resolveStructForFile(file, streamVal(tokens, cstTok(tree, cstNthChild(tree, item, 0))))
+            let listNode: CstNode = cstNthChild(tree, item, 1)
+            if structId >= 0 and listNode != 0 { addConforms(tree, structId, listNode) }
+        }
+        item = cstNext(tree, item)
+    }
+
+    item = cstFirst(tree, 1)
+    while item != 0 {
+        let kind: i64 = cstKind(tree, item)
+        if kind == NodeFnDecl {
+            registerFnDecl(file, tree, item, false)
+        } else if kind == NodeConstDecl or kind == NodeGlobalMut {
+            collectGlobalDecl(file, tree, item, kind)
+        }
+        item = cstNext(tree, item)
+    }
+}

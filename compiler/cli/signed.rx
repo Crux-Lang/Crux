@@ -1,0 +1,126 @@
+// RFC 8032 Ed25519 binary signing and `--require-signed` verification commands
+
+summon {
+    ./common
+    lib/std/crypto/ed25519
+    bootstrap/verify/w128/elf
+    bootstrap/verify/eia/seal
+}
+
+fn sigHexVal(ch: i64) -> i64 {
+    if ch >= '0' and ch <= '9' { return ch - '0' }
+    if ch >= 'a' and ch <= 'f' { return ch - 'a' + 10 }
+    if ch >= 'A' and ch <= 'F' { return ch - 'A' + 10 }
+    return -1
+}
+
+share fn sigParseHex(hex: Ptr, outBuf: Ptr, nbytes: i64) -> bool {
+    if hex == 0 or str_len(hex) != nbytes * 2 { return false }
+    for i of 0..nbytes {
+        let hi: i64 = sigHexVal(get8(hex + i * 2))
+        let lo: i64 = sigHexVal(get8(hex + i * 2 + 1))
+        if hi < 0 or lo < 0 { return false }
+        set8(outBuf + i, (hi << 4) | lo)
+    }
+    return true
+}
+
+// Sign the 32-byte BLAKE3 digest of `img[0..imgLen]` using RFC 8032 Ed25519.
+share fn signImageEd25519(img: Ptr, imgLen: ByteLen, seed32: Ptr, outSig64: Ptr) {
+    let digest32: Ptr = mem_alloc(32)
+    blake3_hash(img, imgLen, digest32)
+    edSignDet(seed32, digest32, 32, outSig64)
+}
+
+// Verify W128+W64, EIA whole-seal, and RFC 8032 Ed25519 signature over BLAKE3(img).
+share fn verifySignedImage(img: Ptr, imgLen: ByteLen, pub32: Ptr, sig64: Ptr) -> i64 {
+    if img == 0 or imgLen <= 0 { return 1 }
+    if w128VerifyElfBuf(img, imgLen) != W128_OK { return 2 }
+    if eiaVerifyContainer(img, imgLen) != EIA_OK { return 3 }
+    let digest32: Ptr = mem_alloc(32)
+    blake3_hash(img, imgLen, digest32)
+    if not edVerifyDet(pub32, digest32, 32, sig64) { return 4 }
+    return 0
+}
+
+// CLI: `crux keygen <64-hex-seed>` prints the 64-char hex Ed25519 public key.
+share fn cmdKeygen(seedHex: Ptr) -> ExitCode {
+    let seed32: Ptr = mem_alloc(32)
+    if not sigParseHex(seedHex, seed32, 32) {
+        put_err("FAIL: seed must be 64 hex chars (32 bytes)\n")
+        return ExitUsage
+    }
+    let pub32: Ptr = mem_alloc(32)
+    let pubHex: Ptr = mem_alloc(65)
+    edDerivePub(seed32, pub32)
+    bytes_to_hex(pub32, 32, pubHex)
+    set8(pubHex + 64, 0)
+    put_str(pubHex)
+    put_str("\n")
+    return ExitOk
+}
+
+// CLI: `crux sign <bin> <64-hex-seed> <out.sig>` writes a 64-byte Ed25519 signature.
+share fn cmdSignBinary(binPath: Ptr, seedHex: Ptr, sigOutPath: Ptr) -> ExitCode {
+    let seed32: Ptr = mem_alloc(32)
+    if not sigParseHex(seedHex, seed32, 32) {
+        put_err("FAIL: seed must be 64 hex chars (32 bytes)\n")
+        return ExitUsage
+    }
+    let img: Ptr = read_whole_file(binPath)
+    let imgLen: ByteLen = io_last_len
+    if img == 0 or imgLen <= 0 {
+        put_err("FAIL: cannot read binary: ")
+        put_err(binPath)
+        put_err("\n")
+        return ExitIo
+    }
+    let sig64: Ptr = mem_alloc(64)
+    signImageEd25519(img, imgLen, seed32, sig64)
+    if not write_whole_file(sigOutPath, sig64, 64, FileModeData) {
+        put_err("FAIL: cannot write signature: ")
+        put_err(sigOutPath)
+        put_err("\n")
+        return ExitIo
+    }
+    put_str("signed ok: ")
+    put_str(sigOutPath)
+    put_str(" (ed25519-rfc8032 over blake3-256)\n")
+    return ExitOk
+}
+
+// CLI: `crux verify --require-signed <64-hex-pub> <sig_file> <bin>`.
+share fn cmdVerifySigned(pubHex: Ptr, sigPath: Ptr, binPath: Ptr) -> ExitCode {
+    let pub32: Ptr = mem_alloc(32)
+    if not sigParseHex(pubHex, pub32, 32) {
+        put_err("FAIL: public key must be 64 hex chars (32 bytes)\n")
+        return ExitUsage
+    }
+    let sig64: Ptr = read_whole_file(sigPath)
+    let sigLen: ByteLen = io_last_len
+    if sig64 == 0 or sigLen != 64 {
+        put_err("FAIL: signature file must be exactly 64 bytes: ")
+        put_err(sigPath)
+        put_err("\n")
+        return ExitFail
+    }
+    let img: Ptr = read_whole_file(binPath)
+    let imgLen: ByteLen = io_last_len
+    if img == 0 or imgLen <= 0 {
+        put_err("FAIL: cannot read binary: ")
+        put_err(binPath)
+        put_err("\n")
+        return ExitIo
+    }
+    let rc: i64 = verifySignedImage(img, imgLen, pub32, sig64)
+    if rc != 0 {
+        put_err("FAIL: --require-signed verification rejected (code=")
+        put_int(rc)
+        put_err(")\n")
+        return ExitFail
+    }
+    put_str("verified ok (w128+w64+eia+ed25519): ")
+    put_str(binPath)
+    put_str("\n")
+    return ExitOk
+}

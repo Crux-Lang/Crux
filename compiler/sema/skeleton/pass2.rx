@@ -1,0 +1,143 @@
+summon ./pass1
+
+fn checkDuplicateFn(file: i64, tree: Ptr, nameNode: CstNode, name: InternId, recvId: i64, fnIdx: i64) {
+    if recvId >= 0 {
+        if findStructField(recvId, name) >= 0 {
+            emitDiag(
+                "E-RES-004", DiagExitSema, cstSpan(tree, nameNode), "method shares name with struct field",
+                "rename either the field or the method (zero selector ambiguity)", internPtr(name), internLen(name)
+            )
+        }
+        for prev of 0..fnIdx {
+            if skelFnRecv(prev) == recvId and skelFnName(prev) == name {
+                emitDiag(
+                    "E-RES-005", DiagExitSema, cstSpan(tree, nameNode), "duplicate method declaration on struct", 0,
+                    internPtr(name), internLen(name)
+                )
+                break
+            }
+        }
+        return
+    }
+    for prev of 0..fnIdx {
+        if skelFnFile(prev) == file and skelFnRecv(prev) == -1 and skelFnName(prev) == name {
+            emitDiag(
+                "E-RES-005", DiagExitSema, cstSpan(tree, nameNode), "duplicate function declaration", 0,
+                internPtr(name), internLen(name)
+            )
+            break
+        }
+    }
+}
+
+fn registerFnChildren(tree: Ptr, fnIdx: i64, firstChild: CstNode, flags: i64) {
+    let tokens: Ptr = cstTokens(tree)
+    mut child: CstNode = firstChild
+    while child != 0 {
+        let kind: i64 = cstKind(tree, child)
+        if kind == NodeGenParams {
+            let off: i64 = recordGenParams(tree, child)
+            let count: i64 = cstChildCount(tree, child)
+            set64(fnGenOffs + fnIdx * 8, off)
+            set64(fnGenCounts + fnIdx * 8, count)
+            skelCurGenOff = off
+            skelCurGenCount = count
+        } else if kind == NodeParamList {
+            let start: i64 = skelParamCount
+            let count: i64 = cstChildCount(tree, child)
+            set64(fnParamStarts + fnIdx * 8, start)
+            set64(fnParamCounts + fnIdx * 8, count)
+            for pi of 0..count {
+                let paramNode: CstNode = cstNthChild(tree, child, pi)
+                ensureSkelParamCap(skelParamCount)
+                let pid: i64 = skelParamCount
+                skelParamCount += 1
+                set64(pmNames + pid * 8, streamVal(tokens, cstTok(tree, paramNode)))
+                set64(pmTypes + pid * 8, resolveTypeNode(tree, cstFirst(tree, paramNode)))
+                set64(pmFlags + pid * 8, cstFlags(tree, paramNode))
+                set64(pmSpans + pid * 8, cstSpan(tree, paramNode))
+            }
+        } else if kind == NodeWithClause {
+            let mask: i64 = parseWithClauseMask(tree, child)
+            set64(fnAuths + fnIdx * 8, mask)
+            if (flags & CstFlagBake) != 0 and mask != AuthNone {
+                emitDiag(
+                    "E-CE4-001", DiagExitSema, cstSpan(tree, child),
+                    "bake function cannot require ambient authority (Auth == 0 firewall)",
+                    "remove 'with' authority clause from bake fn", 0, 0
+                )
+            }
+        } else if kind == NodeReturnSpec {
+            mut retChild: CstNode = cstFirst(tree, child)
+            while retChild != 0 {
+                if cstKind(tree, retChild) == NodeErrUnion {
+                    set64(fnErrs + fnIdx * 8, resolveTypeNode(tree, retChild))
+                } else {
+                    set64(fnRets + fnIdx * 8, resolveTypeNode(tree, retChild))
+                }
+                retChild = cstNext(tree, retChild)
+            }
+        } else if kind == NodeBlock {
+            set64(fnBodies + fnIdx * 8, child)
+        }
+        child = cstNext(tree, child)
+    }
+}
+
+share fn registerFnDecl(file: i64, tree: Ptr, item: CstNode, isSpecSig: bool) -> i64 {
+    ensureSkelFnCap(skelFnCount)
+    let tokens: Ptr = cstTokens(tree)
+    let flags: i64 = cstFlags(tree, item)
+    let fnIdx: i64 = skelFnCount
+    skelFnCount += 1
+
+    set64(fnNames + fnIdx * 8, 0)
+    set64(fnRecvs + fnIdx * 8, -1)
+    set64(fnFiles + fnIdx * 8, file)
+    set64(fnNodes + fnIdx * 8, item)
+    set64(fnTrees + fnIdx * 8, tree)
+    set64(fnFlags + fnIdx * 8, flags)
+    set64(fnParamStarts + fnIdx * 8, 0)
+    set64(fnParamCounts + fnIdx * 8, 0)
+    set64(fnRets + fnIdx * 8, TyVoid)
+    set64(fnErrs + fnIdx * 8, 0)
+    set64(fnAuths + fnIdx * 8, AuthNone)
+    set64(fnGenCounts + fnIdx * 8, 0)
+    set64(fnGenOffs + fnIdx * 8, 0)
+    set64(fnBodies + fnIdx * 8, 0)
+
+    mut child: CstNode = cstFirst(tree, item)
+    mut recvId: i64 = -1
+    if (flags & CstFlagHasRecv) != 0 and child != 0 {
+        let recvName: InternId = streamVal(tokens, cstTok(tree, child))
+        recvId = resolveStructForFile(file, recvName)
+        if recvId < 0 {
+            emitDiag(
+                "E-RES-001", DiagExitSema, cstSpan(tree, child), "unknown receiver struct type in method declaration",
+                0, internPtr(recvName), internLen(recvName)
+            )
+        }
+        set64(fnRecvs + fnIdx * 8, recvId)
+        child = cstNext(tree, child)
+    }
+
+    let nameNode: CstNode = child
+    let name: InternId = streamVal(tokens, cstTok(tree, nameNode))
+    set64(fnNames + fnIdx * 8, name)
+    if not isSpecSig {
+        checkDuplicateFn(file, tree, nameNode, name, recvId, fnIdx)
+    }
+
+    let savedOff: i64 = skelCurGenOff
+    let savedCount: i64 = skelCurGenCount
+    if recvId >= 0 {
+        skelCurGenOff = structGenOff(recvId)
+        skelCurGenCount = structGenCount(recvId)
+    }
+
+    registerFnChildren(tree, fnIdx, cstNext(tree, child), flags)
+
+    skelCurGenOff = savedOff
+    skelCurGenCount = savedCount
+    return fnIdx
+}

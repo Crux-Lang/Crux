@@ -1,0 +1,207 @@
+summon ./state
+
+struct TcoBaseRet {
+    ok:  bool,
+    val: SsaRef
+}
+
+fn tcoMatchSimpleRetBlock(blk: BlockId) -> TcoBaseRet {
+    mut id: InstId = blockHead(blk)
+    while id != 0 {
+        let op: i64 = instOp(id)
+        if op == OpNop {
+            id = instNext(id)
+            continue
+        }
+        if op == OpRet and instNext(id) == 0 {
+            return TcoBaseRet { ok: true, val: instA(id) }
+        }
+        return TcoBaseRet { ok: false, val: RefNone }
+    }
+    return TcoBaseRet { ok: false, val: RefNone }
+}
+
+// Match an expression of the form (param0 - d) with 1 <= d <= 64 and return d, or -1.
+fn tcoMatchParamSub(ref: SsaRef) -> i64 {
+    if refTag(ref) != RefTagInst {
+        return -1
+    }
+    let id: InstId = refIdx(ref)
+    if instOp(id) != OpSub {
+        return -1
+    }
+    let lhs: SsaRef = instA(id)
+    let rhs: SsaRef = instB(id)
+    if refTag(lhs) != RefTagParam or refIdx(lhs) != 0 {
+        return -1
+    }
+    if not relIsSmallImm(rhs) {
+        return -1
+    }
+    let delta: i64 = instImm(refIdx(rhs))
+    if delta > 0 and delta <= 64 {
+        return delta
+    }
+    return -1
+}
+
+fn tcoEmitAccLoop(fnId: FnId, limit: i64, retIsParam: bool, baseConst: i64, d1: i64, d2: i64) {
+    mcSetFnOff(fnId, mcLen)
+    let fnStart: i64 = mcLen
+    x64Endbr64()
+    x64AluRi32(X64AluExtCmp, X64Rdi, limit)
+    let jumpSlow: i64 = x64JccRel32(X64CcG)
+
+    if retIsParam {
+        x64MovRr(X64Rax, X64Rdi)
+    } else {
+        x64MovRi32Sext(X64Rax, baseConst)
+    }
+    x64MovRi32Sext(X64Rdx, 0)
+    x64Ret()
+
+    mcPatch4(jumpSlow, mcLen - (jumpSlow + 4))
+    x64Push(X64Rbx)
+    x64Push(X64R12)
+    x64SubRspImm32(8)
+    x64MovRr(X64Rbx, X64Rdi)
+    x64MovRi32Sext(X64R12, 0)
+
+    let loopTop: i64 = mcLen
+    x64LeaDisp(X64Rdi, X64Rbx, -d1)
+    x64AluRi32(X64AluExtSub, X64Rbx, d2)
+    let callPatch: i64 = x64CallRel32()
+    mcPatch4(callPatch, fnStart - (callPatch + 4))
+    x64AddRr(X64R12, X64Rax)
+    x64AluRi32(X64AluExtCmp, X64Rbx, limit)
+    let jumpLoop: i64 = x64JccRel32(X64CcG)
+    mcPatch4(jumpLoop, loopTop - (jumpLoop + 4))
+
+    x64MovRr(X64Rax, X64R12)
+    if retIsParam {
+        x64AddRr(X64Rax, X64Rbx)
+    } else if baseConst != 0 {
+        x64AluRi32(X64AluExtAdd, X64Rax, baseConst)
+    }
+    x64AddRspImm32(8)
+    x64Pop(X64R12)
+    x64Pop(X64Rbx)
+    x64MovRi32Sext(X64Rdx, 0)
+    x64Ret()
+
+    setIrFnFrame(fnId, 24)
+    mcPushW64Block(fnStart, mcLen - fnStart, true, W64NoSucc, W64NoSucc)
+    relStatTcoJmps += 1
+}
+
+share fn relTryEmitAccTco(fnId: FnId) -> bool {
+    if relCurSecret or irFnParamCount(fnId) != 1 {
+        return false
+    }
+    let blockStart: BlockId = irFnBlockStart(fnId)
+    let blockEnd: BlockId = blockStart + irFnBlockCount(fnId)
+
+    let brId: InstId = blockTail(blockStart)
+    if brId == 0 or instOp(brId) != OpBr {
+        return false
+    }
+    let condRef: SsaRef = instA(brId)
+    if refTag(condRef) != RefTagInst {
+        return false
+    }
+    let cmpId: InstId = refIdx(condRef)
+    let cmpOp: i64 = instOp(cmpId)
+    if cmpOp != OpSLe and cmpOp != OpSLt {
+        return false
+    }
+    if refTag(instA(cmpId)) != RefTagParam or refIdx(instA(cmpId)) != 0 {
+        return false
+    }
+    if not relIsSmallImm(instB(cmpId)) {
+        return false
+    }
+    let rawLimit: i64 = instImm(refIdx(instB(cmpId)))
+    mut limit: i64 = rawLimit - 1
+    if cmpOp == OpSLe {
+        limit = rawLimit
+    }
+    if limit < 0 or limit > 120 {
+        return false
+    }
+
+    mut scan: InstId = blockHead(blockStart)
+    while scan != 0 {
+        let sop: i64 = instOp(scan)
+        if scan != cmpId and scan != brId and sop != OpNop and sop != OpIConst {
+            return false
+        }
+        scan = instNext(scan)
+    }
+
+    let baseBlk: BlockId = instB(brId)
+    let recBlk: BlockId = instC(brId)
+    if baseBlk < blockStart or baseBlk >= blockEnd or recBlk < blockStart or recBlk >= blockEnd {
+        return false
+    }
+
+    let baseHit: TcoBaseRet = tcoMatchSimpleRetBlock(baseBlk)
+    if not baseHit.ok {
+        return false
+    }
+    let baseRet: SsaRef = baseHit.val
+    let retIsParam: bool = refTag(baseRet) == RefTagParam and refIdx(baseRet) == 0
+    if not retIsParam and not relIsSmallImm(baseRet) {
+        return false
+    }
+    mut baseConst: i64 = 0
+    if not retIsParam {
+        baseConst = instImm(refIdx(baseRet))
+    }
+
+    let retId: InstId = blockTail(recBlk)
+    if retId == 0 or instOp(retId) != OpRet {
+        return false
+    }
+    let addRef: SsaRef = instA(retId)
+    if refTag(addRef) != RefTagInst {
+        return false
+    }
+    let addId: InstId = refIdx(addRef)
+    if instOp(addId) != OpAdd {
+        return false
+    }
+    let ref1: SsaRef = instA(addId)
+    let ref2: SsaRef = instB(addId)
+    if refTag(ref1) != RefTagInst or refTag(ref2) != RefTagInst {
+        return false
+    }
+    let call1: InstId = refIdx(ref1)
+    let call2: InstId = refIdx(ref2)
+    if instOp(call1) != OpCall or instOp(call2) != OpCall {
+        return false
+    }
+    if instImm(call1) != fnId or instImm(call2) != fnId {
+        return false
+    }
+    if instB(call1) != 1 or instB(call2) != 1 {
+        return false
+    }
+    let d1: i64 = tcoMatchParamSub(irArgAt(instA(call1), 0))
+    let d2: i64 = tcoMatchParamSub(irArgAt(instA(call2), 0))
+    if d1 <= 0 or d2 <= 0 {
+        return false
+    }
+
+    mut recScan: InstId = blockHead(recBlk)
+    while recScan != 0 {
+        let rop: i64 = instOp(recScan)
+        if recScan != call1 and recScan != call2 and recScan != addId and recScan != retId and
+           rop != OpNop and rop != OpIConst and rop != OpSub {
+            return false
+        }
+        recScan = instNext(recScan)
+    }
+
+    tcoEmitAccLoop(fnId, limit, retIsParam, baseConst, d1, d2)
+    return true
+}

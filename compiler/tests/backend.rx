@@ -1,0 +1,190 @@
+summon {
+    ./harness
+    ssa/lower/module
+    ssa/verify
+    opt/pipeline
+    codegen {
+        release/driver
+        targets/aarch64
+        targets/riscv64
+    }
+    cli/signed
+    link/elf64
+}
+
+fn backLower(tmpl: Ptr, runOpt: bool) -> bool {
+    resetDiags()
+    let src: Ptr = makeCode(tmpl)
+    registerDiagFile(0, "back_test.rx", src, str_len(src))
+    let ts: Ptr = lexSource(0, src, str_len(src), true)
+    let tree: Ptr = parseModule(ts)
+    if hasDiagErrors() {
+        return false
+    }
+    let trees: Ptr = mem_alloc(8)
+    let fids: Ptr = mem_alloc(8)
+    set64(trees, tree)
+    set64(fids, 0)
+    if not typeCheckProgram(trees, fids, 1) {
+        return false
+    }
+    lowerProgram()
+    if verifyIrModule() != 0 {
+        return false
+    }
+    if runOpt {
+        runReleaseOptPipeline()
+    }
+    return true
+}
+
+fn backRunX64(tmpl: Ptr, runOpt: bool, path: Ptr) -> i64 {
+    if not backLower(tmpl, runOpt) {
+        return -1001
+    }
+    mut ok: bool = false
+    if runOpt {
+        ok = compileReleaseX64Module()
+    } else {
+        ok = compileDevX64Module()
+    }
+    if not ok {
+        return -1002
+    }
+    let img: Ptr = linkElf64X64()
+    if img == 0 {
+        return -1003
+    }
+    if w128VerifyElfBuf(img, elfOutLen) != W128_OK {
+        return -1004
+    }
+    if eiaVerifyContainer(img, elfOutLen) != EIA_OK {
+        return -1005
+    }
+    if not write_whole_file(path, img, elfOutLen, 493) {
+        return -1006
+    }
+    let rc: i64 = runBinary(path)
+    os_unlink(path)
+    return rc
+}
+
+fn backRunQemu(runner: Ptr, archId: i64, path: Ptr) -> i64 {
+    mut ok: bool = false
+    if archId == ElfArchArm64 {
+        ok = compileA64Module()
+    } else {
+        ok = compileRv64Module()
+    }
+    if not ok {
+        return -2001
+    }
+    let img: Ptr = linkElf64(archId)
+    if img == 0 {
+        return -2002
+    }
+    if w128VerifyElfBuf(img, elfOutLen) != W128_OK {
+        return -2003
+    }
+    if eiaVerifyContainer(img, elfOutLen) != EIA_OK {
+        return -2004
+    }
+    if not write_whole_file(path, img, elfOutLen, 493) {
+        return -2005
+    }
+    let rc: i64 = runWithTool(runner, path)
+    os_unlink(path)
+    return rc
+}
+
+share fn runBackendTests() -> i64 {
+    put_str("[Backend] Closures, interpolation, tuples, repeat, spread, payload enums, stack probe\n")
+
+    let clSrc: Ptr =
+        str_join(
+            str_join(
+                "fn mul2(x: i64) -> i64 $ return 2 * x `\n",
+                "fn apply(f: fn(i64) -> i64, v: i64) -> i64 $ return f(v) `\n"
+            ),
+            str_join(
+                "fn main() -> i64 $ let k: i64 = 10\n let add_k = |x: i64| -> i64 $ return x + k `\n",
+                " let a: i64 = apply(add_k, 15)\n let b: i64 = apply(mul2, 8)\n return a + b `\n"
+            )
+        )
+    checkEq("closure + indirect call x64 dev == 41",           backRunX64(clSrc, false, "/tmp/back_cl0"), 41)
+    checkEq("closure + indirect call x64 release == 41",       backRunX64(clSrc, true,  "/tmp/back_cl2"), 41)
+    checkTrue("lower closure for ARM64/RV64",                  backLower(clSrc, false))
+    checkEq(
+        "closure + indirect call qemu-aarch64 == 41",
+        backRunQemu("/usr/bin/qemu-aarch64", ElfArchArm64, "/tmp/back_cl_a64"), 41
+    )
+    checkEq(
+        "closure + indirect call qemu-riscv64 == 41",
+        backRunQemu("/usr/bin/qemu-riscv64", ElfArchRv64,  "/tmp/back_cl_rv64"), 41
+    )
+
+    let ipSrc: Ptr =
+        "fn main() -> i64 $ let v: i64 = 42\n let ok: bool = true\n let s: str = \"v=$v`,ok=$ok`\"\n return s.len `\n"
+    checkEq("string interpolation live length == 12",          backRunX64(ipSrc, true, "/tmp/back_ip"), 12)
+
+    let dpSrc: Ptr =
+        str_join(
+            str_join(
+                "struct Pt $ x: i64, y: i64 `\nfn main() -> i64 $ let t = (5, 7, 9)\n let (a, b, c) = t\n",
+                " let arr = [3; 5]\n let p1 = Pt $ x: 1, y: 4 `\n let p2 = Pt $ x: 10, ..p1 `\n"
+            ),
+            str_join(
+                " mut res: i64 = a + b + t.2 + arr[4] + arr.len + p2.x + p2.y\n",
+                " with k = 2 $ res += 8 * k `\n return res `\n"
+            )
+        )
+    checkEq("tuple+repeat+spread+with live x64 == 59",         backRunX64(dpSrc, true, "/tmp/back_dp"), 59)
+
+    let peSrc: Ptr =
+        str_join(
+            str_join(
+                "enum Shape $ Circle(i64), Rect(i64, i64) `\n",
+                "fn area_approx(s: Shape) -> i64 $ return when s $ Shape.Circle(r) => r * r, "
+            ),
+            str_join(
+                "Shape.Rect(w, h) => w * h, _ => 0 ` `\nfn main() -> i64 $ let c = Shape.Circle(5)\n",
+                " let r = Shape.Rect(4, 6)\n return area_approx(c) + area_approx(r) `\n"
+            )
+        )
+    checkEq("payload enum + when destructuring == 49",         backRunX64(peSrc, true, "/tmp/back_pe"), 49)
+
+    let spSrc: Ptr =
+        "fn big() -> i64 $ let buf = [1; 700]\n return buf[0] + buf[699] + 40 `\nfn main() -> i64 $ return big() `\n"
+    checkEq(">4KiB stack probe live x64 == 42",                backRunX64(spSrc, true, "/tmp/back_sp_x64"), 42)
+    checkTrue("lower >4KiB frame for ARM64/RV64",              backLower(spSrc, false))
+    checkEq(
+        ">4KiB stack probe live qemu-aarch64 == 42",
+        backRunQemu("/usr/bin/qemu-aarch64", ElfArchArm64, "/tmp/back_sp_a64"), 42
+    )
+    checkEq(
+        ">4KiB stack probe live qemu-riscv64 == 42",
+        backRunQemu("/usr/bin/qemu-riscv64", ElfArchRv64,  "/tmp/back_sp_rv64"), 42
+    )
+
+    // Live RFC 8032 Ed25519 binary signing + --require-signed verification on real ELF64.
+    checkTrue("lower sample binary for Ed25519 signing", backLower("fn main() -> i64 $ return 7 `\n", true))
+    compileReleaseX64Module()
+    let sImg: Ptr = linkElf64X64()
+    let sLen: ByteLen = elfOutLen
+    let seed32: Ptr = mem_alloc(32)
+    let pub32: Ptr = mem_alloc(32)
+    let sig64: Ptr = mem_alloc(64)
+    checkTrue(
+        "parse 64-hex Ed25519 seed",
+        sigParseHex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", seed32, 32)
+    )
+    edDerivePub(seed32, pub32)
+    signImageEd25519(sImg, sLen, seed32, sig64)
+    checkEq("verifySignedImage accepts valid W128+EIA+Ed25519 ELF64", verifySignedImage(sImg, sLen, pub32, sig64), 0)
+    set8(sig64 + 10, get8(sig64 + 10) ^ 1)
+    checkEq("verifySignedImage rejects 1-bit tampered Ed25519 sig", verifySignedImage(sImg, sLen, pub32, sig64), 4)
+    set8(sig64 + 10, get8(sig64 + 10) ^ 1)
+    set8(sImg + 4096, get8(sImg + 4096) ^ 1)
+    checkTrue("verifySignedImage rejects 1-bit tampered binary", verifySignedImage(sImg, sLen, pub32, sig64) != 0)
+    return 0
+}

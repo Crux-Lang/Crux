@@ -1,0 +1,80 @@
+summon ./harness
+summon sema/check/program
+
+// Lex, parse, and type-check a single-file frontend snippet.
+fn frontCheckSrc(tmpl: Ptr) -> bool {
+    resetDiags()
+    let src: Ptr = makeCode(tmpl)
+    registerDiagFile(0, "front_test.rx", src, str_len(src))
+    let ts: Ptr = lexSource(0, src, str_len(src), true)
+    let tree: Ptr = parseModule(ts)
+    if hasDiagErrors() {
+        return false
+    }
+    let trees: Ptr = mem_alloc(8)
+    let fids: Ptr = mem_alloc(8)
+    set64(trees, tree)
+    set64(fids, 0)
+    return typeCheckProgram(trees, fids, 1)
+}
+
+fn frontHasDiag(code: Ptr) -> bool {
+    return diagHasCode(code)
+}
+
+share fn runFrontendTests() -> i64 {
+    put_str("[Frontend] Fallible+with, scoped with, E-ERR-003, tuples, repeat/spread, CTFE traps\n")
+
+    let s1: Ptr =
+        str_join(
+            "fn emit_or_fail(ok: bool) -> i64 ! i64 with io $ if not ok $ fail 7 `\n say(\"hi\")\n",
+            " return 42 `\nfn main() -> i64 with io $ return emit_or_fail(true) catch 0 `\n"
+        )
+    checkTrue("-> T ! E with io parses and typechecks", frontCheckSrc(s1))
+
+    let s2: Ptr =
+        str_join(
+            "fn need_io() with io $ say(\"ok\") `\nfn main() -> i64 $ with io $ need_io() `\n",
+            " with v = 40 $ let r: i64 = v + 2\n return r `\n return 0 `\n"
+        )
+    checkTrue("scoped with io and with v = expr typecheck", frontCheckSrc(s2))
+
+    let s3: Ptr = "fn bad() -> i64 $ fail 5 `\nfn main() -> i64 $ return bad() `\n"
+    checkTrue("fail in infallible fn rejected", not frontCheckSrc(s3))
+    checkTrue("fail in infallible fn emits E-ERR-003", frontHasDiag("E-ERR-003"))
+
+    let s4: Ptr = "fn bad_err() -> i64 ! i64 $ fail true `\nfn main() -> i64 $ return bad_err() catch 0 `\n"
+    checkTrue("incompatible fail error type rejected", not frontCheckSrc(s4))
+    checkTrue("incompatible fail type emits E-ERR-003", frontHasDiag("E-ERR-003"))
+
+    let s5: Ptr =
+        str_join(
+            "fn make_pair() -> (i64, bool) $ return (42, true) `\n",
+            str_join(
+                "fn main() -> i64 $ let p = make_pair()\n let (a, ok) = p\n",
+                " if ok and p.0 == 42 $ return a `\n return 0 `\n"
+            )
+        )
+    checkTrue("tuple return, .0 access, and destructure pass", frontCheckSrc(s5))
+
+    let s6: Ptr =
+        str_join(
+            "struct Pt $ x: i64, y: i64 `\nfn main() -> i64 $ let a = [7; 4]\n",
+            " let p1 = Pt $ x: 1, y: 2 `\n let p2 = Pt $ x: 9, ..p1 `\n return a[0] + p2.x + p2.y `\n"
+        )
+    checkTrue("array repeat [7; 4] and struct spread ..p1 pass", frontCheckSrc(s6))
+
+    let s7: Ptr =
+        "const MINV: i64 = -9223372036854775807 - 1\nconst BAD: i64 = MINV / -1\nfn main() -> i64 $ return BAD `\n"
+    checkTrue("CTFE i64 min / -1 rejected", not frontCheckSrc(s7))
+    checkTrue("CTFE i64 min / -1 emits E-CE2-001", frontHasDiag("E-CE2-001"))
+
+    let s8: Ptr =
+        "const MINV: i64 = -9223372036854775807 - 1\nconst BAD: i64 = MINV % -1\nfn main() -> i64 $ return BAD `\n"
+    checkTrue("CTFE i64 min % -1 rejected", not frontCheckSrc(s8))
+    checkTrue("CTFE i64 min % -1 emits E-CE2-001", frontHasDiag("E-CE2-001"))
+
+    checkTrue("explain E-ERR-003 non-empty", lookupExplain("E-ERR-003") != 0)
+    checkTrue("explain E-RES-006 non-empty", lookupExplain("E-RES-006") != 0)
+    return 0
+}

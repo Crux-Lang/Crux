@@ -1,0 +1,80 @@
+summon core/bytes
+
+share fn lookupExplain(code: Ptr) -> Ptr {
+    if str_eq(code, "E-LEX-001") {
+        return "E-LEX-001: invalid UTF-8 byte sequence.\nfix: save the file as valid UTF-8 with no overlong encodings or surrogates.\n"
+    }
+    if str_eq(code, "E-LEX-002") {
+        return "E-LEX-002: hidden Unicode BiDi or invisible control character.\nfix: remove bidirectional overrides and zero-width characters from source.\n"
+    }
+    if str_eq(code, "E-LEX-003") {
+        return "E-LEX-003: NUL byte in source file.\nfix: remove raw 0x00 bytes from source text.\n"
+    }
+    if str_eq(code, "E-LEX-004") {
+        return "E-LEX-004: unterminated literal, comment, or invalid escape.\nfix: close all strings, chars, and nested /* ... */ comments; use valid escapes (\\n \\t \\r \\0 \\\\ \\\" \\').\n"
+    }
+    if str_eq(code, "E-LEX-005") {
+        return "E-LEX-005: malformed numeric literal.\nfix: add digits after 0x/0b and separate numbers from identifiers.\n"
+    }
+    if str_eq(code, "E-LEX-006") {
+        return "E-LEX-006: integer literal exceeds 1024 bits.\nfix: keep integer literals within u1024.\n"
+    }
+    if str_eq(code, "E-LEX-007") {
+        return "E-LEX-007: invalid character literal.\nfix: put one printable character or escape inside single quotes.\n"
+    }
+    if str_eq(code, "E-SYN-001") {
+        return "E-SYN-001: unexpected token.\nfix: check syntax (Crux uses 'mut x = ...', 'and'/'or', 'none', 'when', and brace blocks).\n"
+    }
+    if str_eq(code, "E-SYN-002") {
+        return "E-SYN-002: invalid declaration, unknown type, or unsupported S0 syntax.\nfix: use valid Crux types (bool, usize, isize, u0..u1024, i1..i1024, alias, enum).\n"
+    }
+    if str_eq(code, "E-SYN-003") {
+        return "E-SYN-003: duplicate '_' arm in 'when'.\nfix: keep at most one '_' default arm per 'when'.\n"
+    }
+    if str_eq(code, "E-SYN-004") {
+        return "E-SYN-004: chained comparison is not allowed.\nfix: write 'a < b and b < c' instead of 'a < b < c'.\n"
+    }
+    if str_eq(code, "E-SYN-005") {
+        return "E-SYN-005: invalid member access.\nfix: 'A.b' requires a declared enum or struct receiver.\n"
+    }
+    if str_eq(code, "E-SYN-006") {
+        return "E-SYN-006: 'break' or 'continue' outside a loop.\nfix: use 'break' and 'continue' only inside 'while' or 'for'.\n"
+    }
+    if str_eq(code, "E-RES-001") {
+        return "E-RES-001: undefined variable or symbol.\nfix: declare it with 'let', 'mut', or 'const' before use.\n"
+    }
+    if str_eq(code, "E-RES-002") {
+        return "E-RES-002: undefined function.\nfix: define the function or summon the module that exports it.\n"
+    }
+    if str_eq(code, "E-RES-003") {
+        return "E-RES-003: source file or summoned module not found.\nfix: check the file path and summon name.\n"
+    }
+    if str_eq(code, "E-TYP-001") {
+        return "E-TYP-001: invalid type or constant initializer.\nfix: initialize const globals with compile-time integer expressions.\n"
+    }
+    if str_eq(code, "E-TYP-002") {
+        return "E-TYP-002: wrong number of arguments in call.\nfix: pass the exact number of arguments declared by the callee.\n"
+    }
+    if str_eq(code, "E-TYP-003") {
+        return "E-TYP-003: cannot assign to immutable binding or const.\nfix: declare it with 'mut' instead of 'let' or 'const'.\n"
+    }
+    if str_eq(code, "E-SEC-001") {
+        return "E-SEC-001: branching on a 'secret' value leaks timing.\nfix: use constant-time 'ct_select(cond, a, b)' or declassify with 'release_secret(x)'.\n"
+    }
+    if str_eq(code, "E-SEC-002") {
+        return "E-SEC-002: dividing or taking modulo on a 'secret' value leaks timing.\nfix: avoid '/' and '%' on secret values or declassify with 'release_secret(x)'.\n"
+    }
+    if str_eq(code, "E-SEC-003") {
+        return "E-SEC-003: 'secret' value escapes to a public sink.\nfix: keep it in a 'secret' binding or declassify with 'release_secret(x)'.\n"
+    }
+    if str_eq(code, "E-SEC-004") {
+        return "E-SEC-004: untrusted 'taint' value reaches a trusted sink.\nfix: validate and sanitize it with 'bless_clean(x)' first.\n"
+    }
+    if str_eq(code, "E-EOP-001") {
+        return "E-EOP-001: required capability exceeds --auth-ceiling.\nfix: remove privileged OS calls or raise --auth-ceiling.\n"
+    }
+    if str_eq(code, "E-CAP-001") {
+        return "E-CAP-001: compiler table or arena capacity exceeded.\nfix: split the module or raise the arena budget.\n"
+    }
+    return 0
+}

@@ -1,0 +1,250 @@
+summon ./alu
+
+fn relEmitTailCall(argsOff: i64, argCount: i64, targetFn: FnId) {
+    relLoadRegArgs(argsOff, argCount, false)
+    if targetFn == relCurFn {
+        let patchOff: i64 = x64JmpRel32()
+        mcPatch4(patchOff, relTcoLoopOff - (patchOff + 4))
+    } else {
+        if relUseRbp {
+            for idx of 0..relUsedCallee {
+                x64Load64Rbp(get64(relCalleeRegs + idx * 8), -((idx + 1) * 8))
+            }
+            x64Leave()
+        } else {
+            if relNeedPad {
+                x64AddRspImm32(8)
+            }
+            mut idx: i64 = relUsedCallee - 1
+            while idx >= 0 {
+                x64Pop(get64(relCalleeRegs + idx * 8))
+                idx -= 1
+            }
+        }
+        mcAddRel(McRelCall, x64JmpRel32(), icfCanonOf(targetFn))
+    }
+    relStatTcoJmps += 1
+}
+
+// Emit a regular direct or indirect call with 16-byte stack alignment.
+fn relEmitNormalCall(id: InstId, op: i64, argsOff: i64, argCount: i64, fnPtr: SsaRef, targetFn: FnId) {
+    mut stackArgs: i64 = 0
+    if argCount > 6 {
+        stackArgs = argCount - 6
+    }
+    let needPad: bool = (stackArgs & 1) != 0
+    if needPad {
+        x64SubRspImm32(8)
+    }
+    mut stackIdx: i64 = argCount - 1
+    while stackIdx >= 6 {
+        relLoadRef(X64Rax, irArgAt(argsOff, stackIdx))
+        x64Push(X64Rax)
+        stackIdx -= 1
+    }
+    if op == OpICall {
+        relLoadRef(X64R11, fnPtr)
+    }
+    mut regArgs: i64 = argCount
+    if regArgs > 6 {
+        regArgs = 6
+    }
+    relLoadRegArgs(argsOff, regArgs, false)
+    if op == OpCall {
+        mcAddRel(McRelCall, x64CallRel32(), icfCanonOf(targetFn))
+    } else {
+        x64CallR(X64R11)
+    }
+    mut popSlots: i64 = stackArgs
+    if needPad {
+        popSlots += 1
+    }
+    if popSlots > 0 {
+        x64AddRspImm32(popSlots * 8)
+    }
+    relStoreInst(id, X64Rax)
+}
+
+share fn relEmitInst(id: InstId, nextLiveBlk: BlockId) -> bool {
+    if get8(relFusedSkip + id) != 0 {
+        return false
+    }
+    let op: i64 = instOp(id)
+    let a: SsaRef = instA(id)
+    let b: SsaRef = instB(id)
+    let c: SsaRef = instC(id)
+    let imm: i64 = instImm(id)
+
+    if relEmitAluMem(id, op, a, b, c, imm) {
+        return false
+    }
+
+    when op {
+        OpFAdd | OpFSub | OpFMul | OpFDiv => {
+            mut sseOp: i64 = X64SseDivsd
+            if op == OpFAdd {
+                sseOp = X64SseAddsd
+            } else if op == OpFSub {
+                sseOp = X64SseSubsd
+            } else if op == OpFMul {
+                sseOp = X64SseMulsd
+            }
+            let homeXmm: i64 = relInstXmm(id)
+            mut dstXmm: i64 = 0
+            if homeXmm >= 2 {
+                dstXmm = homeXmm
+            }
+            relLoadXmm(dstXmm, a)
+            let rhsXmm: i64 = relRefXmm(b)
+            if rhsXmm >= 2 {
+                x64SdOp(sseOp, dstXmm, rhsXmm)
+            } else {
+                relLoadXmm(1, b)
+                x64SdOp(sseOp, dstXmm, 1)
+            }
+            if homeXmm < 2 {
+                relStoreXmm(id, dstXmm)
+            }
+            return false
+        }
+        OpFNeg => {
+            relLoadRef(X64Rax, a)
+            x64MovRi64(X64Rcx, F64SignBitMask)
+            x64XorRr(X64Rax, X64Rcx)
+            relStoreInst(id, X64Rax)
+            return false
+        }
+        OpFEq | OpFLt | OpFLe => {
+            mut leftXmm: i64 = relRefXmm(a)
+            if leftXmm < 2 {
+                relLoadXmm(0, a)
+                leftXmm = 0
+            }
+            mut rightXmm: i64 = relRefXmm(b)
+            if rightXmm < 2 {
+                relLoadXmm(1, b)
+                rightXmm = 1
+            }
+            x64Ucomisd(leftXmm, rightXmm)
+            if op == OpFEq {
+                x64SetccAl(X64CcE)
+                x64MovRr(X64Rdx, X64Rax)
+                x64Ucomisd(leftXmm, rightXmm)
+                x64SetccAl(X64CcNp)
+                x64AndRr(X64Rax, X64Rdx)
+            } else if op == OpFLt {
+                x64Ucomisd(rightXmm, leftXmm)
+                x64SetccAl(X64CcA)
+            } else {
+                x64Ucomisd(rightXmm, leftXmm)
+                x64SetccAl(X64CcAe)
+            }
+            relStoreInst(id, X64Rax)
+            return false
+        }
+        OpI64ToF64 => {
+            let srcReg: RegId = relEnsureReg(a, X64Rax)
+            let homeXmm: i64 = relInstXmm(id)
+            mut dstXmm: i64 = 0
+            if homeXmm >= 2 {
+                dstXmm = homeXmm
+            }
+            x64Cvtsi2sd(dstXmm, srcReg)
+            if homeXmm < 2 {
+                relStoreXmm(id, dstXmm)
+            }
+            return false
+        }
+        OpF64ToI64 => {
+            mut srcXmm: i64 = relRefXmm(a)
+            if srcXmm < 2 {
+                relLoadXmm(0, a)
+                srcXmm = 0
+            }
+            let homeReg: RegId = relInstReg(id)
+            mut dstReg: RegId = X64Rax
+            if homeReg >= 0 {
+                dstReg = homeReg
+            }
+            x64Cvttsd2si(dstReg, srcXmm)
+            if homeReg < 0 {
+                relStoreInst(id, dstReg)
+            }
+            return false
+        }
+        OpCall | OpICall => {
+            if op == OpCall and not relCurSecret and b <= 6 and isTailCallInst(id) {
+                relEmitTailCall(a, b, imm)
+                return true
+            }
+            relEmitNormalCall(id, op, a, b, c, imm)
+            return false
+        }
+        OpSyscall => {
+            mut sysArgs: i64 = b
+            if sysArgs > 7 {
+                sysArgs = 7
+            }
+            relLoadRegArgs(a, sysArgs, true)
+            x64Syscall()
+            relStoreInst(id, X64Rax)
+            return false
+        }
+        OpJmp => {
+            if imm == nextLiveBlk {
+                relStatFallthru += 1
+                return false
+            }
+            relRecordJumpPatch(x64JmpRel32(), imm)
+            return false
+        }
+        OpBr => {
+            mut cc: i64 = X64CcNe
+            if refTag(a) == RefTagInst and get8(relFusedSkip + refIdx(a)) == 2 {
+                let cmpId: InstId = refIdx(a)
+                relEmitCmpPair(instA(cmpId), instB(cmpId))
+                cc = relCmpCc(instOp(cmpId))
+            } else {
+                let condReg: RegId = relEnsureReg(a, X64Rax)
+                x64TestRr(condReg, condReg)
+            }
+            if c == nextLiveBlk {
+                relStatFallthru += 1
+                relRecordJumpPatch(x64JccRel32(cc), b)
+                return false
+            }
+            if b == nextLiveBlk {
+                relStatFallthru += 1
+                relRecordJumpPatch(x64JccRel32(cc ^ 1), c)
+                return false
+            }
+            relRecordJumpPatch(x64JccRel32(cc), b)
+            relRecordJumpPatch(x64JmpRel32(), c)
+            return false
+        }
+        OpRet | OpRetErr => {
+            if not isNoneRef(a) {
+                relLoadRef(X64Rax, a)
+            } else {
+                x64MovRi32Sext(X64Rax, 0)
+            }
+            mut errFlag: i64 = 0
+            if op == OpRetErr {
+                errFlag = 1
+            }
+            relEmitEpilogueErr(errFlag)
+            return false
+        }
+        OpErrFlag => {
+            relStoreInst(id, X64Rdx)
+            return false
+        }
+        OpTrap => {
+            x64Ud2()
+            return false
+        }
+        _ => {
+            return false
+        }
+    }
+}

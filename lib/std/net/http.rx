@@ -1,0 +1,310 @@
+summon std/text/bytes
+summon std/fmt/json
+
+share enum HttpMethod { Get, Post, Put, Delete, Head, Other }
+share enum HttpErr { MalformedLine, BadVersion, MissingHeaders, BadHeader, BadContentLength }
+
+const HttpInitHeaders: i64 = 32
+
+share struct HttpSlice {
+    ptr: Ptr,
+    len: ByteLen
+}
+
+share struct HttpReq {
+    methodPtr:     Ptr,
+    methodLen:     ByteLen,
+    pathPtr:       Ptr,
+    pathLen:       ByteLen,
+    queryPtr:      Ptr,
+    queryLen:      ByteLen,
+    hdrNames:      Ptr,
+    hdrNameLens:   Ptr,
+    hdrVals:       Ptr,
+    hdrValLens:    Ptr,
+    headerCount:   i64,
+    contentLength: i64,
+    bodyPtr:       Ptr,
+    bodyLen:       ByteLen
+}
+
+share fn httpEmptyReq() -> HttpReq {
+    return HttpReq {
+        methodPtr: 0, methodLen: 0, pathPtr: 0, pathLen: 0,
+        queryPtr: 0, queryLen: 0,
+        hdrNames: 0, hdrNameLens: 0, hdrVals: 0, hdrValLens: 0,
+        headerCount: 0, contentLength: -1, bodyPtr: 0, bodyLen: 0
+    }
+}
+
+share struct HttpResp {
+    data: Ptr,
+    len:  ByteLen
+}
+
+fn asciiLower(ch: i64) -> i64 {
+    if ch >= 'A' and ch <= 'Z' {
+        return ch + 32
+    }
+    return ch
+}
+
+fn memEqAsciiCi(a: Ptr, b: Ptr, len: ByteLen) -> bool {
+    for i of 0..len {
+        if asciiLower(get8(a + i)) != asciiLower(get8(b + i)) {
+            return false
+        }
+    }
+    return true
+}
+
+fn httpParseUint(ptr: Ptr, len: ByteLen) -> i64 {
+    if len <= 0 {
+        return -1
+    }
+    mut val: i64 = 0
+    for i of 0..len {
+        let ch: i64 = get8(ptr + i)
+        if ch < '0' or ch > '9' {
+            return -1
+        }
+        if val > 900000000000000000 {
+            return -1
+        }
+        val = val * 10 + (ch - '0')
+    }
+    return val
+}
+
+fn httpStatusText(code: i64) -> Ptr {
+    return when code {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        429 => "Too Many Requests",
+        _   => "Internal Server Error"
+    }
+}
+
+share fn HttpSlice.eqCstr(cstr: Ptr) -> bool {
+    let n: ByteLen = str_len(cstr)
+    if .len != n {
+        return false
+    }
+    return mem_eq(.ptr, cstr, n)
+}
+
+share fn HttpSlice.eqIgnoreCase(cstr: Ptr) -> bool {
+    let n: ByteLen = str_len(cstr)
+    if .len != n {
+        return false
+    }
+    return memEqAsciiCi(.ptr, cstr, n)
+}
+
+share fn HttpReq.method() -> HttpMethod {
+    if .methodLen == 3 and mem_eq(.methodPtr, "GET", 3)    { return HttpMethod.Get }
+    if .methodLen == 4 and mem_eq(.methodPtr, "POST", 4)   { return HttpMethod.Post }
+    if .methodLen == 3 and mem_eq(.methodPtr, "PUT", 3)    { return HttpMethod.Put }
+    if .methodLen == 6 and mem_eq(.methodPtr, "DELETE", 6) { return HttpMethod.Delete }
+    if .methodLen == 4 and mem_eq(.methodPtr, "HEAD", 4)   { return HttpMethod.Head }
+    return HttpMethod.Other
+}
+
+share fn HttpReq.methodEq(method: Ptr) -> bool {
+    let methodLen: ByteLen = str_len(method)
+    if .methodLen != methodLen {
+        return false
+    }
+    return mem_eq(.methodPtr, method, methodLen)
+}
+
+share fn HttpReq.pathEq(path: Ptr) -> bool {
+    let pathLen: ByteLen = str_len(path)
+    if .pathLen != pathLen {
+        return false
+    }
+    return mem_eq(.pathPtr, path, pathLen)
+}
+
+share fn HttpReq.queryEq(query: Ptr) -> bool {
+    let qlen: ByteLen = str_len(query)
+    if .queryLen != qlen {
+        return false
+    }
+    return mem_eq(.queryPtr, query, qlen)
+}
+
+// Case-insensitive RFC 9110 header lookup. Returns the first matching value slice.
+share fn HttpReq.header(name: Ptr) -> HttpSlice ! HttpErr {
+    let nlen: ByteLen = str_len(name)
+    for i of 0..(.headerCount) {
+        let hlen: ByteLen = get64(.hdrNameLens + i * 8)
+        if hlen == nlen and memEqAsciiCi(get64(.hdrNames + i * 8), name, nlen) {
+            return HttpSlice { ptr: get64(.hdrVals + i * 8), len: get64(.hdrValLens + i * 8) }
+        }
+    }
+    fail HttpErr.MissingHeaders
+}
+
+fn httpGrowCol(oldBuf: Ptr, count: i64, nextCap: i64) -> Ptr {
+    let nextBuf: Ptr = mem_alloc(nextCap * 8)
+    if oldBuf != 0 and count > 0 { mem_copy(nextBuf, oldBuf, count * 8) }
+    return nextBuf
+}
+
+// Parse an HTTP/1.x request line, headers, query string, and fixed-length body.
+// Note: Transfer-Encoding: chunked is not decoded here; callers receive raw bytes after CRLFCRLF.
+share fn httpTryParse(raw: Ptr, len: ByteLen) -> HttpReq ! HttpErr {
+    let lineEnd: i64 = bytesFind(raw, len, "\r\n", 2)
+    if lineEnd <= 0 {
+        fail HttpErr.MalformedLine
+    }
+    let sp1: i64 = bytesFind(raw, lineEnd, " ", 1)
+    if sp1 <= 0 {
+        fail HttpErr.MalformedLine
+    }
+    let sp2Rel: i64 = bytesFind(raw + sp1 + 1, lineEnd - (sp1 + 1), " ", 1)
+    if sp2Rel <= 0 {
+        fail HttpErr.MalformedLine
+    }
+    let sp2: i64 = sp1 + 1 + sp2Rel
+    let verLen: i64 = lineEnd - (sp2 + 1)
+    if verLen != 8 or not mem_eq(raw + sp2 + 1, "HTTP/1.", 7) {
+        fail HttpErr.BadVersion
+    }
+    let minor: i64 = get8(raw + sp2 + 8)
+    if minor != '0' and minor != '1' {
+        fail HttpErr.BadVersion
+    }
+
+    let hdrEnd: i64 = bytesFind(raw, len, "\r\n\r\n", 4)
+    if hdrEnd < 0 {
+        fail HttpErr.MissingHeaders
+    }
+
+    let targetPtr: Ptr = raw + sp1 + 1
+    let targetLen: ByteLen = sp2Rel
+    let qPos: i64 = bytesFind(targetPtr, targetLen, "?", 1)
+    let pathLen: ByteLen = if qPos >= 0 { qPos } else { targetLen }
+    let queryPtr: Ptr = if qPos >= 0 { targetPtr + qPos + 1 } else { targetPtr + targetLen }
+    let queryLen: ByteLen = if qPos >= 0 { targetLen - qPos - 1 } else { 0 }
+
+    mut hdrCap: i64      = HttpInitHeaders
+    mut hdrNames: Ptr    = mem_alloc(hdrCap * 8)
+    mut hdrNameLens: Ptr = mem_alloc(hdrCap * 8)
+    mut hdrVals: Ptr     = mem_alloc(hdrCap * 8)
+    mut hdrValLens: Ptr  = mem_alloc(hdrCap * 8)
+    mut hdrCount: i64    = 0
+    mut contentLen: i64  = -1
+    mut pos: i64         = lineEnd + 2
+
+    while pos < hdrEnd {
+        let relEnd: i64 = bytesFind(raw + pos, hdrEnd - pos, "\r\n", 2)
+        let hLineEnd: i64 = if relEnd >= 0 { pos + relEnd } else { hdrEnd }
+        let colonRel: i64 = bytesFind(raw + pos, hLineEnd - pos, ":", 1)
+        if colonRel <= 0 {
+            fail HttpErr.BadHeader
+        }
+        let namePtr: Ptr = raw + pos
+        let nameLen: ByteLen = colonRel
+        // Reject whitespace inside header field-name (RFC 9112 Sec 5.1 request-smuggling guard).
+        for ni of 0..nameLen {
+            let nc: i64 = get8(namePtr + ni)
+            if nc <= 32 or nc >= 127 {
+                fail HttpErr.BadHeader
+            }
+        }
+        mut valStart: i64 = pos + colonRel + 1
+        mut valEnd: i64 = hLineEnd
+        while valStart < valEnd and (get8(raw + valStart) == ' ' or get8(raw + valStart) == '\t') {
+            valStart += 1
+        }
+        while valEnd > valStart and (get8(raw + valEnd - 1) == ' ' or get8(raw + valEnd - 1) == '\t') {
+            valEnd -= 1
+        }
+        let valPtr: Ptr = raw + valStart
+        let valLen: ByteLen = valEnd - valStart
+
+        if nameLen == 14 and memEqAsciiCi(namePtr, "Content-Length", 14) {
+            let parsedLen: i64 = httpParseUint(valPtr, valLen)
+            if parsedLen < 0 {
+                fail HttpErr.BadContentLength
+            }
+            if contentLen >= 0 and contentLen != parsedLen {
+                fail HttpErr.BadContentLength
+            }
+            contentLen = parsedLen
+        }
+
+        if hdrCount >= hdrCap {
+            hdrCap *= 2
+            hdrNames    = httpGrowCol(hdrNames, hdrCount, hdrCap)
+            hdrNameLens = httpGrowCol(hdrNameLens, hdrCount, hdrCap)
+            hdrVals     = httpGrowCol(hdrVals, hdrCount, hdrCap)
+            hdrValLens  = httpGrowCol(hdrValLens, hdrCount, hdrCap)
+        }
+        set64(hdrNames + hdrCount * 8, namePtr)
+        set64(hdrNameLens + hdrCount * 8, nameLen)
+        set64(hdrVals + hdrCount * 8, valPtr)
+        set64(hdrValLens + hdrCount * 8, valLen)
+        hdrCount += 1
+        pos = hLineEnd + 2
+    }
+
+    let bodyOff: i64 = hdrEnd + 4
+    let availBody: ByteLen = len - bodyOff
+    if contentLen >= 0 and availBody < contentLen {
+        fail HttpErr.BadContentLength
+    }
+    let bodyLen: ByteLen = if contentLen >= 0 { contentLen } else { availBody }
+
+    return HttpReq {
+        methodPtr:     raw,
+        methodLen:     sp1,
+        pathPtr:       targetPtr,
+        pathLen:       pathLen,
+        queryPtr:      queryPtr,
+        queryLen:      queryLen,
+        hdrNames:      hdrNames,
+        hdrNameLens:   hdrNameLens,
+        hdrVals:       hdrVals,
+        hdrValLens:    hdrValLens,
+        headerCount:   hdrCount,
+        contentLength: contentLen,
+        bodyPtr:       raw + bodyOff,
+        bodyLen:       bodyLen
+    }
+}
+
+share fn httpFormatResponse(status: i64, contentType: Ptr, body: Ptr, bodyLen: ByteLen) -> HttpResp {
+    mut sb: StrBuf = sbufNew(bodyLen + 160)
+    sb.pushStr("HTTP/1.1 ")
+    sb.pushI64(status)
+    sb.pushByte(' ')
+    sb.pushStr(httpStatusText(status))
+    sb.pushStr("\r\nContent-Type: ")
+    sb.pushStr(contentType)
+    sb.pushStr("\r\nContent-Length: ")
+    sb.pushI64(bodyLen)
+    sb.pushStr("\r\nConnection: close\r\n\r\n")
+    sb.pushBytes(body, bodyLen)
+    return HttpResp { data: sb.data, len: sb.len }
+}
+
+share fn httpOkJson(jsonBody: Ptr, bodyLen: ByteLen) -> HttpResp {
+    return httpFormatResponse(200, "application/json", jsonBody, bodyLen)
+}
+
+share fn httpErrJson(status: i64, msg: Ptr) -> HttpResp {
+    mut obj: JsonObj = jsonObjNew()
+    obj.bool("ok", false)
+    obj.i64("code", status)
+    obj.str("error", msg)
+    let body: Ptr = obj.finish()
+    return httpFormatResponse(status, "application/json", body, obj.len)
+}

@@ -1,0 +1,171 @@
+// Package capability firewall enforcing least-privilege grants and workspace forbid masks.
+//
+// Invariant: effective authority masks are propagated to a transitive fixpoint so a
+// dependency cannot launder forbidden capabilities through an intermediate package.
+
+summon strbuf
+summon ./auth
+
+share enum FwStatus { Ok, AuthViolation }
+
+const FwInitCap: i64 = 64
+
+share struct Firewall {
+    pkgName:    Ptr,
+    pkgOwnAuth: Ptr,
+    pkgEffAuth: Ptr,
+    pkgExempt:  Ptr,
+    pkgCount:   i64,
+    pkgCap:     i64,
+
+    edgeParent: Ptr,
+    edgeChild:  Ptr,
+    edgeGrant:  Ptr,
+    edgeCount:  i64,
+    edgeCap:    i64,
+
+    wsForbid:   i64,
+    diag:       Ptr,
+    errCount:   i64
+}
+
+fn fwGrow(oldBuf: Ptr, count: i64, nextCap: i64) -> Ptr {
+    let nextBuf: Ptr = mem_alloc(nextCap * 8)
+    if oldBuf != 0 and count > 0 {
+        mem_copy(nextBuf, oldBuf, count * 8)
+    }
+    return nextBuf
+}
+
+share fn fwNew(wsForbidMask: i64) -> Firewall {
+    let c: i64 = FwInitCap
+    return Firewall {
+        pkgName:    mem_alloc(c * 8),
+        pkgOwnAuth: mem_alloc(c * 8),
+        pkgEffAuth: mem_alloc(c * 8),
+        pkgExempt:  mem_alloc(c * 8),
+        pkgCount:   0,
+        pkgCap:     c,
+
+        edgeParent: mem_alloc(c * 8),
+        edgeChild:  mem_alloc(c * 8),
+        edgeGrant:  mem_alloc(c * 8),
+        edgeCount:  0,
+        edgeCap:    c,
+
+        wsForbid:   wsForbidMask,
+        diag:       sbNew(512),
+        errCount:   0
+    }
+}
+
+mut fn Firewall.ensurePkgCap(needed: i64) {
+    if needed < .pkgCap { return }
+    mut nextCap: i64 = .pkgCap * 2
+    while nextCap <= needed { nextCap *= 2 }
+    .pkgName    = fwGrow(.pkgName, .pkgCount, nextCap)
+    .pkgOwnAuth = fwGrow(.pkgOwnAuth, .pkgCount, nextCap)
+    .pkgEffAuth = fwGrow(.pkgEffAuth, .pkgCount, nextCap)
+    .pkgExempt  = fwGrow(.pkgExempt, .pkgCount, nextCap)
+    .pkgCap     = nextCap
+}
+
+mut fn Firewall.ensureEdgeCap(needed: i64) {
+    if needed < .edgeCap { return }
+    mut nextCap: i64 = .edgeCap * 2
+    while nextCap <= needed { nextCap *= 2 }
+    .edgeParent = fwGrow(.edgeParent, .edgeCount, nextCap)
+    .edgeChild  = fwGrow(.edgeChild, .edgeCount, nextCap)
+    .edgeGrant  = fwGrow(.edgeGrant, .edgeCount, nextCap)
+    .edgeCap    = nextCap
+}
+
+share mut fn Firewall.addPkg(name: Ptr, ownAuth: i64, wsExempt: bool) -> i64 {
+    .ensurePkgCap(.pkgCount)
+    let pid: i64 = .pkgCount
+    .pkgCount += 1
+    set64(.pkgName + pid * 8, name)
+    set64(.pkgOwnAuth + pid * 8, ownAuth)
+    set64(.pkgEffAuth + pid * 8, ownAuth)
+    set64(.pkgExempt + pid * 8, if wsExempt { 1 } else { 0 })
+    return pid
+}
+
+share mut fn Firewall.addEdge(parentId: i64, childId: i64, grantedMask: i64) {
+    .ensureEdgeCap(.edgeCount)
+    let eid: i64 = .edgeCount
+    .edgeCount += 1
+    set64(.edgeParent + eid * 8, parentId)
+    set64(.edgeChild + eid * 8, childId)
+    set64(.edgeGrant + eid * 8, grantedMask)
+}
+
+share fn Firewall.report() -> Ptr {
+    return sbPtr(.diag)
+}
+
+share mut fn Firewall.verify() -> FwStatus {
+    sbClear(.diag)
+    .errCount = 0
+
+    for i of 0..(.pkgCount) {
+        set64(.pkgEffAuth + i * 8, get64(.pkgOwnAuth + i * 8))
+    }
+    for round of 0..32 {
+        mut changed: bool = false
+        for ei of 0..(.edgeCount) {
+            let parId: i64 = get64(.edgeParent + ei * 8)
+            let chdId: i64 = get64(.edgeChild + ei * 8)
+            let prev: i64 = get64(.pkgEffAuth + parId * 8)
+            let next: i64 = prev | get64(.pkgEffAuth + chdId * 8)
+            if next != prev {
+                set64(.pkgEffAuth + parId * 8, next)
+                changed = true
+            }
+        }
+        if not changed { break }
+    }
+
+    for ei of 0..(.edgeCount) {
+        let parId: i64    = get64(.edgeParent + ei * 8)
+        let chdId: i64    = get64(.edgeChild + ei * 8)
+        let granted: i64  = get64(.edgeGrant + ei * 8)
+        let ownChild: i64 = get64(.pkgOwnAuth + chdId * 8)
+        let effChild: i64 = get64(.pkgEffAuth + chdId * 8)
+        let excess: i64   = effChild & (~granted)
+        if excess != 0 {
+            .errCount += 1
+            sbPushCstr(.diag, "E-PKG-001: ")
+            sbPushCstr(.diag, get64(.pkgName + parId * 8))
+            sbPushCstr(.diag, " -> ")
+            sbPushCstr(.diag, get64(.pkgName + chdId * 8))
+            if (ownChild & (~granted)) == 0 {
+                sbPushCstr(.diag, " transitive authority laundering ")
+            } else {
+                sbPushCstr(.diag, " exceeds granted authority ceiling ")
+            }
+            authFormatMask(excess, .diag)
+            sbPushByte(.diag, '\n')
+        }
+    }
+
+    if .wsForbid != 0 {
+        for pi of 0..(.pkgCount) {
+            if get64(.pkgExempt + pi * 8) != 0 { continue }
+            let viol: i64 = get64(.pkgEffAuth + pi * 8) & .wsForbid
+            if viol != 0 {
+                .errCount += 1
+                sbPushCstr(.diag, "E-PKG-001: workspace policy forbids ")
+                authFormatMask(viol, .diag)
+                sbPushCstr(.diag, " in ")
+                sbPushCstr(.diag, get64(.pkgName + pi * 8))
+                sbPushByte(.diag, '\n')
+            }
+        }
+    }
+
+    if .errCount > 0 {
+        return FwStatus.AuthViolation
+    }
+    return FwStatus.Ok
+}

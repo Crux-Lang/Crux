@@ -1,0 +1,208 @@
+summon seed/emit/common
+
+// Runtime helper and relocation IDs (ordinals 0..16 match seed.emit.state)
+share enum X64Helper {
+    FnCall,
+    RoAddr,
+    BssAddr,
+    Say64,
+    Copy128,
+    Widen1024,
+    Norm1024,
+    Alu1024,
+    Mul1024,
+    Udiv1024,
+    Sdiv1024,
+    Shift1024,
+    Cmp1024,
+    Truthy1024,
+    Say1024,
+    CopyBytes,
+    OsSyscall,
+}
+
+// Target OS ABI modes
+share enum X64Os {
+    Linux,
+    OpenBsd,
+    FreeBsd,
+    Win64,
+    Uefi,
+}
+
+// Condition codes for near Jcc (0x0F <cc> rel32)
+share const X64CcB: i64  = 0x82
+share const X64CcAe: i64 = 0x83
+share const X64CcEq: i64 = 0x84
+share const X64CcNe: i64 = 0x85
+share const X64CcA: i64  = 0x87
+share const X64CcNs: i64 = 0x89
+share const X64CcLt: i64 = 0x8C
+share const X64CcGe: i64 = 0x8D
+share const X64CcLe: i64 = 0x8E
+
+// Condition codes for SETcc (0x0F <cc> 0xC0)
+share const X64SetB: i64  = 0x92
+share const X64SetAe: i64 = 0x93
+share const X64SetEq: i64 = 0x94
+share const X64SetNe: i64 = 0x95
+share const X64SetBe: i64 = 0x96
+share const X64SetA: i64  = 0x97
+share const X64SetLt: i64 = 0x9C
+share const X64SetGe: i64 = 0x9D
+share const X64SetLe: i64 = 0x9E
+share const X64SetGt: i64 = 0x9F
+
+// Call patched runtime helper
+share fn x64CallHelper(kind: i64) -> i64 {
+    emitByte(0xE8)                                             // call rel32 (patched)
+    addPatch(emitLen, kind, 0)
+    emitU32(0)
+    return 0
+}
+
+// Call compiled function by index
+share fn x64CallFn(idx: i64) -> i64 {
+    emitByte(0xE8)                                             // call rel32 (fn idx)
+    addPatch(emitLen, X64Helper.FnCall, idx)
+    emitU32(0)
+    return 0
+}
+
+// Call known local code offset
+share fn x64CallLocal(target: i64) -> i64 {
+    emitByte(0xE8)                                             // call rel32 (local)
+    let at: i64 = emitLen
+    emitU32(0)
+    patchRel32(at, target)
+    return at
+}
+
+// Call Windows IAT slot indirectly
+share fn x64CallIat(slot: i64) -> i64 {
+    emitByte(0xFF)                                             // call [rip + disp32] (opcode)
+    emitByte(0x15)                                             // ModRM: /2, rip-relative
+    addPatch(emitLen, PatchWinIat, slot)
+    emitU32(0)
+    return 0
+}
+
+share fn x64Jmp() -> i64 {
+    emitByte(0xE9)                                             // jmp rel32
+    let at: i64 = emitLen
+    emitU32(0)
+    return at
+}
+
+share fn x64Jcc(cc: i64) -> i64 {
+    emitByte(0x0F)                                             // two-byte Jcc prefix
+    emitByte(cc)
+    let at: i64 = emitLen
+    emitU32(0)
+    return at
+}
+
+share fn x64JmpTo(target: i64) -> i64 {
+    let at: i64 = x64Jmp()
+    patchRel32(at, target)
+    return at
+}
+
+share fn x64JccTo(cc: i64, target: i64) -> i64 {
+    let at: i64 = x64Jcc(cc)
+    patchRel32(at, target)
+    return at
+}
+
+// Standard frame prologue and epilogue
+share fn x64EnterFrame() -> i64 {
+    emitByte(0x55)                                             // push rbp
+    emitByte(0x48) emitByte(0x89) emitByte(0xE5)               // mov rbp, rsp
+    return 0
+}
+
+share fn x64RetFrame() -> i64 {
+    emitByte(0x48) emitByte(0x89) emitByte(0xEC)               // mov rsp, rbp
+    emitByte(0x5D)                                             // pop rbp
+    emitByte(0xC3)                                             // ret
+    return 0
+}
+
+// Return and OS syscall dispatch
+share fn x64Ret() -> i64     { emitByte(0xC3) return 0 }                   // ret
+share fn x64Syscall() -> i64 { emitByte(0x0F) emitByte(0x05) return 0 }    // syscall
+
+share fn x64EmitOsSyscall() -> i64 {
+    if emitX64Os == X64Os.Linux { return x64Syscall() }
+    return x64CallHelper(X64Helper.OsSyscall)
+}
+
+// Immediate and patched address loads
+share fn x64MovRax(val: i64) -> i64      { emitByte(0x48) emitByte(0xB8) emitU64(val) return 0 }              // movabs rax, imm64
+share fn x64MovRcx(val: i64) -> i64      { emitByte(0x48) emitByte(0xB9) emitU64(val) return 0 }              // movabs rcx, imm64
+share fn x64MovRaxImm32(val: i64) -> i64 { emitByte(0x48) emitByte(0xC7) emitByte(0xC0) emitU32(val) return 0 } // mov rax, imm32
+share fn x64MovRcxImm32(val: i64) -> i64 { emitByte(0x48) emitByte(0xC7) emitByte(0xC1) emitU32(val) return 0 } // mov rcx, imm32
+share fn x64MovRdiImm32(val: i64) -> i64 { emitByte(0x48) emitByte(0xC7) emitByte(0xC7) emitU32(val) return 0 } // mov rdi, imm32
+share fn x64MovRsiImm32(val: i64) -> i64 { emitByte(0x48) emitByte(0xC7) emitByte(0xC6) emitU32(val) return 0 } // mov rsi, imm32
+share fn x64MovRdxImm32(val: i64) -> i64 { emitByte(0x48) emitByte(0xC7) emitByte(0xC2) emitU32(val) return 0 } // mov rdx, imm32
+
+share fn x64MovRaxPatch(kind: i64, off: i64) -> i64 {
+    emitByte(0x48) emitByte(0xB8)                              // movabs rax, imm64 (patched)
+    addPatch(emitLen, kind, off)
+    emitU64(0)
+    return 0
+}
+
+share fn x64MovRsiPatch(kind: i64, off: i64) -> i64 {
+    emitByte(0x48) emitByte(0xBE)                              // movabs rsi, imm64 (patched)
+    addPatch(emitLen, kind, off)
+    emitU64(0)
+    return 0
+}
+
+share fn x64MovRdiPatch(kind: i64, off: i64) -> i64 {
+    emitByte(0x48) emitByte(0xBF)                              // movabs rdi, imm64 (patched)
+    addPatch(emitLen, kind, off)
+    emitU64(0)
+    return 0
+}
+
+// Common RAX comparisons and arithmetic
+share fn x64CmpRaxImm8(val: i64) -> i64  { emitByte(0x48) emitByte(0x83) emitByte(0xF8) emitByte(val) return 0 } // cmp rax, imm8
+share fn x64CmpRaxImm32(val: i64) -> i64 { emitByte(0x48) emitByte(0x3D) emitU32(val) return 0 }                 // cmp rax, imm32
+share fn x64TestRax() -> i64             { emitByte(0x48) emitByte(0x85) emitByte(0xC0) return 0 }               // test rax, rax
+share fn x64NegRax() -> i64              { emitByte(0x48) emitByte(0xF7) emitByte(0xD8) return 0 }               // neg rax
+share fn x64ZeroRax() -> i64             { emitByte(0x48) emitByte(0x31) emitByte(0xC0) return 0 }               // xor rax, rax
+
+// Materialize condition code boolean into RAX
+share fn x64SetccAl(cc: i64) -> i64 {
+    emitByte(0x0F) emitByte(cc) emitByte(0xC0)                 // set<cc> al
+    emitByte(0x48) emitByte(0x0F) emitByte(0xB6) emitByte(0xC0) // movzx rax, al
+    return 0
+}
+
+// Frame-pointer and stack-pointer memory ops
+share fn x64LoadRbp(off: i64) -> i64    { emitByte(0x48) emitByte(0x8B) emitByte(0x85) emitU32(off) return 0 } // mov rax, [rbp+off]
+share fn x64StoreRbp(off: i64) -> i64   { emitByte(0x48) emitByte(0x89) emitByte(0x85) emitU32(off) return 0 } // mov [rbp+off], rax
+share fn x64LeaRdiRbp(off: i64) -> i64  { emitByte(0x48) emitByte(0x8D) emitByte(0xBD) emitU32(off) return 0 } // lea rdi, [rbp+off]
+share fn x64LeaRsiRbp(off: i64) -> i64  { emitByte(0x48) emitByte(0x8D) emitByte(0xB5) emitU32(off) return 0 } // lea rsi, [rbp+off]
+share fn x64SubRsp(bytes: i64) -> i64   { emitByte(0x48) emitByte(0x81) emitByte(0xEC) emitU32(bytes) return 0 } // sub rsp, imm32
+share fn x64AddRsp(bytes: i64) -> i64   { emitByte(0x48) emitByte(0x81) emitByte(0xC4) emitU32(bytes) return 0 } // add rsp, imm32
+share fn x64MovRdiRsp() -> i64          { emitByte(0x48) emitByte(0x89) emitByte(0xE7) return 0 }               // mov rdi, rsp
+share fn x64MovRsiRsp() -> i64          { emitByte(0x48) emitByte(0x89) emitByte(0xE6) return 0 }               // mov rsi, rsp
+share fn x64MovRdxRsp() -> i64          { emitByte(0x48) emitByte(0x89) emitByte(0xE2) return 0 }               // mov rdx, rsp
+share fn x64LeaRdiRsp(off: i64) -> i64  { emitByte(0x48) emitByte(0x8D) emitByte(0xBC) emitByte(0x24) emitU32(off) return 0 } // lea rdi, [rsp+off]
+share fn x64LeaRsiRsp(off: i64) -> i64  { emitByte(0x48) emitByte(0x8D) emitByte(0xB4) emitByte(0x24) emitU32(off) return 0 } // lea rsi, [rsp+off]
+
+// Spill System V ABI register argument `slot` (rdi, rsi, rdx, rcx, r8, r9) to `[rbp + off]`.
+share fn x64StoreRegParam(slot: i64, off: i64) -> i64 {
+    when slot {
+        0 => { emitByte(0x48) emitByte(0x89) emitByte(0xBD) emitU32(off) } // mov [rbp+off], rdi
+        1 => { emitByte(0x48) emitByte(0x89) emitByte(0xB5) emitU32(off) } // mov [rbp+off], rsi
+        2 => { emitByte(0x48) emitByte(0x89) emitByte(0x95) emitU32(off) } // mov [rbp+off], rdx
+        3 => { emitByte(0x48) emitByte(0x89) emitByte(0x8D) emitU32(off) } // mov [rbp+off], rcx
+        4 => { emitByte(0x4C) emitByte(0x89) emitByte(0x85) emitU32(off) } // mov [rbp+off], r8
+        _ => { emitByte(0x4C) emitByte(0x89) emitByte(0x8D) emitU32(off) } // mov [rbp+off], r9
+    }
+    return 0
+}

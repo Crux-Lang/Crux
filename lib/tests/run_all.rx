@@ -1,0 +1,15 @@
+summon {
+    ./runtime
+    ./core
+    ./security
+    ./os
+}
+
+fn main(argc: i64, argv: Ptr) -> ExitCode {
+    extent_init(268435456)
+    runRtTests()
+    runStdCoreTests()
+    runStdSecTests()
+    runOsLiveTests()
+    return ltSummary("crux-lib-rt-and-std")
+}

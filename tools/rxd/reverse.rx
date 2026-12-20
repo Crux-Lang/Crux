@@ -1,0 +1,142 @@
+summon strbuf
+summon bootstrap/rxd/compile
+
+share struct RxdTextOut {
+    data: Ptr,
+    len:  ByteLen
+}
+
+fn rxdRevEscapeStr(sb: Ptr, ptr: Ptr, count: ByteLen) {
+    sbPushByte(sb, '"')
+    for i of 0..count {
+        let ch: i64 = get8(ptr + i)
+        if ch == '"' {
+            sbPushBytes(sb, "\\\"", 2)
+        } else if ch == '\\' {
+            sbPushBytes(sb, "\\\\", 2)
+        } else if ch == '\n' {
+            sbPushBytes(sb, "\\n", 2)
+        } else if ch == '\r' {
+            sbPushBytes(sb, "\\r", 2)
+        } else if ch == '\t' {
+            sbPushBytes(sb, "\\t", 2)
+        } else if ch == 0 {
+            sbPushBytes(sb, "\\0", 2)
+        } else {
+            sbPushByte(sb, ch)
+        }
+    }
+    sbPushByte(sb, '"')
+}
+
+fn rxdRevHexBlob(sb: Ptr, ptr: Ptr, count: ByteLen) {
+    sbPushCstr(sb, "hex\"")
+    let hexBuf: Ptr = mem_alloc(count * 2 + 1)
+    bytes_to_hex(ptr, count, hexBuf)
+    sbPushBytes(sb, hexBuf, count * 2)
+    sbPushByte(sb, '"')
+}
+
+// Recursively serialize one RXD value slot at indentation depth.
+fn rxdRevEmitSlot(sb: Ptr, plate: RxdPlate, slot: Ptr, depth: i64) {
+    if depth > RxdMaxDepth { return }
+    let kind: i64 = slotKind(slot)
+    when kind {
+        RxdKind.None => {
+            sbPushCstr(sb, "none")
+        }
+        RxdKind.Bool => {
+            if slotInt(slot) != 0 {
+                sbPushCstr(sb, "true")
+            } else {
+                sbPushCstr(sb, "false")
+            }
+        }
+        RxdKind.I64 | RxdKind.U64 => {
+            sbPushInt(sb, slotInt(slot))
+        }
+        RxdKind.Str => {
+            rxdRevEscapeStr(sb, slotPtr(plate, slot), slotLen(slot))
+        }
+        RxdKind.Blob => {
+            rxdRevHexBlob(sb, slotPtr(plate, slot), slotLen(slot))
+        }
+        RxdKind.Array => {
+            let count: i64 = slotCount(slot)
+            let tabOff: i64 = slotOff(slot)
+            if count == 0 {
+                sbPushCstr(sb, "[]")
+            } else {
+                sbPushCstr(sb, "[\n")
+                for i of 0..count {
+                    sbPushIndent(sb, (depth + 1) * 4)
+                    let elem: Ptr = plate + tabOff + i * RxdSlotSize
+                    rxdRevEmitSlot(sb, plate, elem, depth + 1)
+                    if i + 1 < count {
+                        sbPushByte(sb, ',')
+                    }
+                    sbPushByte(sb, '\n')
+                }
+                sbPushIndent(sb, depth * 4)
+                sbPushByte(sb, ']')
+            }
+        }
+        RxdKind.Shape => {
+            let fieldCount: i64 = slotCount(slot)
+            let tabOff: i64 = slotOff(slot)
+            sbPushLbrace(sb)
+            if fieldCount > 0 {
+                sbPushByte(sb, '\n')
+                for i of 0..fieldCount {
+                    let keySlot: Ptr = plate + tabOff + i * RxdPairSize
+                    let valSlot: Ptr = keySlot + RxdSlotSize
+                    sbPushIndent(sb, (depth + 1) * 4)
+                    sbPushBytes(sb, slotPtr(plate, keySlot), slotLen(keySlot))
+                    sbPushCstr(sb, ": ")
+                    rxdRevEmitSlot(sb, plate, valSlot, depth + 1)
+                    sbPushByte(sb, '\n')
+                }
+                sbPushIndent(sb, depth * 4)
+            }
+            sbPushRbrace(sb)
+        }
+        _ => {
+            sbPushCstr(sb, "none")
+        }
+    }
+}
+
+share fn rxdPlateToText(plate: RxdPlate, plateLen: ByteLen) -> RxdTextOut {
+    if verifyPlate(plate, plateLen) != RxdOk {
+        return RxdTextOut { data: 0, len: 0 }
+    }
+
+    let sb: Ptr = sbNew(plateLen * 2 + 128)
+    let rootKind: i64 = get16(plate + RxdHeadRootKind)
+    let rootSlots: i64 = get16(plate + RxdHeadRootSlots)
+
+    if rootKind == RxdKind.Shape {
+        let fieldCount: i64 = rootSlots / 2
+        for i of 0..fieldCount {
+            let keySlot: Ptr = plate + RxdHeaderSize + i * RxdPairSize
+            let valSlot: Ptr = keySlot + RxdSlotSize
+            sbPushBytes(sb, slotPtr(plate, keySlot), slotLen(keySlot))
+            sbPushCstr(sb, ": ")
+            rxdRevEmitSlot(sb, plate, valSlot, 0)
+            sbPushByte(sb, '\n')
+        }
+    } else {
+        sbPushCstr(sb, "[\n")
+        for i of 0..rootSlots {
+            sbPushIndent(sb, 4)
+            rxdRevEmitSlot(sb, plate, plate + RxdHeaderSize + i * RxdSlotSize, 1)
+            if i + 1 < rootSlots {
+                sbPushByte(sb, ',')
+            }
+            sbPushByte(sb, '\n')
+        }
+        sbPushCstr(sb, "]\n")
+    }
+
+    return RxdTextOut { data: sbFinish(sb), len: sbLen(sb) }
+}

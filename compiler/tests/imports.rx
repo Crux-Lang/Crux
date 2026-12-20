@@ -1,0 +1,313 @@
+// Comprehensive integration and negative tests for Crux's `summon` module, re-export, target, and capability system.
+
+summon ./harness
+summon cli/build
+
+fn writeFixture(path: Ptr, tmpl: Ptr) -> bool {
+    let code: Ptr = makeCode(tmpl)
+    return write_whole_file(path, code, str_len(code), 420)
+}
+
+fn summonHasDiag(needle: Ptr) -> bool {
+    if diagHasCode(needle) { return true }
+    let txt: Ptr = formatDiags(false)
+    return bufContains(txt, diagOutLen, needle)
+}
+
+fn buildAndRunFixture(entry: Ptr, outBin: Ptr) -> i64 {
+    setCompileTarget("x86_64-linux-none")
+    let rc: ExitCode = cmdBuild("x86_64-linux-none", outBin, entry, false, true)
+    if rc != ExitOk { return -1000 - rc }
+    let ex: i64 = runBinary(outBin)
+    os_unlink(outBin)
+    return ex
+}
+
+fn testBasicSelectiveAliasAndMethods() -> i64 {
+    put_str("[Summon] Basic modules, aliases, selective picks, methods, nested groups\n")
+    os_mkdir("/tmp/crux_st1", 493)
+    writeFixture("/tmp/crux_st1/fmt_json.rx",
+            str_join(
+                "share const JsonVer: i64 = 5\nshare struct Box $ val: i64 `\n",
+                str_join(
+                    "share fn Box.doubled() -> i64 $ return .val * 2 `\n",
+                    "share fn parse(x: i64) -> i64 $ return x + 10 `\n"
+                )
+            ))
+    writeFixture("/tmp/crux_st1/net_http.rx",
+        "share enum Status $ Ok, Bad `\nshare fn parse(x: i64) -> i64 $ return x + 20 `\n")
+
+    // 1. Whole module + module alias + selective symbol aliases + aliased struct with method + enum variant
+    writeFixture("/tmp/crux_st1/main.rx",
+            str_join(
+                str_join(
+                    "summon ./fmt_json => jf [parse => parseJson, Box => JsonBox]\n",
+                    "summon ./net_http [parse => parseHttp, Status, Status.Bad => BadStatus]\n"
+                ),
+                str_join(
+                    "fn main() -> i64 $ let b: JsonBox = JsonBox $ val: 7 `\n",
+                    str_join(
+                        " let eq: i64 = if BadStatus == Status.Bad $ 1 ` else $ 0 `\n",
+                        " return b.doubled() + parseJson(1) + parseHttp(2) + jf.JsonVer + eq `\n"
+                    )
+                )
+            ))
+    checkEq("live native exec: module alias + selective alias + struct method + enum variant == 53",
+        buildAndRunFixture("/tmp/crux_st1/main.rx", "/tmp/crux_st1_bin"), 53)
+
+    // 2. Recursive nested grouped imports + `.` parent reference
+    os_mkdir("/tmp/crux_st1/crypto", 493)
+    os_mkdir("/tmp/crux_st1/crypto/ed25519", 493)
+    writeFixture("/tmp/crux_st1/crypto.rx", "share const ErrCode: i64 = 7\n")
+    writeFixture("/tmp/crux_st1/crypto/blake3.rx", "share fn hash(x: i64) -> i64 $ return x * 3 `\n")
+    writeFixture("/tmp/crux_st1/crypto/ed25519.rx", "share fn sign(x: i64) -> i64 $ return x + 5 `\n")
+    writeFixture("/tmp/crux_st1/crypto/ed25519/keys.rx", "share fn keygen() -> i64 $ return 11 `\n")
+    writeFixture("/tmp/crux_st1/group_main.rx",
+            str_join(
+                "summon crypto $ . [ErrCode]\n blake3 [hash]\n ed25519 $ . [sign]\n",
+                str_join(
+                    " keys [keygen] ` `\n",
+                    "fn main() -> i64 $ return ErrCode + hash(4) + sign(2) + keygen() `\n"
+                )
+            ))
+    checkEq("live native exec: recursive nested groups + '.' parent == 37",
+        buildAndRunFixture("/tmp/crux_st1/group_main.rx", "/tmp/crux_st1_grp"), 37)
+
+    // 3. Qualified module calls (`m.parse(...)`) with two distinct modules defining the same fn name
+    writeFixture("/tmp/crux_st1/qual_main.rx",
+        "summon ./fmt_json => j\nsummon ./net_http => h\nfn main() -> i64 $ return j.parse(3) + h.parse(4) `\n")
+    checkEq("live native exec: qualified module calls disambiguate same fn name == 37",
+        buildAndRunFixture("/tmp/crux_st1/qual_main.rx", "/tmp/crux_st1_qual"), 37)
+    return 0
+}
+
+fn testLocalRootCanonicalAndReexports() -> i64 {
+    put_str("[Summon] Local/project-root canonicalization, re-exports, conflicts, cycles\n")
+    os_mkdir("/tmp/crux_st2", 493)
+    os_mkdir("/tmp/crux_st2/common", 493)
+    os_mkdir("/tmp/crux_st2/sub", 493)
+    os_mkdir("/tmp/crux_st2/internal", 493)
+    write_whole_file("/tmp/crux_st2/crux.rxd", "pkg {{ name \"st2\" }}\n", 19, 420)
+    writeFixture("/tmp/crux_st2/common/util.rx", "share fn triple(x: i64) -> i64 $ return x * 3 `\n")
+    writeFixture("/tmp/crux_st2/sub/app.rx",
+            str_join(
+                "summon ../common/util => u1\nsummon common/util => u2\n",
+                "fn main() -> i64 $ return u1.triple(4) + u2.triple(5) `\n"
+            ))
+    checkEq("relative '../' and project-root path canonicalize to same module (2 files, exec == 27)",
+        buildAndRunFixture("/tmp/crux_st2/sub/app.rx", "/tmp/crux_st2_canon"), 27)
+    checkEq("canonical path deduplication loaded exactly 2 files", checkedFiles, 2)
+
+    // Root escape via `../../` rejected with E-MOD-005
+    writeFixture("/tmp/crux_st2/sub/escape.rx", "summon ../../outside [foo]\nfn main() -> i64 $ return 0 `\n")
+    checkTrue("root escape '../../' rejected with E-MOD-005",
+        checkProgram("/tmp/crux_st2/sub/escape.rx", false) != ExitOk and summonHasDiag("E-MOD-005"))
+
+    // Missing module emits E-RES-003 with attempted path hint
+    writeFixture("/tmp/crux_st2/sub/missing.rx", "summon ./no_such_mod [foo]\nfn main() -> i64 $ return 0 `\n")
+    checkTrue("missing module rejected with E-RES-003",
+        checkProgram("/tmp/crux_st2/sub/missing.rx", false) != ExitOk and summonHasDiag("E-RES-003"))
+
+    // Multi-hop `share summon` re-export chain + private rejection
+    writeFixture("/tmp/crux_st2/internal/leaf.rx",
+        "share fn compute(x: i64) -> i64 $ return x * 6 `\nfn hidden() -> i64 $ return 99 `\n")
+    writeFixture("/tmp/crux_st2/internal/mid.rx", "share summon ./leaf [compute]\n")
+    writeFixture("/tmp/crux_st2/mylib.rx", "share summon ./internal/mid [compute]\n")
+    writeFixture("/tmp/crux_st2/reexp_ok.rx", "summon ./mylib [compute]\nfn main() -> i64 $ return compute(7) `\n")
+    checkEq("live native exec: 2-hop share summon re-export == 42",
+        buildAndRunFixture("/tmp/crux_st2/reexp_ok.rx", "/tmp/crux_st2_reexp"), 42)
+
+    writeFixture(
+        "/tmp/crux_st2/reexp_priv.rx", "share summon ./internal/leaf [hidden]\nfn main() -> i64 $ return 0 `\n"
+    )
+    checkTrue("share summon private symbol rejected with E-RES-006",
+        checkProgram("/tmp/crux_st2/reexp_priv.rx", false) != ExitOk and summonHasDiag("E-RES-006"))
+
+    writeFixture("/tmp/crux_st2/reexp_miss.rx", "summon ./mylib [nonexistent]\nfn main() -> i64 $ return 0 `\n")
+    checkTrue("importing nonexistent symbol rejected with E-RES-001",
+        checkProgram("/tmp/crux_st2/reexp_miss.rx", false) != ExitOk and summonHasDiag("E-RES-001"))
+
+    // Conflicts: duplicate selective symbol, duplicate module alias, local decl collision
+    writeFixture("/tmp/crux_st1/conf_sym.rx",
+        "summon $ ./fmt_json [parse]\n ./net_http [parse] `\nfn main() -> i64 $ return parse(1) `\n")
+    checkTrue("duplicate imported symbol emits E-MOD-001",
+        checkProgram("/tmp/crux_st1/conf_sym.rx", false) != ExitOk and summonHasDiag("E-MOD-001"))
+
+    writeFixture("/tmp/crux_st2/conf_alias.rx",
+        "summon ./internal/leaf => m\nsummon ./mylib => m\nfn main() -> i64 $ return 0 `\n")
+    checkTrue("duplicate module alias emits E-MOD-001",
+        checkProgram("/tmp/crux_st2/conf_alias.rx", false) != ExitOk and summonHasDiag("E-MOD-001"))
+
+    writeFixture("/tmp/crux_st2/conf_local.rx",
+        "summon ./mylib [compute]\nfn compute(x: i64) -> i64 $ return x `\nfn main() -> i64 $ return compute(1) `\n")
+    checkTrue("imported symbol colliding with local decl emits E-MOD-001",
+        checkProgram("/tmp/crux_st2/conf_local.rx", false) != ExitOk and summonHasDiag("E-MOD-001"))
+
+    // Circular import detection
+    writeFixture(
+        "/tmp/crux_st2/cyc_a.rx",
+        "summon ./cyc_b [fb]\nshare fn fa() -> i64 $ return 1 `\nfn main() -> i64 $ return fb() `\n"
+    )
+    writeFixture("/tmp/crux_st2/cyc_b.rx", "summon ./cyc_a [fa]\nshare fn fb() -> i64 $ return fa() `\n")
+    checkTrue("circular module import emits E-MOD-002",
+        checkProgram("/tmp/crux_st2/cyc_a.rx", false) != ExitOk and summonHasDiag("E-MOD-002"))
+
+    // Rejected syntax: wildcard `[*]` and prefix group alias
+    writeFixture("/tmp/crux_st2/bad_wild.rx", "summon ./mylib [*]\nfn main() -> i64 $ return 0 `\n")
+    checkTrue("wildcard [*] rejected with E-MOD-004",
+        checkProgram("/tmp/crux_st2/bad_wild.rx", false) != ExitOk and summonHasDiag("E-MOD-004"))
+
+    writeFixture(
+        "/tmp/crux_st2/bad_grp_alias.rx", "summon internal => x $ leaf [compute] `\nfn main() -> i64 $ return 0 `\n"
+    )
+    checkTrue("prefix group alias rejected with E-MOD-007",
+        checkProgram("/tmp/crux_st2/bad_grp_alias.rx", false) != ExitOk and summonHasDiag("E-MOD-007"))
+    return 0
+}
+
+fn testCapabilitiesTargetsAndClassification() -> i64 {
+    put_str("[Summon] Granular capabilities, transitive chains, ceilings, target conditions, dep classification\n")
+    os_mkdir("/tmp/crux_st3", 493)
+    os_mkdir("/tmp/crux_st3/packages", 493)
+    os_mkdir("/tmp/crux_st3/packages/@acme", 493)
+    write_whole_file("/tmp/crux_st3/crux.rxd", "pkg {{ name \"st3\" }}\n", 19, 420)
+
+    writeFixture("/tmp/crux_st3/fs_ops.rx",
+        "share fn readCfg() -> i64 with fs.read $ return 10 `\nshare fn saveCfg() -> i64 with fs.write $ return 20 `\n")
+    writeFixture("/tmp/crux_st3/packages/@acme/auth.rx",
+            str_join(
+                "summon ../../fs_ops [readCfg]\n",
+                str_join(
+                    "share fn verifyOk() -> i64 with net.connect $ return 1 `\n",
+                    "share fn verifySneaky() -> i64 with fs.read, net.connect $ return readCfg() `\n"
+                )
+            ))
+
+    // 1. Granular + bundle capability acceptance
+    writeFixture("/tmp/crux_st3/cap_ok.rx",
+            str_join(
+                str_join(
+                    "summon with fs.read, net.connect $ ./fs_ops [readCfg]\n",
+                    " @acme/auth [verifyOk] with net.connect `\n"
+                ),
+                str_join(
+                    "fn run() -> i64 with fs.read, net.connect $ return readCfg() + verifyOk() `\n",
+                    "fn main() -> i64 with fs, net $ return run() `\n"
+                )
+            ))
+    checkEq("granular capabilities + bundle subsumption compile & run == 11",
+        buildAndRunFixture("/tmp/crux_st3/cap_ok.rx", "/tmp/crux_st3_ok"), 11)
+
+    // 2. Transitive 3-hop missing capability rejection (`start -> auth -> saveCfg`)
+    writeFixture("/tmp/crux_st3/cap_trans.rx",
+            str_join(
+                "summon ./fs_ops [saveCfg]\nfn auth() -> i64 with fs.write $ return saveCfg() `\n",
+                str_join(
+                    "fn start() -> i64 with net.listen $ return auth() `\n",
+                    "fn main() -> i64 with net.listen $ return start() `\n"
+                )
+            ))
+    checkTrue("transitive 3-hop capability denial emits E-MOD-003",
+        checkProgram("/tmp/crux_st3/cap_trans.rx", false) != ExitOk and summonHasDiag("E-MOD-003"))
+    checkTrue("capability diagnostic includes call chain 'start() -> auth() -> saveCfg()'",
+        summonHasDiag("start() -> auth() -> saveCfg()"))
+
+    // 3. Indirect function-pointer capability propagation
+    writeFixture("/tmp/crux_st3/cap_indirect.rx",
+            str_join(
+                "summon ./fs_ops [saveCfg]\nfn start() -> i64 with net.listen $ let cb = saveCfg\n",
+                " return cb() `\nfn main() -> i64 with net.listen $ return start() `\n"
+            ))
+    checkTrue("indirect function-pointer call enforces capability with E-MOD-003",
+        checkProgram("/tmp/crux_st3/cap_indirect.rx", false) != ExitOk and summonHasDiag("E-MOD-003"))
+
+    // 4. Dependency-specific capability isolation (importer has fs.read, dep only gets net.connect!)
+    writeFixture("/tmp/crux_st3/cap_iso.rx",
+            str_join(
+                "summon with fs.read, net.connect $ ./fs_ops [readCfg]\n",
+                str_join(
+                    " @acme/auth [verifySneaky] with net.connect `\n",
+                    "fn main() -> i64 with fs.read, net.connect $ return readCfg() + verifySneaky() `\n"
+                )
+            ))
+    checkTrue("dependency ceiling isolation rejects @acme/auth using fs.read under net.connect ceiling",
+        checkProgram("/tmp/crux_st3/cap_iso.rx", false) != ExitOk and summonHasDiag("E-MOD-003"))
+
+    // 5. Privilege escalation past enclosing `summon with` block rejected
+    writeFixture("/tmp/crux_st3/cap_esc.rx",
+            str_join(
+                "summon with fs.read $ @acme/auth [verifyOk] with net.connect `\n",
+                "fn main() -> i64 with fs.read, net.connect $ return verifyOk() `\n"
+            ))
+    checkTrue("dependency privilege escalation beyond enclosing summon block rejected",
+        checkProgram("/tmp/crux_st3/cap_esc.rx", false) != ExitOk and summonHasDiag("E-MOD-003"))
+
+    // 6. External @org/pkg with no `with` grant defaults to Auth == 0 (pure)
+    writeFixture("/tmp/crux_st3/cap_ext_pure.rx",
+        "summon @acme/auth [verifyOk]\nfn main() -> i64 with net.connect $ return verifyOk() `\n")
+    checkTrue("external @org/pkg without 'with' rejects effectful call",
+        checkProgram("/tmp/crux_st3/cap_ext_pure.rx", false) != ExitOk and summonHasDiag("E-MOD-003"))
+
+    // 7. Conditional target & feature imports
+    writeFixture("/tmp/crux_st3/plat_linux.rx", "share fn platId() -> i64 $ return 11 `\n")
+    writeFixture("/tmp/crux_st3/plat_win.rx",   "share fn platId() -> i64 $ return 22 `\n")
+    writeFixture("/tmp/crux_st3/plat_gpu.rx",   "share fn gpuVal() -> i64 $ return 30 `\n")
+    writeFixture("/tmp/crux_st3/cond_main.rx",
+            str_join(
+                str_join(
+                    "summon when target(os: linux) $ ./plat_linux [platId] `\n",
+                    "summon when target(os: windows) $ ./plat_win [platId] `\n"
+                ),
+                str_join(
+                    "summon when target(wasm) $ ./does_not_exist_wasm [platId] `\n",
+                    "fn main() -> i64 $ return platId() `\n"
+                )
+            ))
+    setCompileTarget("x86_64-linux-none")
+    checkEq("conditional target(os: linux) skips inactive wasm/windows branches and runs == 11",
+        buildAndRunFixture("/tmp/crux_st3/cond_main.rx", "/tmp/crux_st3_cond"), 11)
+
+    setCompileTarget("x86_64-windows-none")
+    checkEq("conditional target(os: windows) type-checks cleanly selecting plat_win",
+        checkProgram("/tmp/crux_st3/cond_main.rx", false), ExitOk)
+    setCompileTarget("x86_64-linux-none")
+
+    writeFixture("/tmp/crux_st3/feat_main.rx",
+        "summon when feature(\"gpu\") $ ./plat_gpu [gpuVal] `\nfn main() -> i64 $ return gpuVal() `\n")
+    resetCompileFeatures()
+    checkTrue("feature(\"gpu\") disabled rejects missing gpuVal",
+        checkProgram("/tmp/crux_st3/feat_main.rx", false) != ExitOk)
+    addCompileFeature("gpu")
+    checkEq("feature(\"gpu\") enabled compiles and runs == 30",
+        buildAndRunFixture("/tmp/crux_st3/feat_main.rx", "/tmp/crux_st3_gpu"), 30)
+    resetCompileFeatures()
+
+    // 8. Automatic dependency classification (decl-only vs runtime) & stable public interface fingerprint
+    writeFixture("/tmp/crux_st3/types_mod.rx",
+            str_join(
+                "share struct Token $ id: i64 `\nshare fn makeTok() -> i64 $ return 1 `\n",
+                "fn privHelper() -> i64 $ return 100 `\n"
+            ))
+    writeFixture("/tmp/crux_st3/decl_only.rx",
+        "summon ./types_mod [Token]\nfn useType(t: Token) -> i64 $ return t.id `\nfn main() -> i64 $ return 0 `\n")
+    checkEq("decl-only type import type-checks cleanly", checkProgram("/tmp/crux_st3/decl_only.rx", false), ExitOk)
+    checkTrue("type-only usage classified automatically as DepClassDecl without DepClassRuntime",
+        normImportCount > 0 and (normImportAt(0).depClass & DepClassDecl) != 0 and
+        (normImportAt(0).depClass & DepClassRuntime) == 0)
+
+    let h1: Ptr = mem_alloc(32)
+    let h2: Ptr = mem_alloc(32)
+    let sA: Ptr = makeCode("share fn api(x: i64) -> i64 $ return x + 1 `\nfn priv() -> i64 $ return 1 `\n")
+    let sB: Ptr = makeCode("share fn api(x: i64) -> i64 $ return x + 999 `\nfn priv() -> i64 $ return 2 `\n")
+    hashPublicInterface(parseModule(lexSource(0, sA, str_len(sA), true)), h1)
+    hashPublicInterface(parseModule(lexSource(0, sB, str_len(sB), true)), h2)
+    checkTrue("public interface BLAKE3 hash is invariant to private/body edits", mem_eq(h1, h2, 32))
+    return 0
+}
+
+share fn runSummonSystemTests() -> i64 {
+    testBasicSelectiveAliasAndMethods()
+    testLocalRootCanonicalAndReexports()
+    testCapabilitiesTargetsAndClassification()
+    return 0
+}

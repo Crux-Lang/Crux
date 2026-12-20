@@ -1,0 +1,166 @@
+summon ./mem
+
+share const X64AluExtAdd: i64 = 0
+share const X64AluExtOr: i64  = 1
+share const X64AluExtAnd: i64 = 4
+share const X64AluExtSub: i64 = 5
+share const X64AluExtXor: i64 = 6
+share const X64AluExtCmp: i64 = 7
+
+share const X64ShiftShl: i64 = 4
+share const X64ShiftShr: i64 = 5
+share const X64ShiftSar: i64 = 7
+
+share fn x64AluRr(opcode: i64, dst: RegId, src: RegId) {
+    x64Rex(1, src, 0, dst)
+    mcEmit1(opcode)
+    x64Modrm(3, src, dst)
+}
+
+share fn x64AddRr(dst: RegId, src: RegId) {
+    x64AluRr(0x01, dst, src)
+}
+
+share fn x64SubRr(dst: RegId, src: RegId) {
+    x64AluRr(0x29, dst, src)
+}
+
+share fn x64AndRr(dst: RegId, src: RegId) {
+    x64AluRr(0x21, dst, src)
+}
+
+share fn x64OrRr(dst: RegId, src: RegId) {
+    x64AluRr(0x09, dst, src)
+}
+
+share fn x64XorRr(dst: RegId, src: RegId) {
+    x64AluRr(0x31, dst, src)
+}
+
+share fn x64CmpRr(lhs: RegId, rhs: RegId) {
+    x64AluRr(0x39, lhs, rhs)
+}
+
+share fn x64TestRr(a: RegId, b: RegId) {
+    x64AluRr(0x85, a, b)
+}
+
+share fn x64SubRspImm32(bytes: i64) {
+    x64Rex(1, 0, 0, X64Rsp)
+    mcEmit1(0x81)
+    x64Modrm(3, X64AluExtSub, X64Rsp)
+    mcEmit4(bytes)
+}
+
+share fn x64AddRspImm32(bytes: i64) {
+    x64Rex(1, 0, 0, X64Rsp)
+    mcEmit1(0x81)
+    x64Modrm(3, X64AluExtAdd, X64Rsp)
+    mcEmit4(bytes)
+}
+
+share fn x64ImulRr(dst: RegId, src: RegId) {
+    x64Rex(1, dst, 0, src)
+    mcEmit1(0x0F)
+    mcEmit1(0xAF)
+    x64Modrm(3, dst, src)
+}
+
+share fn x64Cqo() {
+    mcEmit1(0x48)
+    mcEmit1(0x99)
+}
+
+share fn x64IdivR(reg: RegId) {
+    x64Rex(1, 0, 0, reg)
+    mcEmit1(0xF7)
+    x64Modrm(3, 7, reg)
+}
+
+share fn x64DivR(reg: RegId) {
+    x64Rex(1, 0, 0, reg)
+    mcEmit1(0xF7)
+    x64Modrm(3, 6, reg)
+}
+
+share fn x64MulR(reg: RegId) {
+    x64Rex(1, 0, 0, reg)
+    mcEmit1(0xF7)
+    x64Modrm(3, 4, reg)
+}
+
+share fn x64PxorXmm(dstXmm: i64, srcXmm: i64) {
+    mcEmit1(0x66)
+    if dstXmm >= 8 or srcXmm >= 8 {
+        x64Rex(0, dstXmm, 0, srcXmm)
+    }
+    mcEmit1(0x0F)
+    mcEmit1(0xEF)
+    x64Modrm(3, dstXmm, srcXmm)
+}
+
+share fn x64NegR(reg: RegId) {
+    x64Rex(1, 0, 0, reg)
+    mcEmit1(0xF7)
+    x64Modrm(3, 3, reg)
+}
+
+share fn x64NotR(reg: RegId) {
+    x64Rex(1, 0, 0, reg)
+    mcEmit1(0xF7)
+    x64Modrm(3, 2, reg)
+}
+
+share fn x64ShiftCl(ext: i64, reg: RegId) {
+    x64Rex(1, 0, 0, reg)
+    mcEmit1(0xD3)
+    x64Modrm(3, ext, reg)
+}
+
+share fn x64AluRi32(ext: i64, reg: RegId, imm: i64) {
+    if imm >= -128 and imm <= 127 {
+        x64Rex(1, 0, 0, reg)
+        mcEmit1(0x83)
+        x64Modrm(3, ext, reg)
+        mcEmit1(imm & 255)
+        return
+    }
+    x64Rex(1, 0, 0, reg)
+    mcEmit1(0x81)
+    x64Modrm(3, ext, reg)
+    mcEmit4(imm)
+}
+
+share fn x64ShiftRi8(ext: i64, reg: RegId, shift: i64) {
+    x64Rex(1, 0, 0, reg)
+    mcEmit1(0xC1)
+    x64Modrm(3, ext, reg)
+    mcEmit1(shift & 63)
+}
+
+share fn x64MovRi32Sext(dst: RegId, imm: i64) {
+    if imm == 0 {
+        if dst >= 8 {
+            x64Rex(0, dst, 0, dst)
+        }
+        mcEmit1(0x31)
+        x64Modrm(3, dst, dst)
+        return
+    }
+    if imm > 0 and imm <= 0x7FFFFFFF {
+        if dst >= 8 {
+            x64Rex(0, 0, 0, dst)
+        }
+        mcEmit1(0xB8 + (dst & 7))
+        mcEmit4(imm)
+        return
+    }
+    if imm >= -2147483648 and imm < 0 {
+        x64Rex(1, 0, 0, dst)
+        mcEmit1(0xC7)
+        x64Modrm(3, 0, dst)
+        mcEmit4(imm)
+        return
+    }
+    x64MovRi64(dst, imm)
+}

@@ -1,0 +1,632 @@
+// Portable C99 backend translating SSA IR into a single self-contained `.c` file.
+//
+// Used as a cross-architecture fallback and differential-testing reference against
+// the native backends.
+
+summon ssa/builders
+
+const C99InitCap: i64    = 8192
+const C99OpenBrace: i64  = '{'
+const C99CloseBrace: i64 = '}'
+const C99Newline: i64    = '\n'
+
+share struct C99Output {
+    data: Ptr,
+    len:  ByteLen
+}
+
+struct C99Emitter {
+    buf: Ptr,
+    len: ByteLen,
+    cap: ByteLen
+}
+
+fn c99EmitterNew() -> C99Emitter {
+    let buf: Ptr = mem_alloc(C99InitCap)
+    set8(buf, 0)
+    return C99Emitter { buf: buf, len: 0, cap: C99InitCap }
+}
+
+mut fn C99Emitter.grow(extra: i64) {
+    if .len + extra + 1 <= .cap { return }
+    mut newCap: i64 = if .cap > 0 { .cap * 2 } else { C99InitCap }
+    while newCap < .len + extra + 1 {
+        newCap = newCap * 2
+    }
+    let newBuf: Ptr = mem_alloc(newCap)
+    if .len > 0 {
+        mem_copy(newBuf, .buf, .len)
+    }
+    set8(newBuf + .len, 0)
+    .buf = newBuf
+    .cap = newCap
+}
+
+mut fn C99Emitter.str(text: Ptr) {
+    let n: ByteLen = str_len(text)
+    .grow(n)
+    mem_copy(.buf + .len, text, n)
+    .len += n
+    set8(.buf + .len, 0)
+}
+
+mut fn C99Emitter.char(ch: i64) {
+    .grow(1)
+    set8(.buf + .len, ch & 255)
+    .len += 1
+    set8(.buf + .len, 0)
+}
+
+mut fn C99Emitter.open()  { .char(C99OpenBrace) }
+mut fn C99Emitter.close() { .char(C99CloseBrace) }
+mut fn C99Emitter.nl()    { .char(C99Newline) }
+
+mut fn C99Emitter.int(val: i64) {
+    let minVal: i64 = -9223372036854775807 - 1
+    if val == minVal {
+        .str("(-9223372036854775807LL-1LL)")
+        return
+    }
+    let tmp: Ptr = mem_alloc(32)
+    mut num: i64 = val
+    mut neg: bool = false
+    if num < 0 {
+        neg = true
+        num = -num
+    }
+    mut idx: i64 = 31
+    if num == 0 {
+        set8(tmp + idx, '0')
+        idx -= 1
+    } else {
+        while num > 0 {
+            set8(tmp + idx, '0' + (num % 10))
+            idx -= 1
+            num = num / 10
+        }
+    }
+    if neg {
+        set8(tmp + idx, '-')
+        idx -= 1
+    }
+    let count: i64 = 31 - idx
+    .grow(count + 2)
+    mem_copy(.buf + .len, tmp + idx + 1, count)
+    .len += count
+    set8(.buf + .len, 0)
+}
+
+mut fn C99Emitter.ref(r: SsaRef) {
+    let tag: i64 = refTag(r)
+    let idx: i64 = refIdx(r)
+    if tag == RefTagParam {
+        .str("p")
+        .int(idx)
+        return
+    }
+    if tag == RefTagInst {
+        .str("v")
+        .int(idx)
+        return
+    }
+    .str("0LL")
+}
+
+mut fn C99Emitter.assign(id: InstId) {
+    .str("  v")
+    .int(id)
+    .str(" = ")
+}
+
+mut fn C99Emitter.binOp(id: InstId, opStr: Ptr, a: SsaRef, b: SsaRef, isUnsigned: bool) {
+    .assign(id)
+    .str("(int64_t)(")
+    if isUnsigned { .str("(uint64_t)") }
+    .ref(a)
+    .str(opStr)
+    if isUnsigned { .str("(uint64_t)") }
+    .ref(b)
+    .str(");\n")
+}
+
+mut fn C99Emitter.emitMemOp(id: InstId, op: i64, a: SsaRef, b: SsaRef, imm: i64) -> bool {
+    when op {
+        OpIConst | OpFConst => {
+            .assign(id)
+            .int(imm)
+            .str("LL;\n")
+            return true
+        }
+        OpSConst => {
+            .assign(id)
+            .str("(int64_t)(uintptr_t)(crx_ro + ")
+            .int(imm)
+            .str(");\n")
+            return true
+        }
+        OpGAddr => {
+            .assign(id)
+            .str("(int64_t)(uintptr_t)(&crx_gl[")
+            .int(imm)
+            .str("]);\n")
+            return true
+        }
+        OpFAddr => {
+            .assign(id)
+            .str("(int64_t)(uintptr_t)(&crx_fn_")
+            .int(imm)
+            .str(");\n")
+            return true
+        }
+        OpAlloca => {
+            .assign(id)
+            .str("(int64_t)(uintptr_t)al_")
+            .int(id)
+            .str(";\n")
+            return true
+        }
+        OpCopy => {
+            .assign(id)
+            .ref(a)
+            .str(";\n")
+            return true
+        }
+        OpLoad64 => {
+            .assign(id)
+            .str("*(int64_t*)(uintptr_t)")
+            .ref(a)
+            .str(";\n")
+            return true
+        }
+        OpLoad32 => {
+            .assign(id)
+            .str("(int64_t)(*(uint32_t*)(uintptr_t)")
+            .ref(a)
+            .str(");\n")
+            return true
+        }
+        OpLoad8 => {
+            .assign(id)
+            .str("(int64_t)(*(uint8_t*)(uintptr_t)")
+            .ref(a)
+            .str(");\n")
+            return true
+        }
+        OpStore64 => {
+            .str("  *(int64_t*)(uintptr_t)")
+            .ref(a)
+            .str(" = ")
+            .ref(b)
+            .str(";\n")
+            return true
+        }
+        OpStore32 => {
+            .str("  *(uint32_t*)(uintptr_t)")
+            .ref(a)
+            .str(" = (uint32_t)")
+            .ref(b)
+            .str(";\n")
+            return true
+        }
+        OpStore8 => {
+            .str("  *(uint8_t*)(uintptr_t)")
+            .ref(a)
+            .str(" = (uint8_t)")
+            .ref(b)
+            .str(";\n")
+            return true
+        }
+        OpSpawnFork => {
+            .assign(id)
+            .str("crx_spawn_fork();\n")
+            return true
+        }
+        OpSpawnExit => {
+            .str("  crx_spawn_exit(")
+            .ref(a)
+            .str(");\n")
+            return true
+        }
+        OpSpawnWait => {
+            .assign(id)
+            .str("crx_spawn_wait(")
+            .ref(a)
+            .str(");\n")
+            return true
+        }
+        _ => { return false }
+    }
+}
+
+// Emit C99 statements for a direct call, indirect call, or write syscall.
+mut fn C99Emitter.emitCallOrSys(id: InstId, op: i64, a: SsaRef, b: SsaRef, c: SsaRef, imm: i64) {
+    if op == OpCall {
+        .assign(id)
+        .str("crx_fn_")
+        .int(imm)
+        .str("(")
+        for argIdx of 0..b {
+            if argIdx > 0 { .str(", ") }
+            .ref(irArgAt(a, argIdx))
+        }
+        .str(");\n")
+        return
+    }
+    if op == OpICall {
+        .assign(id)
+        .str("((int64_t(*)(")
+        for argIdx of 0..b {
+            if argIdx > 0 { .str(",") }
+            .str("int64_t")
+        }
+        .str("))(uintptr_t)")
+        .ref(c)
+        .str(")(")
+        for argIdx of 0..b {
+            if argIdx > 0 { .str(", ") }
+            .ref(irArgAt(a, argIdx))
+        }
+        .str(");\n")
+        return
+    }
+    .assign(id)
+    .str("(")
+    if b >= 4 {
+        .ref(irArgAt(a, 0))
+        .str(" == 1) ? crx_csl_write((int)")
+        .ref(irArgAt(a, 1))
+        .str(", (const void*)(uintptr_t)")
+        .ref(irArgAt(a, 2))
+        .str(", (size_t)")
+        .ref(irArgAt(a, 3))
+        .str(") : 0LL;\n")
+        return
+    }
+    .str("0LL);\n")
+}
+
+mut fn C99Emitter.emitFloatOp(id: InstId, op: i64, a: SsaRef, b: SsaRef) {
+    if op == OpFAdd or op == OpFSub or op == OpFMul or op == OpFDiv {
+        mut fop: Ptr = "/"
+        if op == OpFAdd { fop = "+" }
+        else if op == OpFSub { fop = "-" }
+        else if op == OpFMul { fop = "*" }
+        .assign(id)
+        .str("crx_d2i(crx_i2d(")
+        .ref(a)
+        .str(") ")
+        .str(fop)
+        .str(" crx_i2d(")
+        .ref(b)
+        .str("));\n")
+        return
+    }
+    if op == OpFNeg {
+        .assign(id)
+        .str("crx_d2i(-crx_i2d(")
+        .ref(a)
+        .str("));\n")
+        return
+    }
+    if op == OpFEq or op == OpFLt or op == OpFLe {
+        mut cop: Ptr = "<="
+        if op == OpFEq { cop = "==" }
+        else if op == OpFLt { cop = "<" }
+        .assign(id)
+        .str("(crx_i2d(")
+        .ref(a)
+        .str(") ")
+        .str(cop)
+        .str(" crx_i2d(")
+        .ref(b)
+        .str(")) ? 1LL : 0LL;\n")
+        return
+    }
+    if op == OpI64ToF64 {
+        .assign(id)
+        .str("crx_d2i((double)")
+        .ref(a)
+        .str(");\n")
+        return
+    }
+    .assign(id)
+    .str("(int64_t)crx_i2d(")
+    .ref(a)
+    .str(");\n")
+}
+
+mut fn C99Emitter.emitInst(id: InstId) {
+    let op: i64   = instOp(id)
+    let a: SsaRef = instA(id)
+    let b: SsaRef = instB(id)
+    let c: SsaRef = instC(id)
+    let imm: i64  = instImm(id)
+    if op == OpNop { return }
+    if .emitMemOp(id, op, a, b, imm) { return }
+
+    when op {
+        OpAdd  => { .binOp(id, " + ", a, b, true) }
+        OpSub  => { .binOp(id, " - ", a, b, true) }
+        OpMul  => { .binOp(id, " * ", a, b, true) }
+        OpSDiv => { .binOp(id, " / ", a, b, false) }
+        OpSRem => { .binOp(id, " % ", a, b, false) }
+        OpUDiv => { .binOp(id, " / ", a, b, true) }
+        OpURem => { .binOp(id, " % ", a, b, true) }
+        OpAnd  => { .binOp(id, " & ", a, b, true) }
+        OpOr   => { .binOp(id, " | ", a, b, true) }
+        OpXor  => { .binOp(id, " ^ ", a, b, true) }
+        OpShl => {
+            .assign(id)
+            .str("(int64_t)((uint64_t)")
+            .ref(a)
+            .str(" << ((uint64_t)")
+            .ref(b)
+            .str(" & 63));\n")
+        }
+        OpLShr => {
+            .assign(id)
+            .str("(int64_t)((uint64_t)")
+            .ref(a)
+            .str(" >> ((uint64_t)")
+            .ref(b)
+            .str(" & 63));\n")
+        }
+        OpAShr => {
+            .assign(id)
+            .str("(")
+            .ref(a)
+            .str(" >> ((uint64_t)")
+            .ref(b)
+            .str(" & 63));\n")
+        }
+        OpNeg => {
+            .assign(id)
+            .str("(int64_t)(0ULL - (uint64_t)")
+            .ref(a)
+            .str(");\n")
+        }
+        OpBNot => {
+            .assign(id)
+            .str("~")
+            .ref(a)
+            .str(";\n")
+        }
+        OpLNot => {
+            .assign(id)
+            .str("(")
+            .ref(a)
+            .str(" == 0) ? 1LL : 0LL;\n")
+        }
+        OpEq  => { .binOp(id, " == ", a, b, false) }
+        OpNe  => { .binOp(id, " != ", a, b, false) }
+        OpSLt => { .binOp(id, " < ", a, b, false) }
+        OpSLe => { .binOp(id, " <= ", a, b, false) }
+        OpSGt => { .binOp(id, " > ", a, b, false) }
+        OpSGe => { .binOp(id, " >= ", a, b, false) }
+        OpULt => { .binOp(id, " < ", a, b, true) }
+        OpULe => { .binOp(id, " <= ", a, b, true) }
+        OpCtSelect => {
+            .assign(id)
+            .str("(")
+            .ref(c)
+            .str(" != 0) ? ")
+            .ref(a)
+            .str(" : ")
+            .ref(b)
+            .str(";\n")
+        }
+        OpWipe => {
+            .str("  crx_wipe((volatile uint8_t*)(uintptr_t)")
+            .ref(a)
+            .str(", ")
+            .ref(b)
+            .str(");\n")
+        }
+        OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpFEq | OpFLt | OpFLe | OpI64ToF64 | OpF64ToI64 => {
+            .emitFloatOp(id, op, a, b)
+        }
+        OpCall | OpICall | OpSyscall => {
+            .emitCallOrSys(id, op, a, b, c, imm)
+        }
+        OpErrFlag => {
+            .assign(id)
+            .str("crx_err_flag;\n")
+        }
+        OpJmp => {
+            .str("  goto L")
+            .int(imm)
+            .str(";\n")
+        }
+        OpBr => {
+            .str("  if (")
+            .ref(a)
+            .str(") goto L")
+            .int(b)
+            .str("; else goto L")
+            .int(c)
+            .str(";\n")
+        }
+        OpRet => {
+            .str("  crx_err_flag = 0; return ")
+            .ref(a)
+            .str(";\n")
+        }
+        OpRetErr => {
+            .str("  crx_err_flag = 1; return ")
+            .ref(a)
+            .str(";\n")
+        }
+        OpTrap => {
+            .str("  abort();\n")
+        }
+        _ => {}
+    }
+}
+
+mut fn C99Emitter.def(sig: Ptr, body: Ptr) {
+    .str(sig)
+    .open()
+    .str(body)
+    .close()
+    .nl()
+}
+
+mut fn C99Emitter.emitRuntimeHeader() {
+    .str("/* Generated by Crux Stage-1 C99 Portable Backend */\n")
+    .str("#ifndef _POSIX_C_SOURCE\n#define _POSIX_C_SOURCE 200809L\n#endif\n")
+    .str("#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n")
+    .str("#if defined(_WIN32)\n#include <io.h>\n")
+    .def(
+        "static int64_t crx_csl_write(int fd, const void *p, size_t n) ",
+        " return (int64_t)_write(fd, p, (unsigned)n); "
+    )
+    .def("static int64_t crx_spawn_fork(void) ", " return -1LL; ")
+    .def("static void crx_spawn_exit(int64_t c) ", " (void)c; ")
+    .def("static int64_t crx_spawn_wait(int64_t p) ", " (void)p; return 0LL; ")
+    .str("#elif defined(__linux__) || defined(__APPLE__) || defined(__unix__)\n")
+    .str("#include <unistd.h>\n#include <sys/wait.h>\n")
+    .def("static int64_t crx_csl_write(int fd, const void *p, size_t n) ", " return (int64_t)write(fd, p, n); ")
+    .def("static int64_t crx_spawn_fork(void) ", " return (int64_t)fork(); ")
+    .def("static void crx_spawn_exit(int64_t c) ", " _exit((int)c); ")
+    .def("static int64_t crx_spawn_wait(int64_t p) ", " int st = 0; return (int64_t)waitpid((pid_t)p, &st, 0); ")
+    .str("#else\n")
+    .def("static int64_t crx_csl_write(int fd, const void *p, size_t n) ", " (void)fd; (void)p; return (int64_t)n; ")
+    .def("static int64_t crx_spawn_fork(void) ", " return -1LL; ")
+    .def("static void crx_spawn_exit(int64_t c) ", " (void)c; ")
+    .def("static int64_t crx_spawn_wait(int64_t p) ", " (void)p; return 0LL; ")
+    .str("#endif\n")
+    .str("static _Thread_local int64_t crx_err_flag = 0;\n")
+    .def("static double crx_i2d(int64_t x) ", " double d; memcpy(&d, &x, 8); return d; ")
+    .def("static int64_t crx_d2i(double d) ", " int64_t x; memcpy(&x, &d, 8); return x; ")
+    .def(
+        "static void crx_wipe(volatile uint8_t* p, int64_t n) ", " for (int64_t i = 0; i < n; i++) p[i] = 0; "
+    )
+}
+
+mut fn C99Emitter.emitDataTables() {
+    let roSize: i64 = if irRodataLen > 0 { irRodataLen } else { 1 }
+    .str("static const uint8_t crx_ro[")
+    .int(roSize)
+    .str("] = ")
+    .open()
+    for idx of 0..irRodataLen {
+        if idx > 0 { .char(',') }
+        .int(get8(irRodataBuf + idx))
+    }
+    if irRodataLen == 0 { .char('0') }
+    .close()
+    .str(";\n")
+
+    let globSize: i64 = if irGlobCount > 0 { irGlobCount } else { 1 }
+    .str("static int64_t crx_gl[")
+    .int(globSize)
+    .str("] = ")
+    .open()
+    for globIdx of 0..irGlobCount {
+        if globIdx > 0 { .str(", ") }
+        if get8(irGlobIsStrArr + globIdx) != 0 {
+            .str("0")
+        } else {
+            .int(get64(irGlobInitArr + globIdx * 8))
+        }
+    }
+    if irGlobCount == 0 { .char('0') }
+    .close()
+    .str(";\n")
+}
+
+mut fn C99Emitter.emitFnHeader(fnId: FnId) {
+    .str("static int64_t crx_fn_")
+    .int(fnId)
+    .str("(")
+    let paramCount: i64 = irFnParamCount(fnId)
+    if paramCount == 0 {
+        .str("void")
+    }
+    for paramIdx of 0..paramCount {
+        if paramIdx > 0 { .str(", ") }
+        .str("int64_t p")
+        .int(paramIdx)
+    }
+    .str(")")
+}
+
+mut fn C99Emitter.emitFnBody(fnId: FnId) {
+    .emitFnHeader(fnId)
+    .str(" ")
+    .open()
+    .nl()
+    let instStart: InstId = irFnInstStart(fnId)
+    let instCount: i64 = irFnInstCount(fnId)
+    for id of instStart..(instStart + instCount) {
+        .str("  int64_t v")
+        .int(id)
+        .str(" = 0;\n")
+        if instOp(id) == OpAlloca {
+            mut size: i64 = (instImm(id) + 7) & (-8)
+            if size < 8 { size = 8 }
+            .str("  uint8_t al_")
+            .int(id)
+            .str("[")
+            .int(size)
+            .str("];\n")
+        }
+    }
+    let blockStart: BlockId = irFnBlockStart(fnId)
+    let blockEnd: BlockId = blockStart + irFnBlockCount(fnId)
+    for blk of blockStart..blockEnd {
+        .str("L")
+        .int(blk)
+        .str(":;\n")
+        mut id: InstId = blockHead(blk)
+        while id != 0 {
+            .emitInst(id)
+            id = instNext(id)
+        }
+    }
+    .str("  return 0;\n")
+    .close()
+    .nl()
+}
+
+// Transpile the entire IR module into a self-contained C99 source buffer.
+share fn emitC99Module() -> C99Output {
+    mut em: C99Emitter = c99EmitterNew()
+    em.emitRuntimeHeader()
+    em.emitDataTables()
+
+    for fnId of 0..irFnCount {
+        em.emitFnHeader(fnId)
+        em.str(";\n")
+    }
+    for fnId of 0..irFnCount {
+        em.emitFnBody(fnId)
+    }
+
+    em.str("int main(int argc, char **argv) ")
+    em.open()
+    em.nl()
+    for globIdx of 0..irGlobCount {
+        if get8(irGlobIsStrArr + globIdx) != 0 {
+            em.str("  crx_gl[")
+            em.int(globIdx)
+            em.str("] = (int64_t)(uintptr_t)(crx_ro + ")
+            em.int(get64(irGlobInitArr + globIdx * 8))
+            em.str(");\n")
+        }
+    }
+    if irEntryFn >= 0 {
+        let entryParams: i64 = irFnParamCount(irEntryFn)
+        em.str("  return (int)crx_fn_")
+        em.int(irEntryFn)
+        em.str("(")
+        if entryParams >= 1 { em.str("(int64_t)argc") }
+        if entryParams >= 2 { em.str(", (int64_t)(uintptr_t)argv") }
+        em.str(");\n")
+    } else {
+        em.str("  return 0;\n")
+    }
+    em.close()
+    em.nl()
+    return C99Output { data: em.buf, len: em.len }
+}

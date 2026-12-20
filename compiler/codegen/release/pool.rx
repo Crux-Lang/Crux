@@ -1,0 +1,89 @@
+summon ./fuse
+
+share struct RegMask {
+    bits: i64
+}
+
+// Record a callee-saved register so the prologue and epilogue save and restore it.
+share fn allocRecordCallee(reg: RegId) {
+    if reg != X64Rbx and reg != X64R12 and reg != X64R13 and reg != X64R14 and reg != X64R15 {
+        return
+    }
+    for idx of 0..relUsedCallee {
+        if get64(relCalleeRegs + idx * 8) == reg {
+            return
+        }
+    }
+    set64(relCalleeRegs + relUsedCallee * 8, reg)
+    relUsedCallee += 1
+}
+
+// Allocate one free GPR from the pinned-register mask, preferring caller-saved regs when safe.
+share fn allocTakeFreeGpr(mut pinned: RegMask, allowCaller: bool) -> RegId {
+    if allowCaller {
+        let pool: Ptr = mem_alloc(48)
+        mut count: i64 = 0
+        set64(pool + count * 8, X64R8)
+        count += 1
+        set64(pool + count * 8, X64R9)
+        count += 1
+        if not relFnHasDiv and not relFnHasICall {
+            set64(pool + count * 8, X64R10)
+            count += 1
+            set64(pool + count * 8, X64R11)
+            count += 1
+        }
+        if not relFnHasWipe {
+            set64(pool + count * 8, X64Rsi)
+            count += 1
+            set64(pool + count * 8, X64Rdi)
+            count += 1
+        }
+        for idx of 0..count {
+            let reg: RegId = get64(pool + idx * 8)
+            if (pinned.bits & (1 << reg)) == 0 {
+                pinned.bits |= (1 << reg)
+                return reg
+            }
+        }
+    }
+    for idx of 0..RelNumCallee {
+        let reg: RegId = relCalleeReg(idx)
+        if (pinned.bits & (1 << reg)) == 0 {
+            pinned.bits |= (1 << reg)
+            allocRecordCallee(reg)
+            return reg
+        }
+    }
+    return -1
+}
+
+share fn allocPreloadFConsts(blockStart: BlockId, blockEnd: BlockId, nextXmm: i64) -> i64 {
+    mut curXmm: i64 = nextXmm
+    for blk of blockStart..blockEnd {
+        if not blockIsLive(blk) {
+            continue
+        }
+        mut id: InstId = blockHead(blk)
+        while id != 0 {
+            if instOp(id) == OpFConst and curXmm <= 15 and relFConstCount < RelMaxFConst {
+                let bits: i64 = instImm(id)
+                mut seen: bool = false
+                for idx of 0..relFConstCount {
+                    if get64(relFConstBits + idx * 8) == bits {
+                        seen = true
+                        break
+                    }
+                }
+                if not seen {
+                    set64(relFConstBits + relFConstCount * 8, bits)
+                    set64(relFConstXmm + relFConstCount * 8, curXmm)
+                    relFConstCount += 1
+                    curXmm += 1
+                }
+            }
+            id = instNext(id)
+        }
+    }
+    return curXmm
+}

@@ -1,0 +1,497 @@
+// Interactive Crux expression evaluator and REPL.
+
+summon strbuf
+summon bootstrap/core/map
+
+// REPL evaluation status codes and value type tags.
+share const ReplOk:      i64 = 0
+share const ReplErr:     i64 = -1
+share const ReplQuit:    i64 = 1
+share const ReplTyI64:   i64 = 1
+share const ReplTyBool:  i64 = 2
+share const ReplMaxVars: i64 = 64
+
+struct ReplVar {
+    name:  Ptr,
+    val:   i64,
+    ty:    i64,
+    isMut: bool
+}
+
+share struct Repl {
+    varMap: Map,
+    vars:   [ReplVar; 64],
+    varCnt: i64,
+    src:    Ptr,
+    len:    ByteLen,
+    pos:    i64,
+    err:    i64,
+    errMsg: Ptr,
+    resTy:  i64
+}
+
+share fn replNew() -> Repl {
+    return Repl {
+        varMap: map_new(128),
+        vars:   [ReplVar { name: 0, val: 0, ty: ReplTyI64, isMut: false }; 64],
+        varCnt: 0,
+        src:    0,
+        len:    0,
+        pos:    0,
+        err:    0,
+        errMsg: 0,
+        resTy:  ReplTyI64
+    }
+}
+
+mut fn Repl.reset() {
+    .varMap = map_new(128)
+    .varCnt = 0
+}
+
+mut fn Repl.skipWs() {
+    while .pos < .len and (get8(.src + .pos) == ' ' or get8(.src + .pos) == '\t') {
+        .pos += 1
+    }
+}
+
+mut fn Repl.matchKw(kw: Ptr) -> bool {
+    .skipWs()
+    let n: ByteLen = str_len(kw)
+    if .pos + n > .len or not mem_eq(.src + .pos, kw, n) {
+        return false
+    }
+    if .pos + n < .len and chIsIdent(get8(.src + .pos + n)) {
+        return false
+    }
+    .pos += n
+    return true
+}
+
+mut fn Repl.setErr(msg: Ptr) {
+    if .err == 0 {
+        .err = ReplErr
+        .errMsg = msg
+    }
+}
+
+mut fn Repl.evalBuiltin(name: Ptr, a: i64, b: i64, argc: i64) -> i64 {
+    if str_eq(name, "abs") and argc == 1 {
+        return if a < 0 { -a } else { a }
+    }
+    if str_eq(name, "pow2") and argc == 1 {
+        return if a >= 0 and a < 63 { 1 << a } else { 0 }
+    }
+    if str_eq(name, "min") and argc == 2 {
+        return if a < b { a } else { b }
+    }
+    if str_eq(name, "max") and argc == 2 {
+        return if a > b { a } else { b }
+    }
+    .setErr("unknown builtin or arity mismatch")
+    return 0
+}
+
+mut fn Repl.parseNumber() -> i64 {
+    mut val: i64 = 0
+    let first: i64 = get8(.src + .pos)
+    if first == '0' and .pos + 1 < .len and (get8(.src + .pos + 1) == 'x' or get8(.src + .pos + 1) == 'X') {
+        .pos += 2
+        while .pos < .len {
+            let hc: i64 = get8(.src + .pos)
+            if hc == '_' {
+                .pos += 1
+                continue
+            }
+            let digit: i64 = chHexVal(hc)
+            if digit < 0 { break }
+            val = (val << 4) | digit
+            .pos += 1
+        }
+    } else {
+        while .pos < .len {
+            let dc: i64 = get8(.src + .pos)
+            if dc == '_' {
+                .pos += 1
+                continue
+            }
+            if not chIsDigit(dc) { break }
+            val = val * 10 + (dc - '0')
+            .pos += 1
+        }
+    }
+    let unitStart: i64 = .pos
+    while .pos < .len and chIsAlpha(get8(.src + .pos)) {
+        .pos += 1
+    }
+    let unitLen: i64 = .pos - unitStart
+    if unitLen > 0 {
+        if word_eq(.src, unitStart, unitLen, "KB") {
+            val = val * 1024
+        } else if word_eq(.src, unitStart, unitLen, "MB") {
+            val = val * 1048576
+        } else if word_eq(.src, unitStart, unitLen, "GB") {
+            val = val * 1073741824
+        } else if word_eq(.src, unitStart, unitLen, "ms") {
+            val = val * 1000000
+        } else if word_eq(.src, unitStart, unitLen, "s") {
+            val = val * 1000000000
+        } else if not (word_eq(.src, unitStart, unitLen, "B") or word_eq(.src, unitStart, unitLen, "ns")) {
+            .setErr("unknown unit suffix")
+        }
+    }
+    .resTy = ReplTyI64
+    return val
+}
+
+fn rpBoolVal(cond: bool) -> i64 {
+    return if cond { 1 } else { 0 }
+}
+
+mut fn Repl.parseIf() -> i64 {
+    let cond: i64 = .parseOr()
+    .skipWs()
+    if .pos < .len and get8(.src + .pos) == '{' { .pos += 1 }
+    let thenVal: i64 = .parseOr()
+    .skipWs()
+    if .pos < .len and get8(.src + .pos) == '}' { .pos += 1 }
+    if not .matchKw("else") {
+        .setErr("if expression requires else branch")
+        return 0
+    }
+    .skipWs()
+    if .pos < .len and get8(.src + .pos) == '{' { .pos += 1 }
+    let elseVal: i64 = .parseOr()
+    .skipWs()
+    if .pos < .len and get8(.src + .pos) == '}' { .pos += 1 }
+    return if cond != 0 { thenVal } else { elseVal }
+}
+
+mut fn Repl.parsePrimary() -> i64 {
+    .skipWs()
+    if .pos >= .len {
+        .setErr("unexpected end of expression")
+        return 0
+    }
+    let ch: i64 = get8(.src + .pos)
+    if ch == '(' {
+        .pos += 1
+        let val: i64 = .parseOr()
+        .skipWs()
+        if .pos < .len and get8(.src + .pos) == ')' {
+            .pos += 1
+        } else {
+            .setErr("missing closing ')'")
+        }
+        return val
+    }
+    if ch == '-' {
+        .pos += 1
+        let val: i64 = .parsePrimary()
+        .resTy = ReplTyI64
+        return -val
+    }
+    if ch == '~' {
+        .pos += 1
+        let val: i64 = .parsePrimary()
+        .resTy = ReplTyI64
+        return ~val
+    }
+    if .matchKw("not") {
+        let val: i64 = .parsePrimary()
+        .resTy = ReplTyBool
+        return rpBoolVal(val == 0)
+    }
+    if .matchKw("true") {
+        .resTy = ReplTyBool
+        return 1
+    }
+    if .matchKw("false") {
+        .resTy = ReplTyBool
+        return 0
+    }
+    if .matchKw("if") { return .parseIf() }
+    if chIsDigit(ch) { return .parseNumber() }
+    if chIsAlpha(ch) {
+        let start: i64 = .pos
+        while .pos < .len and chIsIdent(get8(.src + .pos)) { .pos += 1 }
+        let name: Ptr = sliceDupCstr(.src + start, .pos - start)
+        .skipWs()
+        if .pos < .len and get8(.src + .pos) == '(' {
+            .pos += 1
+            let a0: i64 = .parseOr()
+            mut a1: i64 = 0
+            mut argc: i64 = 1
+            .skipWs()
+            if .pos < .len and get8(.src + .pos) == ',' {
+                .pos += 1
+                a1 = .parseOr()
+                argc = 2
+            }
+            .skipWs()
+            if .pos < .len and get8(.src + .pos) == ')' { .pos += 1 }
+            .resTy = ReplTyI64
+            return .evalBuiltin(name, a0, a1, argc)
+        }
+        let idx: i64 = if .varMap != 0 { map_get(.varMap, name, -1) } else { -1 }
+        if idx < 0 {
+            .setErr("undefined identifier")
+            return 0
+        }
+        .resTy = .vars[idx].ty
+        return .vars[idx].val
+    }
+
+    .setErr("unexpected token in expression")
+    return 0
+}
+
+mut fn Repl.parseMul() -> i64 {
+    mut lhs: i64 = .parsePrimary()
+    while .err == 0 {
+        .skipWs()
+        if .pos >= .len { break }
+        let op: i64 = get8(.src + .pos)
+        if op == '*' or op == '/' or op == '%' {
+            .pos += 1
+            let rhs: i64 = .parsePrimary()
+            .resTy = ReplTyI64
+            if op == '*' {
+                lhs = lhs * rhs
+            } else if rhs == 0 {
+                .setErr("division by zero")
+                return 0
+            } else if op == '/' {
+                lhs = lhs / rhs
+            } else {
+                lhs = lhs % rhs
+            }
+        } else {
+            break
+        }
+    }
+    return lhs
+}
+
+mut fn Repl.parseAdd() -> i64 {
+    mut lhs: i64 = .parseMul()
+    while .err == 0 {
+        .skipWs()
+        if .pos >= .len { break }
+        let op: i64 = get8(.src + .pos)
+        if op == '+' or op == '-' {
+            .pos += 1
+            let rhs: i64 = .parseMul()
+            .resTy = ReplTyI64
+            lhs = if op == '+' { lhs + rhs } else { lhs - rhs }
+        } else {
+            break
+        }
+    }
+    return lhs
+}
+
+mut fn Repl.parseCmp() -> i64 {
+    let lhs: i64 = .parseAdd()
+    .skipWs()
+    if .pos + 1 < .len {
+        let c0: i64 = get8(.src + .pos)
+        let c1: i64 = get8(.src + .pos + 1)
+        if c1 == '=' and (c0 == '=' or c0 == '!' or c0 == '<' or c0 == '>') {
+            .pos += 2
+            let rhs: i64 = .parseAdd()
+            .resTy = ReplTyBool
+            if c0 == '=' { return rpBoolVal(lhs == rhs) }
+            if c0 == '!' { return rpBoolVal(lhs != rhs) }
+            if c0 == '<' { return rpBoolVal(lhs <= rhs) }
+            return rpBoolVal(lhs >= rhs)
+        }
+    }
+    if .pos < .len {
+        let c0: i64 = get8(.src + .pos)
+        if c0 == '<' or c0 == '>' {
+            .pos += 1
+            let rhs: i64 = .parseAdd()
+            .resTy = ReplTyBool
+            if c0 == '<' { return rpBoolVal(lhs < rhs) }
+            return rpBoolVal(lhs > rhs)
+        }
+    }
+    return lhs
+}
+
+mut fn Repl.parseAnd() -> i64 {
+    mut lhs: i64 = .parseCmp()
+    while .err == 0 and .matchKw("and") {
+        let rhs: i64 = .parseCmp()
+        .resTy = ReplTyBool
+        lhs = rpBoolVal(lhs != 0 and rhs != 0)
+    }
+    return lhs
+}
+
+mut fn Repl.parseOr() -> i64 {
+    mut lhs: i64 = .parseAnd()
+    while .err == 0 and .matchKw("or") {
+        let rhs: i64 = .parseAnd()
+        .resTy = ReplTyBool
+        lhs = rpBoolVal(lhs != 0 or rhs != 0)
+    }
+    return lhs
+}
+
+mut fn Repl.varSet(name: Ptr, val: i64, ty: i64, isMut: bool, isDecl: bool) {
+    let idx: i64 = map_get(.varMap, name, -1)
+    if idx >= 0 {
+        if not isDecl and not .vars[idx].isMut {
+            .setErr("cannot reassign immutable let binding")
+            return
+        }
+        .vars[idx].val = val
+        .vars[idx].ty = ty
+        if isDecl { .vars[idx].isMut = isMut }
+        return
+    }
+    if not isDecl {
+        .setErr("undefined variable")
+        return
+    }
+    if .varCnt >= ReplMaxVars {
+        .setErr("session variable table full")
+        return
+    }
+    let slot: i64 = .varCnt
+    .varCnt += 1
+    let dup: Ptr = sliceDupCstr(name, str_len(name))
+    .vars[slot] = ReplVar { name: dup, val: val, ty: ty, isMut: isMut }
+    map_set(.varMap, dup, slot)
+}
+
+fn rpEmitVal(outSb: Ptr, val: i64, ty: i64) {
+    if ty == ReplTyBool {
+        sbPushCstr(outSb, if val != 0 { "true\n" } else { "false\n" })
+    } else {
+        sbPushInt(outSb, val)
+        sbPushByte(outSb, '\n')
+    }
+}
+
+mut fn Repl.handleCmd(outSb: Ptr) -> i64 {
+    if .matchKw(":quit") or .matchKw(":exit") { return ReplQuit }
+    if .matchKw(":reset") {
+        .reset()
+        sbPushCstr(outSb, "session reset\n")
+        return ReplOk
+    }
+    if .matchKw(":help") {
+        sbPushCstr(
+            outSb, "commands: :help :vars :reset :quit | let/mut bindings, arithmetic, units, abs/min/max/pow2\n"
+        )
+        return ReplOk
+    }
+    if .matchKw(":vars") {
+        for i of 0..(.varCnt) {
+            sbPushCstr(outSb, if .vars[i].isMut { "mut " } else { "let " })
+            sbPushCstr(outSb, .vars[i].name)
+            sbPushCstr(outSb, " = ")
+            rpEmitVal(outSb, .vars[i].val, .vars[i].ty)
+        }
+        return ReplOk
+    }
+    sbPushCstr(outSb, "error: unknown repl command\n")
+    return ReplErr
+}
+
+share mut fn Repl.evalLine(line: Ptr, len: ByteLen, outSb: Ptr) -> i64 {
+    .src = line
+    .len = len
+    .pos = 0
+    .err = 0
+    .errMsg = 0
+    .resTy = ReplTyI64
+    .skipWs()
+    if .pos >= .len { return ReplOk }
+    if get8(.src + .pos) == ':' { return .handleCmd(outSb) }
+
+    let isLet: bool = .matchKw("let")
+    let isMut: bool = if not isLet { .matchKw("mut") } else { false }
+    if isLet or isMut {
+        .skipWs()
+        let nameStart: i64 = .pos
+        while .pos < .len and chIsIdent(get8(.src + .pos)) { .pos += 1 }
+        if .pos == nameStart {
+            sbPushCstr(outSb, "error: expected binding name\n")
+            return ReplErr
+        }
+        let name: Ptr = sliceDupCstr(.src + nameStart, .pos - nameStart)
+        .skipWs()
+        if .pos < .len and get8(.src + .pos) == ':' {
+            .pos += 1
+            while .pos < .len and get8(.src + .pos) != '=' { .pos += 1 }
+        }
+        if .pos >= .len or get8(.src + .pos) != '=' {
+            sbPushCstr(outSb, "error: expected '='\n")
+            return ReplErr
+        }
+        .pos += 1
+        let val: i64 = .parseOr()
+        if .err != 0 {
+            sbPushCstr(outSb, "error: ")
+            sbPushCstr(outSb, .errMsg)
+            sbPushByte(outSb, '\n')
+            return ReplErr
+        }
+        .varSet(name, val, .resTy, isMut, true)
+        sbPushCstr(outSb, name)
+        sbPushCstr(outSb, " = ")
+        rpEmitVal(outSb, val, .resTy)
+        return ReplOk
+    }
+
+    let savedPos: i64 = .pos
+    if chIsAlpha(get8(.src + .pos)) {
+        let nameStart: i64 = .pos
+        while .pos < .len and chIsIdent(get8(.src + .pos)) { .pos += 1 }
+        let nameEnd: i64 = .pos
+        .skipWs()
+        if .pos < .len and get8(.src + .pos) == '=' and not (.pos + 1 < .len and get8(.src + .pos + 1) == '=') {
+            let name: Ptr = sliceDupCstr(.src + nameStart, nameEnd - nameStart)
+            .pos += 1
+            let val: i64 = .parseOr()
+            if .err == 0 {
+                .varSet(name, val, .resTy, true, false)
+            }
+            if .err != 0 {
+                sbPushCstr(outSb, "error: ")
+                sbPushCstr(outSb, .errMsg)
+                sbPushByte(outSb, '\n')
+                return ReplErr
+            }
+            sbPushCstr(outSb, name)
+            sbPushCstr(outSb, " = ")
+            rpEmitVal(outSb, val, .resTy)
+            return ReplOk
+        }
+    }
+    .pos = savedPos
+
+    let val: i64 = .parseOr()
+    if .err != 0 {
+        sbPushCstr(outSb, "error: ")
+        sbPushCstr(outSb, .errMsg)
+        sbPushByte(outSb, '\n')
+        return ReplErr
+    }
+    rpEmitVal(outSb, val, .resTy)
+    return ReplOk
+}
+
+share fn replWrapSnippet(snippet: Ptr, snippetLen: ByteLen, outSb: Ptr) {
+    sbPushCstr(outSb, "summon bootstrap.core.bytes\n\nfn main() -> ExitCode ")
+    sbPushLbrace(outSb)
+    sbPushCstr(outSb, "\n    extent_init(16777216)\n    ")
+    sbPushBytes(outSb, snippet, snippetLen)
+    sbPushCstr(outSb, "\n    return 0\n")
+    sbPushRbrace(outSb)
+    sbPushByte(outSb, '\n')
+}

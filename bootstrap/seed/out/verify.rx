@@ -1,0 +1,79 @@
+summon verify/w128/elf
+summon verify/eia/seal
+
+// Verify PE32 / PE32+ headers, W^X flags, .pdata, and UEIA seal
+fn verifyPeContainer(img: i64, size: i64) -> i64 {
+    let pe: i64 = get32(img + 0x3C)
+    if pe <= 0 or pe + 248 > size { return EIA_ERR_BAD_FORMAT }
+    if get8(img + pe) != 'P' or get8(img + pe + 1) != 'E' or get8(img + pe + 2) != 0 or get8(img + pe + 3) != 0 {
+        return EIA_ERR_BAD_FORMAT
+    }
+    let mach: i64 = get16(img + pe + 4)
+    let magic: i64 = get16(img + pe + 24)
+    let isPe64: bool = (mach == 0x8664 or mach == 0xAA64) and magic == 0x20B
+    let isPe32: bool = mach == 0x014C and magic == 0x10B
+    if not isPe64 and not isPe32 { return EIA_ERR_BAD_FORMAT }
+    if isPe64 and pe + 264 > size { return EIA_ERR_BAD_FORMAT }
+
+    let nsec: i64 = get16(img + pe + 6)
+    let optSize: i64 = get16(img + pe + 20)
+    let secOff: i64 = pe + 24 + optSize
+    if nsec <= 0 or secOff + nsec * 40 > size { return EIA_ERR_BAD_FORMAT }
+
+    mut hasPdata: bool = false
+    for i of 0..nsec {
+        let sec: i64 = img + secOff + i * 40
+        let flags: i64 = get32(sec + 36)
+        if (flags & 0xA0000000) == 0xA0000000 { return EIA_ERR_WX }
+        if mem_eq(sec, ".pdata", 6) and get8(sec + 6) == 0 { hasPdata = true }
+    }
+    if isPe64 and not hasPdata { return EIA_ERR_BAD_FORMAT }
+    return eiaVerifyContainer(img, size)
+}
+
+// Verify Mach-O 64 segments, 16 KiB alignment, codesig, and UEIA seal
+fn verifyMachoContainer(img: i64, size: i64) -> i64 {
+    if size < 64 { return EIA_ERR_BAD_FORMAT }
+    if get32(img + 4) != 0x0100000C { return EIA_ERR_BAD_FORMAT }
+    let ncmds: i64 = get32(img + 16)
+    mut pos: i64 = 32
+    mut hasFix: bool = false
+    mut hasCs: bool = false
+
+    for i of 0..ncmds {
+        if pos + 8 > size { return EIA_ERR_BAD_FORMAT }
+        let cmd: i64 = get32(img + pos)
+        let csize: i64 = get32(img + pos + 4)
+        if csize < 8 or pos + csize > size { return EIA_ERR_BAD_FORMAT }
+        if cmd == 0x19 and csize >= 72 {
+            let maxProt: i64 = get32(img + pos + 56)
+            let initProt: i64 = get32(img + pos + 60)
+            if (maxProt & 6) == 6 or (initProt & 6) == 6 { return EIA_ERR_WX }
+            if (get64(img + pos + 24) & 16383) != 0 { return EIA_ERR_BAD_FORMAT }
+        } else if cmd == 0x80000034 {
+            hasFix = true
+        } else if cmd == 0x1D {
+            hasCs = true
+        }
+        pos += csize
+    }
+    if not hasFix or not hasCs { return EIA_ERR_BAD_FORMAT }
+    if not machoVerifyCodesig(img, size) { return EIA_ERR_SEAL }
+    return eiaVerifyContainer(img, size)
+}
+
+// Verify emitted binary container by magic header
+share fn verifyBinary(img: i64, size: i64) -> i64 {
+    if size < 8 { return EIA_ERR_BAD_FORMAT }
+    if get8(img) == 0x7F and get8(img + 1) == 'E' and get8(img + 2) == 'L' and get8(img + 3) == 'F' {
+        if w128VerifyElfBuf(img, size) != W128_OK { return EIA_ERR_WX }
+        return eiaVerifyContainer(img, size)
+    }
+    if get8(img) == 'M' and get8(img + 1) == 'Z' and size >= 0x100 {
+        return verifyPeContainer(img, size)
+    }
+    if get32(img) == 0xFEEDFACF {
+        return verifyMachoContainer(img, size)
+    }
+    return eiaVerifyContainer(img, size)
+}

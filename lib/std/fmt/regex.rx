@@ -1,0 +1,268 @@
+// Linear-time Thompson NFA regular expression compiler and matcher.
+//
+// Uses explicit NFA state simulation (`O(patLen * textLen)` worst-case) rather than
+// backtracking, so crafted patterns cannot trigger ReDoS stalls.
+
+summon bootstrap/core/bytes
+
+const RxInitCap: i64 = 128
+
+// Bytecode instruction opcodes.
+const RxOpChar:  i64 = 1
+const RxOpAny:   i64 = 2
+const RxOpRange: i64 = 3
+const RxOpClass: i64 = 4
+const RxOpSplit: i64 = 5
+const RxOpJmp:   i64 = 6
+const RxOpBol:   i64 = 7
+const RxOpEol:   i64 = 8
+const RxOpMatch: i64 = 9
+
+share struct Regex {
+    ops:   Ptr,
+    arg0:  Ptr,
+    arg1:  Ptr,
+    count: i64,
+    cap:   i64
+}
+
+struct RxStateList {
+    states: Ptr,
+    seen:   Ptr,
+    count:  i64
+}
+
+mut fn Regex.ensureCap(needed: i64) {
+    if needed < .cap {
+        return
+    }
+    mut nextCap: i64 = if .cap > 0 { .cap } else { RxInitCap }
+    while nextCap <= needed {
+        nextCap *= 2
+    }
+    let nextOps: Ptr = mem_alloc(nextCap)
+    let nextA0: Ptr  = mem_alloc(nextCap * 8)
+    let nextA1: Ptr  = mem_alloc(nextCap * 8)
+    if .count > 0 {
+        mem_copy(nextOps, .ops, .count)
+        mem_copy(nextA0, .arg0, .count * 8)
+        mem_copy(nextA1, .arg1, .count * 8)
+    }
+    .ops = nextOps
+    .arg0 = nextA0
+    .arg1 = nextA1
+    .cap = nextCap
+}
+
+mut fn Regex.emit(op: i64, a0: i64, a1: i64) -> i64 {
+    .ensureCap(.count)
+    let idx: i64 = .count
+    set8(.ops + idx, op)
+    set64(.arg0 + idx * 8, a0)
+    set64(.arg1 + idx * 8, a1)
+    .count = idx + 1
+    return idx
+}
+
+mut fn Regex.setA0(idx: i64, val: i64) {
+    set64(.arg0 + idx * 8, val)
+}
+
+mut fn Regex.setA1(idx: i64, val: i64) {
+    set64(.arg1 + idx * 8, val)
+}
+
+mut fn Regex.compileBranch(pat: Ptr, start: i64, end: i64) -> bool {
+    mut pos: i64 = start
+    while pos < end {
+        let atomStart: i64 = .count
+        let ch: i64 = get8(pat + pos)
+        if ch == '^' {
+            .emit(RxOpBol, 0, 0)
+            pos += 1
+            continue
+        }
+        if ch == '$' {
+            .emit(RxOpEol, 0, 0)
+            pos += 1
+            continue
+        }
+        if ch == '.' {
+            .emit(RxOpAny, 0, 0)
+            pos += 1
+        } else if ch == '\\' and pos + 1 < end {
+            let esc: i64 = get8(pat + pos + 1)
+            if esc == 'd' {
+                .emit(RxOpClass, 1, 0)
+            } else if esc == 'w' {
+                .emit(RxOpClass, 2, 0)
+            } else if esc == 's' {
+                .emit(RxOpClass, 3, 0)
+            } else {
+                .emit(RxOpChar, esc, 0)
+            }
+            pos += 2
+        } else if ch == '[' and pos + 4 < end and get8(pat + pos + 2) == '-' and get8(pat + pos + 4) == ']' {
+            .emit(RxOpRange, get8(pat + pos + 1), get8(pat + pos + 3))
+            pos += 5
+        } else {
+            .emit(RxOpChar, ch, 0)
+            pos += 1
+        }
+
+        if pos < end {
+            let quant: i64 = get8(pat + pos)
+            if quant == '*' or quant == '+' or quant == '?' {
+                let opA: i64 = get8(.ops + atomStart)
+                let a0A: i64 = get64(.arg0 + atomStart * 8)
+                let a1A: i64 = get64(.arg1 + atomStart * 8)
+                if quant == '*' {
+                    set8(.ops + atomStart, RxOpSplit)
+                    .setA0(atomStart, atomStart + 1)
+                    .setA1(atomStart, atomStart + 3)
+                    .emit(opA, a0A, a1A)
+                    .emit(RxOpJmp, atomStart, 0)
+                } else if quant == '+' {
+                    .emit(RxOpSplit, atomStart, atomStart + 2)
+                } else {
+                    set8(.ops + atomStart, RxOpSplit)
+                    .setA0(atomStart, atomStart + 1)
+                    .setA1(atomStart, atomStart + 2)
+                    .emit(opA, a0A, a1A)
+                }
+                pos += 1
+            }
+        }
+    }
+    return true
+}
+
+share fn regexCompile(pat: Ptr) -> Regex {
+    mut re: Regex = Regex {
+        ops:   mem_alloc(RxInitCap),
+        arg0:  mem_alloc(RxInitCap * 8),
+        arg1:  mem_alloc(RxInitCap * 8),
+        count: 0,
+        cap:   RxInitCap
+    }
+
+    let patLen: ByteLen = str_len(pat)
+    mut pipePos: i64 = -1
+    for i of 0..patLen {
+        if get8(pat + i) == '|' {
+            pipePos = i
+            break
+        }
+    }
+
+    if pipePos >= 0 {
+        let splitIdx: i64 = re.emit(RxOpSplit, 1, 0)
+        re.compileBranch(pat, 0, pipePos)
+        let jmpEnd: i64 = re.emit(RxOpJmp, 0, 0)
+        re.setA1(splitIdx, re.count)
+        re.compileBranch(pat, pipePos + 1, patLen)
+        let matchIdx: i64 = re.emit(RxOpMatch, 0, 0)
+        re.setA0(jmpEnd, matchIdx)
+    } else {
+        re.compileBranch(pat, 0, patLen)
+        re.emit(RxOpMatch, 0, 0)
+    }
+    return re
+}
+
+fn rxAddState(re: Regex, pc: i64, pos: i64, textLen: i64, mut st: RxStateList) {
+    if pc < 0 or pc >= re.count or get8(st.seen + pc) != 0 {
+        return
+    }
+    set8(st.seen + pc, 1)
+    let op: i64 = get8(re.ops + pc)
+    let a0: i64 = get64(re.arg0 + pc * 8)
+    let a1: i64 = get64(re.arg1 + pc * 8)
+    if op == RxOpJmp {
+        rxAddState(re, a0, pos, textLen, st)
+        return
+    }
+    if op == RxOpSplit {
+        rxAddState(re, a0, pos, textLen, st)
+        rxAddState(re, a1, pos, textLen, st)
+        return
+    }
+    if op == RxOpBol {
+        if pos == 0 {
+            rxAddState(re, pc + 1, pos, textLen, st)
+            return
+        }
+        return
+    }
+    if op == RxOpEol {
+        if pos == textLen {
+            rxAddState(re, pc + 1, pos, textLen, st)
+            return
+        }
+        return
+    }
+    set64(st.states + st.count * 8, pc)
+    st.count += 1
+}
+
+fn rxClassMatch(cls: i64, ch: i64) -> bool {
+    if cls == 1 {
+        return ch >= '0' and ch <= '9'
+    }
+    if cls == 2 {
+        let lower: bool = ch >= 'a' and ch <= 'z'
+        let upper: bool = ch >= 'A' and ch <= 'Z'
+        let digit: bool = ch >= '0' and ch <= '9'
+        return lower or upper or digit or ch == '_'
+    }
+    return ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r'
+}
+
+share fn regexIsMatch(re: Regex, text: Ptr, textLen: ByteLen) -> bool {
+    let nInsts: i64 = re.count
+    if nInsts <= 0 {
+        return false
+    }
+    let seen: Ptr = mem_alloc(nInsts)
+    mut cur: RxStateList = RxStateList { states: mem_alloc(nInsts * 8), seen: seen, count: 0 }
+    mut nxt: RxStateList = RxStateList { states: mem_alloc(nInsts * 8), seen: seen, count: 0 }
+
+    for startPos of 0..(textLen + 1) {
+        mem_zero(seen, nInsts)
+        cur.count = 0
+        rxAddState(re, 0, startPos, textLen, cur)
+
+        mut pos: i64 = startPos
+        while true {
+            for i of 0..cur.count {
+                let pc: i64 = get64(cur.states + i * 8)
+                if get8(re.ops + pc) == RxOpMatch {
+                    return true
+                }
+            }
+            if pos >= textLen or cur.count == 0 {
+                break
+            }
+            let ch: i64 = get8(text + pos)
+            mem_zero(seen, nInsts)
+            nxt.count = 0
+            for i of 0..cur.count {
+                let pc: i64 = get64(cur.states + i * 8)
+                let op: i64 = get8(re.ops + pc)
+                let a0: i64 = get64(re.arg0 + pc * 8)
+                let a1: i64 = get64(re.arg1 + pc * 8)
+                let matched: bool = (op == RxOpChar and ch == a0) or
+                    (op == RxOpAny and ch != '\n') or
+                    (op == RxOpRange and ch >= a0 and ch <= a1) or
+                    (op == RxOpClass and rxClassMatch(a0, ch))
+                if matched {
+                    rxAddState(re, pc + 1, pos + 1, textLen, nxt)
+                }
+            }
+            mem_copy(cur.states, nxt.states, nxt.count * 8)
+            cur.count = nxt.count
+            pos += 1
+        }
+    }
+    return false
+}

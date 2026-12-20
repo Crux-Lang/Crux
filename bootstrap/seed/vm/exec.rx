@@ -1,0 +1,202 @@
+summon ./mem
+
+// Execute compiled VM bytecode until Halt, exit syscall, or trap
+fn vmExecLoop() -> i64 {
+    let stk: Ptr = mem_alloc(VmStackCap * 128)
+    let frIp: Ptr = mem_alloc(1024 * 8)
+    let frBp: Ptr = mem_alloc(1024 * 8)
+    let tmp1: Ptr = mem_alloc(128)
+    let tmp2: Ptr = mem_alloc(128)
+    let tmp3: Ptr = mem_alloc(128)
+    let tmp4: Ptr = mem_alloc(128)
+    let pbuf: Ptr = mem_alloc(384)
+    let args: Ptr = mem_alloc(64)
+
+    mut sp: i64 = 0
+    mut fp: i64 = 0
+    mut bp: i64 = 0
+    mut ip: i64 = 0
+    mut fuel: i64 = 0
+
+    while true {
+        fuel += 1
+        if fuel > VmMaxFuel { return 71 }
+        if ip < 0 or ip >= vmCodeLen { return 73 }
+        let ins: Ptr = vmCode + ip * 24
+        let op: i64 = get64(ins + 0)
+        let imm: i64 = get64(ins + 8)
+        let hi: i64 = get64(ins + 16)
+        ip += 1
+
+        if op == VmOp.Halt {
+            if sp > 0 { return get64(stk + (sp - 1) * 128) & 255 }
+            return 0
+        }
+        if op == VmOp.Push {
+            if sp < 0 or sp >= VmStackCap { return 72 }
+            vmSetInt(stk + sp * 128, imm, hi)
+            sp += 1
+            continue
+        }
+        if op == VmOp.PushBig {
+            if sp < 0 or sp >= VmStackCap { return 72 }
+            mem_copy(stk + sp * 128, imm, 128)
+            sp += 1
+            continue
+        }
+        if op == VmOp.Pop {
+            if sp < 1 { return 72 }
+            sp -= 1
+            continue
+        }
+        if op == VmOp.Load {
+            let ls: i64 = bp + imm
+            if sp < 0 or sp >= VmStackCap or ls < 0 or ls >= VmStackCap { return 72 }
+            mem_copy(stk + sp * 128, stk + ls * 128, 128)
+            sp += 1
+            continue
+        }
+        if op == VmOp.Store {
+            let ls: i64 = bp + imm
+            if sp < 1 or ls < 0 or ls >= VmStackCap { return 72 }
+            sp -= 1
+            mem_copy(stk + ls * 128, stk + sp * 128, 128)
+            continue
+        }
+        if op == VmOp.GLoad {
+            if sp < 0 or sp >= VmStackCap or imm < 0 or imm >= VmGlobCap { return 72 }
+            mem_copy(stk + sp * 128, vmGlobVals + imm * 128, 128)
+            sp += 1
+            continue
+        }
+        if op == VmOp.GStore {
+            if sp < 1 or imm < 0 or imm >= VmGlobCap { return 72 }
+            sp -= 1
+            mem_copy(vmGlobVals + imm * 128, stk + sp * 128, 128)
+            continue
+        }
+        if op == VmOp.Norm {
+            if sp < 1 { return 72 }
+            normU1024(stk + (sp - 1) * 128, imm)
+            continue
+        }
+        if op == VmOp.Neg {
+            if sp < 1 { return 72 }
+            let top: Ptr = stk + (sp - 1) * 128
+            limbsNeg(top)
+            normU1024(top, imm)
+            continue
+        }
+        if op == VmOp.Not {
+            if sp < 1 { return 72 }
+            let top: Ptr = stk + (sp - 1) * 128
+            vmSetInt(top, if vmIsZero1024(top) { 1 } else { 0 }, 0)
+            continue
+        }
+        if op == VmOp.CtSelect {
+            if sp < 3 { return 72 }
+            let cond: Ptr = stk + (sp - 1) * 128
+            let alt: Ptr = stk + (sp - 2) * 128
+            let yes: Ptr = stk + (sp - 3) * 128
+            if vmIsZero1024(cond) { mem_copy(yes, alt, 128) }
+            sp -= 2
+            continue
+        }
+        if op == VmOp.Jmp {
+            if imm < 0 or imm >= vmCodeLen { return 73 }
+            ip = imm
+            continue
+        }
+        if op == VmOp.Jz {
+            if sp < 1 { return 72 }
+            sp -= 1
+            if vmIsZero1024(stk + sp * 128) {
+                if imm < 0 or imm >= vmCodeLen { return 73 }
+                ip = imm
+            }
+            continue
+        }
+        if op == VmOp.Jnz {
+            if sp < 1 { return 72 }
+            sp -= 1
+            if not vmIsZero1024(stk + sp * 128) {
+                if imm < 0 or imm >= vmCodeLen { return 73 }
+                ip = imm
+            }
+            continue
+        }
+        if op == VmOp.Call {
+            let tgt: i64 = imm >> 16
+            let argc: i64 = imm & 65535
+            if fp >= 1024 or sp < argc or tgt < 0 or tgt >= vmCodeLen { return 72 }
+            set64(frIp + fp * 8, ip)
+            set64(frBp + fp * 8, bp)
+            fp += 1
+            bp = sp - argc
+            let nloc: i64 = if hi < argc { argc } else { hi }
+            sp = bp + nloc + 2
+            if sp >= 8100 { return 72 }
+            ip = tgt
+            continue
+        }
+        if op == VmOp.Ret {
+            if sp < 1 { return 72 }
+            sp -= 1
+            mem_copy(tmp1, stk + sp * 128, 128)
+            if fp == 0 { return get64(tmp1) & 255 }
+            fp -= 1
+            sp = bp
+            bp = get64(frBp + fp * 8)
+            ip = get64(frIp + fp * 8)
+            if sp < 0 or sp >= VmStackCap { return 72 }
+            mem_copy(stk + sp * 128, tmp1, 128)
+            sp += 1
+            continue
+        }
+
+        vmSpCur = sp
+        let mrc: i64 = vmExecMemIo(op, imm, stk, pbuf, args, tmp1, tmp2, tmp3, tmp4)
+        if mrc == 0 {
+            sp = vmSpCur
+            continue
+        }
+        if mrc == -2 { return vmExitCode }
+        if mrc > 0 { return mrc }
+
+        if sp < 2 { return 72 }
+        sp -= 1
+        let trap: i64 = vmExecBinOp(op, imm, stk + (sp - 1) * 128, stk + sp * 128, tmp1, tmp2, tmp3, tmp4)
+        if trap != 0 { return trap }
+    }
+    return 0
+}
+
+// Lex, parse, compile, and run source file in active extent
+fn runOracleInner(path: Ptr) -> i64 {
+    lexInit(131072)
+    let lrc: i64 = loadFileTree(path)
+    if lrc != 0 { return lrc }
+    if lexFinish() != 0 { return lexErr }
+
+    parseInit(65536)
+    let prog: AstNode = parseProgram()
+    if parseErr != 0 { return parseErr }
+
+    let crc: i64 = vmCompileProgram(prog)
+    if crc != 0 { return crc }
+    return vmExecLoop()
+}
+
+share fn runOracleFile(path: Ptr) -> i64 {
+    mut rc: i64 = 70
+    with extent work(cap: 25165824) {
+        let prev: Extent = extent_push_active(work)
+        after {
+            detachDiags()
+            extent_pop_active(prev)
+        }
+        resetDiags()
+        rc = runOracleInner(path)
+    }
+    return rc
+}

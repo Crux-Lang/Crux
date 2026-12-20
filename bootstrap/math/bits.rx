@@ -1,0 +1,189 @@
+summon core/bytes
+
+// 64-bit signed limits
+share const SignBit64: i64 = -9223372036854775807 - 1
+share const MaxInt64: i64  = 9223372036854775807
+
+// Galois range record offsets
+share const RangeLo: i64    = 0
+share const RangeHi: i64    = 8
+share const RangeZero: i64  = 16
+share const RangeOne: i64   = 24
+share const RangeBytes: i64 = 32
+
+share fn clz64(val: i64) -> i64 {
+    if val == 0 { return 64 }
+    mut x: i64 = val
+    mut count: i64 = 0
+    if (x & -4294967296) == 0         { count += 32 x = x << 32 }
+    if (x & -281474976710656) == 0    { count += 16 x = x << 16 }
+    if (x & -72057594037927936) == 0  { count += 8  x = x << 8 }
+    if (x & -1152921504606846976) == 0 { count += 4 x = x << 4 }
+    if (x & -4611686018427387904) == 0 { count += 2 x = x << 2 }
+    if (x & SignBit64) == 0           { count += 1 }
+    return count
+}
+
+share fn ctz64(val: i64) -> i64 {
+    if val == 0 { return 64 }
+    mut x: i64 = val
+    mut count: i64 = 0
+    if (x & 0xFFFFFFFF) == 0 { count += 32 x = ushr64(x, 32) }
+    if (x & 0xFFFF) == 0     { count += 16 x = ushr64(x, 16) }
+    if (x & 0xFF) == 0       { count += 8  x = ushr64(x, 8) }
+    if (x & 0xF) == 0        { count += 4  x = ushr64(x, 4) }
+    if (x & 0x3) == 0        { count += 2  x = ushr64(x, 2) }
+    if (x & 1) == 0          { count += 1 }
+    return count
+}
+
+share fn popcnt64(val: i64) -> i64 {
+    mut x: i64 = val
+    x = x - (ushr64(x, 1) & 0x5555555555555555)
+    x = (x & 0x3333333333333333) + (ushr64(x, 2) & 0x3333333333333333)
+    x = (x + ushr64(x, 4)) & 0x0F0F0F0F0F0F0F0F
+    return ushr64(x * 0x0101010101010101, 56) & 127
+}
+
+fn lowBitMask(bits: i64) -> i64 {
+    if bits <= 0 { return 0 }
+    if bits >= 64 { return -1 }
+    return (1 << bits) - 1
+}
+
+// Tighten known-zero and known-one masks from common prefix
+fn refineKnown(lo: i64, hi: i64, zeros: i64, ones: i64, out: Ptr) -> i64 {
+    let diff: i64 = lo ^ hi
+    mut prefix: i64 = -1
+    if diff != 0 {
+        prefix = ~lowBitMask(64 - clz64(diff))
+    }
+    set64(out + 0, zeros | ((~lo) & prefix))
+    set64(out + 8, ones | (lo & prefix))
+    return 0
+}
+
+// Snap unsigned lower bound up to match known bits
+fn snapLowBound(lo: i64, zeros: i64, ones: i64, out: Ptr) -> bool {
+    let bad: i64 = (lo & zeros) | ((~lo) & ones)
+    if bad == 0 {
+        set64(out, lo)
+        return true
+    }
+    let bit: i64 = 63 - clz64(bad)
+    let one: i64 = 1 << bit
+    let low: i64 = lowBitMask(bit)
+    if (ones & one) != 0 {
+        set64(out, (lo & (~low)) | one | (ones & low))
+        return true
+    }
+    if bit >= 63 { return false }
+    let free: i64 = (~(lo | zeros | ones)) & ((-1) << (bit + 1))
+    if free == 0 { return false }
+    let carry: i64 = ctz64(free)
+    let tail: i64 = lowBitMask(carry)
+    set64(out, (lo & (~tail)) | (1 << carry) | (ones & tail))
+    return true
+}
+
+// Snap unsigned upper bound down to match known bits
+fn snapHighBound(hi: i64, zeros: i64, ones: i64, out: Ptr) -> bool {
+    let bad: i64 = (hi & zeros) | ((~hi) & ones)
+    if bad == 0 {
+        set64(out, hi)
+        return true
+    }
+    let bit: i64 = 63 - clz64(bad)
+    let one: i64 = 1 << bit
+    let low: i64 = lowBitMask(bit)
+    if (zeros & one) != 0 {
+        set64(out, (hi & (~(low | one))) | ((~zeros) & low))
+        return true
+    }
+    if bit >= 63 { return false }
+    let free: i64 = (hi & (~(zeros | ones))) & ((-1) << (bit + 1))
+    if free == 0 { return false }
+    let borrow: i64 = ctz64(free)
+    let tail: i64 = lowBitMask(borrow)
+    set64(out, (hi & (~(tail | (1 << borrow)))) | ((~zeros) & tail))
+    return true
+}
+
+// Toggle sign bit between signed and unsigned order
+fn flipSignDomain(state: Ptr) -> i64 {
+    let keep: i64 = ~SignBit64
+    let lo: i64 = get64(state + RangeLo)
+    let hi: i64 = get64(state + RangeHi)
+    let zeros: i64 = get64(state + RangeZero)
+    let ones: i64 = get64(state + RangeOne)
+    set64(state + RangeLo, lo ^ SignBit64)
+    set64(state + RangeHi, hi ^ SignBit64)
+    set64(state + RangeZero, (zeros & keep) | (ones & SignBit64))
+    set64(state + RangeOne, (ones & keep) | (zeros & SignBit64))
+    return 0
+}
+
+share fn closeUnsigned(state: Ptr) -> bool {
+    mut lo: i64 = get64(state + RangeLo)
+    mut hi: i64 = get64(state + RangeHi)
+    mut zeros: i64 = get64(state + RangeZero)
+    mut ones: i64 = get64(state + RangeOne)
+    if ult64(hi, lo) or (zeros & ones) != 0 { return false }
+
+    let tmp: Ptr = mem_alloc(16)
+    refineKnown(lo, hi, zeros, ones, tmp)
+    zeros = get64(tmp + 0)
+    ones = get64(tmp + 8)
+    if (zeros & ones) != 0 { return false }
+
+    if not snapLowBound(lo, zeros, ones, tmp) { return false }
+    lo = get64(tmp)
+    if not snapHighBound(hi, zeros, ones, tmp) { return false }
+    hi = get64(tmp)
+    if ult64(hi, lo) { return false }
+
+    refineKnown(lo, hi, zeros, ones, tmp)
+    zeros = get64(tmp + 0)
+    ones = get64(tmp + 8)
+    if (zeros & ones) != 0 { return false }
+
+    set64(state + RangeLo, lo)
+    set64(state + RangeHi, hi)
+    set64(state + RangeZero, zeros)
+    set64(state + RangeOne, ones)
+    return true
+}
+
+share fn closeSigned(state: Ptr) -> bool {
+    let lo: i64 = get64(state + RangeLo)
+    let hi: i64 = get64(state + RangeHi)
+    let zeros: i64 = get64(state + RangeZero)
+    let ones: i64 = get64(state + RangeOne)
+    if lo > hi or (zeros & ones) != 0 { return false }
+
+    flipSignDomain(state)
+    if not closeUnsigned(state) { return false }
+    flipSignDomain(state)
+    return true
+}
+
+share fn isSingleton(state: Ptr) -> bool {
+    let lo: i64 = get64(state + RangeLo)
+    let hi: i64 = get64(state + RangeHi)
+    let known: i64 = get64(state + RangeZero) | get64(state + RangeOne)
+    return lo == hi or known == -1
+}
+
+share fn isNonZero(state: Ptr) -> bool {
+    return get64(state + RangeLo) > 0 or
+           get64(state + RangeHi) < 0 or
+           get64(state + RangeOne) != 0
+}
+
+share fn isNonNeg(state: Ptr) -> bool {
+    return get64(state + RangeLo) >= 0 or (get64(state + RangeZero) & SignBit64) != 0
+}
+
+share fn inBounds(idx: Ptr, len: Ptr) -> bool {
+    return isNonNeg(idx) and get64(idx + RangeHi) < get64(len + RangeLo)
+}

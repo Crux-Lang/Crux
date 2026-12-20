@@ -1,0 +1,81 @@
+name: Crux Pure Self-Hosted CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify-pure-crux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install cross-architecture runners for live parity
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user wine64 wine32
+          curl -fsSL https://wasmtime.dev/install.sh | bash
+          sudo install -m 0755 "$HOME/.wasmtime/bin/wasmtime" /usr/bin/wasmtime
+
+      - name: Check pure-Crux source trees (zero C files)
+        run: |
+          set -euo pipefail
+          foreign=$(find bootstrap compiler lib tools examples -type f ! -name '*.rx' ! -name '*.rxd' | wc -l)
+          test "$foreign" -eq 0
+          c_files=$(find bootstrap compiler lib tools contrib examples extras scripts .github -type f \( -name '*.c' -o -name '*.h' -o -name '*.hex0' \) | wc -l)
+          test "$c_files" -eq 0
+          bash -n scripts/rebuild.sh
+          bash -n scripts/package.sh
+          sh -n scripts/install.sh
+          node --check scripts/test_lsp.mjs
+
+      - name: Verify host extras (GDB/LLDB pretty-printers)
+        run: |
+          python3 -B -c "import ast; [ast.parse(open(p).read(), p) for p in ('extras/debuggers/gdb_crux.py', 'extras/debuggers/lldb_crux.py', 'extras/debuggers/test_printers.py')]"
+          python3 -B -m unittest discover -s extras/debuggers -v
+
+      - name: Self-hosted rebuild, test suites, examples & lint
+        run: |
+          set -euo pipefail
+          bash scripts/rebuild.sh
+
+          bin/crux-boot compile --target=x86_64-linux-none /tmp/boot_tests bootstrap/tests/run_all.rx
+          /tmp/boot_tests bootstrap bin/crux-boot
+
+          bin/crux build --dev -o /tmp/s2_dev compiler/main.rx
+          /tmp/s2_dev build --dev -o /tmp/s3_dev compiler/main.rx
+          cmp /tmp/s2_dev /tmp/s3_dev
+
+          bin/crux build --release -o /tmp/comp_tests compiler/tests/run_all.rx
+          /tmp/comp_tests
+
+          bin/crux build --release -o /tmp/lib_tests lib/tests/run_all.rx
+          /tmp/lib_tests
+
+          bin/crux build --release -o /tmp/tools_tests tools/tests/run_all.rx
+          /tmp/tools_tests
+
+          bin/crux build --release -o /tmp/contrib_tests contrib/tests/run_all.rx
+          /tmp/contrib_tests
+
+          for f in examples/*.rx; do
+            bin/crux summon unused "$f"
+            bin/crux build --release -o /tmp/ex_bin "$f"
+            /tmp/ex_bin
+          done
+
+          bin/crux summon unused compiler/main.rx
+          bin/crux summon unused tools/main.rx
+
+          for f in $(find compiler tools lib contrib examples -name '*.rx' | sort); do
+            out=$(bin/crux-tools lint "$f")
+            test -z "$out"
+          done
+
+          CRUX_BIN=bin/crux node scripts/test_lsp.mjs
+
+          DIST_DIR=/tmp/crux_dist bash scripts/package.sh 0.1.0
+          CRUX_LOCAL_DIR=/tmp/crux_dist CRUX_INSTALL_DIR=/tmp/crux_inst sh scripts/install.sh
+          /tmp/crux_inst/crux selfcheck

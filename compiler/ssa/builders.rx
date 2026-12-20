@@ -1,0 +1,199 @@
+summon ./ir
+
+share const TrapDivZero: i64     = 1
+share const TrapOutOfBounds: i64 = 2
+share const TrapPanic: i64       = 3
+
+// Function metadata readers and writers
+share fn irFnName(fnId: FnId) -> InternId       { return get64(irFnNames + fnId * 8) }
+share fn irFnSkelId(fnId: FnId) -> i64          { return get64(irFnSkelIds + fnId * 8) }
+share fn irFnBlockStart(fnId: FnId) -> BlockId  { return get64(irFnBlkStarts + fnId * 8) }
+share fn irFnBlockCount(fnId: FnId) -> i64      { return get64(irFnBlkCounts + fnId * 8) }
+share fn irFnInstStart(fnId: FnId) -> InstId    { return get64(irFnInstStarts + fnId * 8) }
+share fn irFnInstCount(fnId: FnId) -> i64       { return get64(irFnInstCounts + fnId * 8) }
+share fn irFnParamCount(fnId: FnId) -> i64      { return get64(irFnParamCounts + fnId * 8) }
+share fn irFnFlags(fnId: FnId) -> i64           { return get64(irFnFlagArr + fnId * 8) }
+share fn irFnRetF64(fnId: FnId) -> bool         { return get64(irFnRetF64Arr + fnId * 8) != 0 }
+share fn irFnIsSecret(fnId: FnId) -> bool       { return (irFnFlags(fnId) & IrFnFlagSecret) != 0 }
+
+share fn setIrFnFrame(fnId: FnId, bytes: i64) {
+    set64(irFnFrames + fnId * 8, bytes)
+}
+
+// Block and instruction link readers/writers
+share fn blockHead(blkId: BlockId) -> InstId   { return get32(irBlkHeadArr + blkId * 4) }
+share fn blockTail(blkId: BlockId) -> InstId   { return get32(irBlkTailArr + blkId * 4) }
+share fn blockSucc0(blkId: BlockId) -> BlockId { return get64(irBlkSucc0Arr + blkId * 8) }
+share fn blockSucc1(blkId: BlockId) -> BlockId { return get64(irBlkSucc1Arr + blkId * 8) }
+share fn instNext(instId: InstId) -> InstId    { return get32(irNextInBlkArr + instId * 4) }
+share fn instBlock(instId: InstId) -> BlockId  { return get32(irBlkOfArr + instId * 4) }
+
+share fn setBlockHead(blkId: BlockId, head: InstId) {
+    set32(irBlkHeadArr + blkId * 4, head)
+}
+
+share fn setBlockTail(blkId: BlockId, tail: InstId) {
+    set32(irBlkTailArr + blkId * 4, tail)
+}
+
+share fn setBlockSuccs(blkId: BlockId, succ0: BlockId, succ1: BlockId) {
+    set64(irBlkSucc0Arr + blkId * 8, succ0)
+    set64(irBlkSucc1Arr + blkId * 8, succ1)
+}
+
+share fn setInstNext(instId: InstId, nextId: InstId) {
+    set32(irNextInBlkArr + instId * 4, nextId)
+}
+
+share fn setInstBlock(instId: InstId, blkId: BlockId) {
+    set32(irBlkOfArr + instId * 4, blkId)
+}
+
+share fn setInstOp(instId: InstId, op: i64) {
+    set8(irOpArr + instId, op)
+}
+
+share fn setInstSec(instId: InstId, sec: i64) {
+    set8(irSecArr + instId, sec)
+}
+
+share fn setInstA(instId: InstId, val: SsaRef) {
+    set32(irArgAArr + instId * 4, val)
+}
+
+share fn setInstB(instId: InstId, val: SsaRef) {
+    set32(irArgBArr + instId * 4, val)
+}
+
+share fn setInstC(instId: InstId, val: SsaRef) {
+    set32(irArgCArr + instId * 4, val)
+}
+
+share fn setInstImm(instId: InstId, imm: i64) {
+    set64(irImmArr + instId * 8, imm)
+}
+
+// Call/phi argument pool and global metadata accessors
+share fn irArgAt(off: i64, index: i64) -> SsaRef {
+    return get32(irArgsArr + (off + index) * 4)
+}
+
+share fn setIrArg(off: i64, index: i64, val: SsaRef) {
+    set32(irArgsArr + (off + index) * 4, val)
+}
+
+share fn irGlobInitVal(globId: GlobalId) -> i64   { return get64(irGlobInitArr + globId * 8) }
+share fn irGlobIsString(globId: GlobalId) -> bool { return get8(irGlobIsStrArr + globId) != 0 }
+
+// Convenience instruction builders
+share fn emitConstI64(val: i64) -> SsaRef {
+    return emitIr(OpIConst, SecFlagNone, TyI64, RefNone, RefNone, RefNone, val)
+}
+
+share fn emitConstTyped(ty: TypeId, val: i64) -> SsaRef {
+    return emitIr(OpIConst, SecFlagNone, ty, RefNone, RefNone, RefNone, val)
+}
+
+share fn emitConstBool(flag: bool) -> SsaRef {
+    return emitIr(OpIConst, SecFlagNone, TyBool, RefNone, RefNone, RefNone, if flag { 1 } else { 0 })
+}
+
+share fn emitConstF64(bits: Float64Bits) -> SsaRef {
+    return emitIr(OpFConst, SecFlagNone, TyF64, RefNone, RefNone, RefNone, bits)
+}
+
+share fn emitConstStr(rodataOff: i64) -> SsaRef {
+    return emitIr(OpSConst, SecFlagNone, TyStr, RefNone, RefNone, RefNone, rodataOff)
+}
+
+share fn emitGlobalAddr(globId: GlobalId) -> SsaRef {
+    return emitIr(OpGAddr, SecFlagNone, TyI64, RefNone, RefNone, RefNone, globId)
+}
+
+share fn emitFnAddr(fnId: FnId) -> SsaRef {
+    return emitIr(OpFAddr, SecFlagNone, TyI64, RefNone, RefNone, RefNone, fnId)
+}
+
+share fn emitAlloca(bytes: i64) -> SsaRef {
+    return emitIr(OpAlloca, SecFlagNone, TyI64, RefNone, RefNone, RefNone, bytes)
+}
+
+share fn emitLoad64(addr: SsaRef) -> SsaRef {
+    return emitIr(OpLoad64, SecFlagNone, TyI64, addr, RefNone, RefNone, 0)
+}
+
+share fn emitLoad64Typed(addr: SsaRef, ty: TypeId, sec: i64) -> SsaRef {
+    return emitIr(OpLoad64, sec, ty, addr, RefNone, RefNone, 0)
+}
+
+share fn emitStore64(addr: SsaRef, val: SsaRef) -> SsaRef {
+    return emitIr(OpStore64, SecFlagNone, TyVoid, addr, val, RefNone, 0)
+}
+
+share fn emitStore64Sec(addr: SsaRef, val: SsaRef, sec: i64) -> SsaRef {
+    return emitIr(OpStore64, sec, TyVoid, addr, val, RefNone, 0)
+}
+
+share fn emitAdd(lhs: SsaRef, rhs: SsaRef) -> SsaRef {
+    return emitIr(OpAdd, SecFlagNone, TyI64, lhs, rhs, RefNone, 0)
+}
+
+share fn emitAddOffset(basePtr: SsaRef, bytes: i64) -> SsaRef {
+    return emitAdd(basePtr, emitConstI64(bytes))
+}
+
+share fn emitSubOffset(basePtr: SsaRef, bytes: i64) -> SsaRef {
+    return emitIr(OpSub, SecFlagNone, TyI64, basePtr, emitConstI64(bytes), RefNone, 0)
+}
+
+share fn emitMul(lhs: SsaRef, rhs: SsaRef) -> SsaRef {
+    return emitIr(OpMul, SecFlagNone, TyI64, lhs, rhs, RefNone, 0)
+}
+
+share fn emitUnop(op: i64, sec: i64, ty: TypeId, val: SsaRef) -> SsaRef {
+    return emitIr(op, sec, ty, val, RefNone, RefNone, 0)
+}
+
+share fn emitBinop(op: i64, sec: i64, ty: TypeId, lhs: SsaRef, rhs: SsaRef) -> SsaRef {
+    return emitIr(op, sec, ty, lhs, rhs, RefNone, 0)
+}
+
+share fn emitCmp(op: i64, lhs: SsaRef, rhs: SsaRef) -> SsaRef {
+    return emitIr(op, SecFlagNone, TyBool, lhs, rhs, RefNone, 0)
+}
+
+share fn emitCall(fnId: FnId, retTy: TypeId, sec: i64, argsOff: i64, argc: i64) -> SsaRef {
+    return emitIr(OpCall, sec, retTy, argsOff, argc, RefNone, fnId)
+}
+
+share fn emitSyscall(argsOff: i64, argc: i64) -> SsaRef {
+    return emitIr(OpSyscall, SecFlagVolatile, TyI64, argsOff, argc, RefNone, 0)
+}
+
+share fn emitJump(target: BlockId) -> SsaRef {
+    return emitIr(OpJmp, SecFlagNone, TyVoid, RefNone, RefNone, RefNone, target)
+}
+
+share fn emitBranch(cond: SsaRef, thenBlk: BlockId, elseBlk: BlockId) -> SsaRef {
+    return emitIr(OpBr, SecFlagNone, TyVoid, cond, thenBlk, elseBlk, 0)
+}
+
+share fn emitRet(val: SsaRef) -> SsaRef {
+    return emitIr(OpRet, SecFlagNone, TyI64, val, RefNone, RefNone, 0)
+}
+
+share fn emitTrap(reason: i64) -> SsaRef {
+    return emitIr(OpTrap, SecFlagTrap, TyVoid, RefNone, RefNone, RefNone, reason)
+}
+
+share fn emitSpawnFork() -> SsaRef {
+    return emitIr(OpSpawnFork, SecFlagVolatile, TyI64, RefNone, RefNone, RefNone, 0)
+}
+
+share fn emitSpawnExit(code: SsaRef) -> SsaRef {
+    return emitIr(OpSpawnExit, SecFlagVolatile, TyVoid, code, RefNone, RefNone, 0)
+}
+
+share fn emitSpawnWait(pid: SsaRef) -> SsaRef {
+    return emitIr(OpSpawnWait, SecFlagVolatile, TyI64, pid, RefNone, RefNone, 0)
+}

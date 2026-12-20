@@ -1,0 +1,145 @@
+summon {
+    sema {
+        generics
+        exhaust
+        safety
+        caps
+    }
+    ctfe
+}
+
+share mut checkNodeTypes: Ptr   = 0
+share mut checkNodeCap: i64     = 0
+share mut checkFile0Types: Ptr  = 0
+share mut checkFile0Cap: i64    = 0
+
+share mut checkTree: Ptr          = 0
+share mut checkCurFn: FnId        = -1
+share mut checkCurRecv: StructId  = -1
+share mut checkCurRecvMut: bool   = false
+share mut checkCurRet: TypeId     = 1
+share mut checkCurErr: TypeId     = 0
+
+share fn resetFile0Types() {
+    checkFile0Types = 0
+    checkFile0Cap = 0
+}
+
+share fn getFile0NodeType(node: CstNode) -> TypeId {
+    if node > 0 and node < checkFile0Cap and checkFile0Types != 0 {
+        return get64(checkFile0Types + node * 8)
+    }
+    return TyError
+}
+
+share fn initNodeTypeTable(tree: Ptr) {
+    let count: i64 = cstCount(tree) + 16
+    if curCheckFile == 0 {
+        if checkFile0Types == 0 or checkFile0Cap < count {
+            checkFile0Types = mem_alloc(count * 8)
+            mem_zero(checkFile0Types, count * 8)
+            checkFile0Cap = count
+        }
+        checkNodeTypes = checkFile0Types
+        checkNodeCap = checkFile0Cap
+        checkTree = tree
+        return
+    }
+    checkNodeTypes = mem_alloc(count * 8)
+    mem_zero(checkNodeTypes, count * 8)
+    checkNodeCap = count
+    checkTree = tree
+}
+
+share fn setNodeType(node: CstNode, ty: TypeId) -> TypeId {
+    if node > 0 and node < checkNodeCap and checkNodeTypes != 0 {
+        set64(checkNodeTypes + node * 8, ty)
+    }
+    return ty
+}
+
+share fn stmtDiverges(tree: Ptr, node: CstNode) -> bool {
+    if node <= 0 { return false }
+    let kind: i64 = cstKind(tree, node)
+    if kind == NodeStmtReturn or kind == NodeStmtFail or kind == NodeStmtPanic or
+       kind == NodeStmtBreak or kind == NodeStmtCont {
+        return true
+    }
+    if kind == NodeStmtExpr {
+        return stmtDiverges(tree, cstFirst(tree, node))
+    }
+    if kind == NodeBlock {
+        mut child: CstNode = cstFirst(tree, node)
+        while child != 0 {
+            if stmtDiverges(tree, child) { return true }
+            child = cstNext(tree, child)
+        }
+    }
+    if kind == NodeIf {
+        let thenBlk: CstNode = cstNthChild(tree, node, 1)
+        let elseBlk: CstNode = cstNthChild(tree, node, 2)
+        if elseBlk != 0 {
+            return stmtDiverges(tree, thenBlk) and stmtDiverges(tree, elseBlk)
+        }
+    }
+    return false
+}
+
+share fn checkAssignable(expected: TypeId, actual: TypeId, span: Span64, message: Ptr) -> bool {
+    if isErrorType(expected) or isErrorType(actual) { return true }
+    if not typesCompat(expected, actual) {
+        emitDiag(
+            "E-TYP-001", DiagExitSema, span, message,
+            "explicit conversion required (zero implicit numeric coercion in Crux)", 0, 0
+        )
+        return false
+    }
+    checkFlowSec(expected, actual, span)
+    return true
+}
+
+share fn exprIsMutable(tree: Ptr, node: CstNode) -> bool {
+    let tokens: Ptr = cstTokens(tree)
+    let kind: i64 = cstKind(tree, node)
+    if kind == NodeIdent {
+        let name: InternId = streamVal(tokens, cstTok(tree, node))
+        let localId: LocalId = findLocal(name)
+        if localId >= 0 { return localIsMut(localId) }
+        if checkCurRecv >= 0 and findStructField(checkCurRecv, name) >= 0 {
+            return checkCurRecvMut
+        }
+        let globId: GlobalId = findGlobal(name)
+        if globId >= 0 { return globalIsMut(globId) }
+        return false
+    }
+    if kind == NodeRecvField { return checkCurRecvMut }
+    if kind == NodeField or kind == NodeIndex {
+        return exprIsMutable(tree, cstFirst(tree, node))
+    }
+    return false
+}
+
+// Type-check tuple element access (`pair.0`, `pair.1`)
+share fn checkTupleField(tree: Ptr, node: CstNode, tok: TokenId, span: Span64, baseType: TypeId) -> TypeId {
+    let base: TypeId = stripSecType(baseType)
+    let tokens: Ptr = cstTokens(tree)
+    if streamKind(tokens, tok) == TokInt {
+        let idx: i64 = streamVal(tokens, tok)
+        if idx >= 0 and idx < typeExtraLen(base) {
+            let elemTy: TypeId = typeExtraAt(base, idx)
+            return setNodeType(node, withSecType(elemTy, typeSec(elemTy) | typeSec(baseType)))
+        }
+    }
+    emitDiag("E-TYP-006", DiagExitSema, span, "tuple index out of bounds", 0, 0, 0)
+    return setNodeType(node, TyError)
+}
+
+share fn fnRefType(fnId: FnId) -> TypeId {
+    let start: i64 = skelFnParamStart(fnId)
+    let count: i64 = skelFnParamCount(fnId)
+    let params: Ptr = if count > 0 { mem_alloc(count * 8) } else { 0 }
+    for i of 0..count {
+        set64(params + i * 8, skelParamType(start + i))
+    }
+    return makeFnType(params, count, skelFnRetType(fnId), skelFnAuth(fnId))
+}

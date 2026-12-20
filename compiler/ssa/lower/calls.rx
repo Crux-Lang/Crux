@@ -1,0 +1,252 @@
+summon {
+    ./state
+    ./wide
+    ./builtins
+}
+
+const CallStrLenOff: i64 = 8
+
+// Capture the error flag and value after calling a fallible function
+fn captureCallErr(callRef: SsaRef, retTy: TypeId, errTy: TypeId) -> SsaRef {
+    if errTy != 0 {
+        let flag: SsaRef = emitIr(OpErrFlag, SecFlagVolatile, TyI64, callRef, RefNone, RefNone, 0)
+        emitStore64(lowerErrFlagSlot, flag)
+        emitStore64(lowerErrValSlot, callRef)
+        lowerLastType = makeFallibleType(retTy, errTy)
+    } else {
+        lowerLastType = retTy
+    }
+    return callRef
+}
+
+fn lowerMethodCall(tree: Ptr, callNode: CstNode, calleeNode: CstNode, rawArgs: i64) -> SsaRef {
+    let tokens: Ptr = cstTokens(tree)
+    let recvNode: CstNode = cstFirst(tree, calleeNode)
+    let methodName: InternId = streamVal(tokens, cstTok(tree, calleeNode))
+    if cstKind(tree, recvNode) == NodeIdent {
+        let aliasName: InternId = streamVal(tokens, cstTok(tree, recvNode))
+        if findLowerLocal(aliasName) < 0 and
+            (lowerCurRecvSid < 0 or findStructField(lowerCurRecvSid, aliasName) < 0) and isModuleAlias(
+                lowerCurFile, aliasName
+            ) {
+            let aliasFn: FnId = findFnInModuleAlias(lowerCurFile, aliasName, methodName)
+            if aliasFn >= 0 { return lowerFreeCall(tree, callNode, aliasFn, rawArgs, RefNone, false) }
+        }
+    }
+
+    let recvVal: SsaRef = lowerExpr(tree, recvNode)
+    let recvTy: TypeId = stripSecType(lowerLastType)
+    let convVal: SsaRef = lowerNumConv(recvVal, recvTy, methodName)
+    if not isNoneRef(convVal) { return convVal }
+
+    if internEq(methodName, "len") and
+        (typeKind(recvTy) == KindStr or typeKind(recvTy) == KindSlice or typeKind(recvTy) == KindArray) {
+        lowerLastType = TyI64
+        if typeKind(recvTy) == KindStr { return emitLoad64(emitSubOffset(recvVal, CallStrLenOff)) }
+        if typeKind(recvTy) == KindArray { return emitConstI64(typeP2(recvTy)) }
+        return emitLoad64(emitAddOffset(recvVal, CallStrLenOff))
+    }
+    if typeKind(recvTy) == KindEnum {
+        let varId: i64 = findVariant(typeP1(recvTy), methodName)
+        if varId >= 0 {
+            let boxPtr: SsaRef = emitAlloca((1 + rawArgs) * 8)
+            emitStore64(boxPtr, emitConstI64(varDiscr(varId)))
+            for i of 0..rawArgs {
+                mut argNode: CstNode = cstNthChild(tree, callNode, i + 1)
+                if cstKind(tree, argNode) == NodeNamedArg { argNode = cstFirst(tree, argNode) }
+                emitStore64(emitAddOffset(boxPtr, (1 + i) * 8), lowerExpr(tree, argNode))
+            }
+            lowerLastType = recvTy
+            return boxPtr
+        }
+    }
+    if typeKind(recvTy) == KindStruct {
+        let methodId: FnId = findFn(methodName, typeP1(recvTy))
+        if methodId >= 0 {
+            let mRetTy: TypeId = skelFnRetType(methodId)
+            let mSretBytes: i64 = sretBytesForType(mRetTy)
+            let mParamStart: i64 = skelFnParamStart(methodId)
+            let mParamCount: i64 = skelFnParamCount(methodId)
+            let total: i64 = rawArgs + 1 + (if mSretBytes > 0 { 1 } else { 0 })
+            let refs: Ptr = mem_alloc(total * 8)
+            set64(refs, recvVal)
+            for i of 0..rawArgs {
+                mut argNode: CstNode = cstNthChild(tree, callNode, i + 1)
+                if cstKind(tree, argNode) == NodeNamedArg { argNode = cstFirst(tree, argNode) }
+                mut av: SsaRef = lowerExpr(tree, argNode)
+                if i < mParamCount {
+                    let pty: TypeId = skelParamType(mParamStart + i)
+                    av = boxOptIfNeeded(boxSliceIfNeeded(av, lowerLastType, pty), lowerLastType, pty)
+                }
+                set64(refs + (i + 1) * 8, av)
+            }
+            if mSretBytes > 0 {
+                let sretBuf: SsaRef = emitAlloca(mSretBytes)
+                set64(refs + (rawArgs + 1) * 8, sretBuf)
+            }
+            let callRef: SsaRef = emitCall(irFnOfSkel(methodId), mRetTy, SecFlagNone, pushIrArgs(refs, total), total)
+            return captureCallErr(callRef, mRetTy, skelFnErrType(methodId))
+        }
+    }
+    return recvVal
+}
+
+fn lowerFreeCall(tree: Ptr, callNode: CstNode, fnId: FnId, rawArgs: i64, extraFirst: SsaRef, hasExtra: bool) -> SsaRef {
+    let tokens: Ptr = cstTokens(tree)
+    let paramStart: i64 = skelFnParamStart(fnId)
+    let paramCount: i64 = skelFnParamCount(fnId)
+    let genCount: i64 = skelFnGenCount(fnId)
+    let retTy0: TypeId = skelFnRetType(fnId)
+    let sretBytes0: i64 = if genCount == 0 { sretBytesForType(retTy0) } else { 0 }
+    let hasSret: bool = sretBytes0 > 0
+    let callArgCount: i64 = paramCount + (if hasSret { 1 } else { 0 })
+    let refs: Ptr = if callArgCount + 1 > 0 { mem_alloc((callArgCount + 1) * 8) } else { 0 }
+    let argTypes: Ptr = if genCount > 0 and paramCount > 0 { mem_alloc(paramCount * 8) } else { 0 }
+
+    if hasExtra and paramCount > 0 {
+        set64(refs, extraFirst)
+        if argTypes != 0 { set64(argTypes, lowerLastType) }
+    }
+    for ai of 0..rawArgs {
+        let argNode: CstNode = cstNthChild(tree, callNode, ai + 1)
+        mut slot: i64 = ai + (if hasExtra { 1 } else { 0 })
+        mut valNode: CstNode = argNode
+        if cstKind(tree, argNode) == NodeNamedArg {
+            let argName: InternId = streamVal(tokens, cstTok(tree, argNode))
+            for pi of 0..paramCount {
+                if skelParamName(paramStart + pi) == argName {
+                    slot = pi
+                    break
+                }
+            }
+            valNode = cstFirst(tree, argNode)
+        }
+        mut val: SsaRef = lowerExpr(tree, valNode)
+        let valTy: TypeId = lowerLastType
+        if slot >= 0 and slot < paramCount {
+            let pty: TypeId = skelParamType(paramStart + slot)
+            if genCount == 0 and isWideType(pty) {
+                val = ensureWideBuf(val, valTy, pty, secFlagsFromType(pty))
+            } else if genCount == 0 {
+                val = boxOptIfNeeded(boxSliceIfNeeded(val, valTy, pty), valTy, pty)
+            }
+            set64(refs + slot * 8, val)
+            if argTypes != 0 { set64(argTypes + slot * 8, valTy) }
+        }
+    }
+
+    if genCount > 0 {
+        let typeArgs: Ptr = mem_alloc(genCount * 8)
+        for gi of 0..genCount { set64(typeArgs + gi * 8, TyI64) }
+        for pi of 0..paramCount {
+            let pty: TypeId = stripSecType(skelParamType(paramStart + pi))
+            if typeKind(pty) == KindGenParam and argTypes != 0 {
+                let gi: i64 = typeP2(pty)
+                if gi >= 0 and gi < genCount { set64(typeArgs + gi * 8, stripSecType(get64(argTypes + pi * 8))) }
+            }
+        }
+        let instId: i64 = findGenInst(fnId, typeArgs, genCount)
+        if instId >= 0 and genInstIrFn(instId) >= 0 {
+            let retTy: TypeId = genInstRet(instId)
+            let genSret: i64 = sretBytesForType(retTy)
+            if genSret > 0 {
+                let sretBuf: SsaRef = emitAlloca(genSret)
+                set64(refs + paramCount * 8, sretBuf)
+                lowerLastType = retTy
+                return emitCall(
+                    genInstIrFn(instId), retTy, SecFlagNone, pushIrArgs(refs, paramCount + 1), paramCount + 1
+                )
+            }
+            lowerLastType = retTy
+            return emitCall(genInstIrFn(instId), retTy, SecFlagNone, pushIrArgs(refs, paramCount), paramCount)
+        }
+    }
+
+    if hasSret {
+        let sretBuf: SsaRef = emitAlloca(sretBytes0)
+        set64(refs + paramCount * 8, sretBuf)
+        let callRef: SsaRef = emitCall(
+            irFnOfSkel(fnId), retTy0, SecFlagNone, pushIrArgs(refs, callArgCount), callArgCount
+        )
+        lowerLastWideLit = false
+        return captureCallErr(callRef, retTy0, skelFnErrType(fnId))
+    }
+    let callRef: SsaRef = emitCall(irFnOfSkel(fnId), retTy0, SecFlagNone, pushIrArgs(refs, paramCount), paramCount)
+    lowerLastWideLit = false
+    return captureCallErr(callRef, retTy0, skelFnErrType(fnId))
+}
+
+share fn lowerCallExpr(tree: Ptr, callNode: CstNode, extraFirst: SsaRef, hasExtra: bool) -> SsaRef {
+    let tokens: Ptr = cstTokens(tree)
+    let calleeNode: CstNode = cstNthChild(tree, callNode, 0)
+    let rawArgs: i64 = cstChildCount(tree, callNode) - 1
+
+    if cstKind(tree, calleeNode) == NodeIdent and not hasExtra {
+        let name: InternId = streamVal(tokens, cstTok(tree, calleeNode))
+        let builtinRef: SsaRef = lowerBuiltinCall(tree, callNode, name, rawArgs)
+        if not isNoneRef(builtinRef) { return builtinRef }
+    }
+    if cstKind(tree, calleeNode) == NodeRecvField and lowerCurRecvSid >= 0 {
+        let methodName: InternId = streamVal(tokens, cstTok(tree, calleeNode))
+        let methodId: FnId = findFn(methodName, lowerCurRecvSid)
+        if methodId >= 0 {
+            let mRetTy: TypeId = skelFnRetType(methodId)
+            let mSretBytes: i64 = sretBytesForType(mRetTy)
+            let mParamStart: i64 = skelFnParamStart(methodId)
+            let mParamCount: i64 = skelFnParamCount(methodId)
+            let total: i64 = rawArgs + 1 + (if mSretBytes > 0 { 1 } else { 0 })
+            let refs: Ptr = mem_alloc(total * 8)
+            set64(refs, lowerCurRecvRef)
+            for i of 0..rawArgs {
+                mut argNode: CstNode = cstNthChild(tree, callNode, i + 1)
+                if cstKind(tree, argNode) == NodeNamedArg { argNode = cstFirst(tree, argNode) }
+                mut av: SsaRef = lowerExpr(tree, argNode)
+                if i < mParamCount {
+                    let pty: TypeId = skelParamType(mParamStart + i)
+                    av = boxOptIfNeeded(boxSliceIfNeeded(av, lowerLastType, pty), lowerLastType, pty)
+                }
+                set64(refs + (i + 1) * 8, av)
+            }
+            if mSretBytes > 0 {
+                let sretBuf: SsaRef = emitAlloca(mSretBytes)
+                set64(refs + (rawArgs + 1) * 8, sretBuf)
+            }
+            let callRef: SsaRef = emitCall(irFnOfSkel(methodId), mRetTy, SecFlagNone, pushIrArgs(refs, total), total)
+            return captureCallErr(callRef, mRetTy, skelFnErrType(methodId))
+        }
+    }
+    if cstKind(tree, calleeNode) == NodeField {
+        return lowerMethodCall(tree, callNode, calleeNode, rawArgs)
+    }
+    if cstKind(tree, calleeNode) == NodeIdent {
+        let name: InternId = streamVal(tokens, cstTok(tree, calleeNode))
+        let fnId: FnId = findVisibleFn(name, -1, lowerCurFile)
+        if fnId >= 0 { return lowerFreeCall(tree, callNode, fnId, rawArgs, extraFirst, hasExtra) }
+
+        let locId: LocalId = findLowerLocal(name)
+        if locId >= 0 {
+            let clObj: SsaRef = emitLoad64(lowerLocalAddr(locId))
+            let fnPtr: SsaRef = emitLoad64(clObj)
+            let total: i64 = 1 + rawArgs + (if hasExtra { 1 } else { 0 })
+            let refs: Ptr = mem_alloc(total * 8)
+            set64(refs, clObj)
+            mut dstIdx: i64 = 1
+            if hasExtra {
+                set64(refs + dstIdx * 8, extraFirst)
+                dstIdx += 1
+            }
+            for ai of 0..rawArgs {
+                mut argNode: CstNode = cstNthChild(tree, callNode, ai + 1)
+                if cstKind(tree, argNode) == NodeNamedArg { argNode = cstFirst(tree, argNode) }
+                set64(refs + dstIdx * 8, lowerExpr(tree, argNode))
+                dstIdx += 1
+            }
+            let fnTy: TypeId = stripSecType(lowerLocalType(locId))
+            let retTy: TypeId = if typeKind(fnTy) == KindFn { typeP1(fnTy) } else { TyI64 }
+            lowerLastType = retTy
+            return emitIr(OpICall, SecFlagNone, retTy, pushIrArgs(refs, total), total, fnPtr, 0)
+        }
+    }
+    lowerLastType = TyI64
+    return emitConstI64(0)
+}

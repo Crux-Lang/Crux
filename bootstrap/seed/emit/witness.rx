@@ -1,0 +1,198 @@
+summon ./state
+summon driver/auth
+
+const W64MaxBlockBytes: i64 = 65535
+const SysMmap: i64          = 9
+const SysMunmap: i64        = 11
+const MmapProtRw: i64       = 3
+const MmapFlagsAnon: i64    = 34
+
+share fn w64AllocBlock(start: i64, flags: i64) -> i64 {
+    if emitW64Count >= EmitMaxW64 {
+        emitErr = 70
+        return -1
+    }
+    let idx: i64 = emitW64Count
+    emitW64Count += 1
+    w64InitBlock(
+        emitW64Blks + idx * W64_SIZE,
+        idx, start, 0, flags, 0,
+        0, 0, W128_NO_SUCC, W128_NO_SUCC, 0, 0
+    )
+    set64(emitBlkLens + idx * 8, 0)
+    return idx
+}
+
+share fn w64BeginBlock(blkId: i64, start: i64) -> i64 {
+    if blkId < 0 or blkId >= emitW64Count { return -1 }
+    let blk: i64 = emitW64Blks + blkId * W64_SIZE
+    set32(blk + 4, start)
+    emitW64Cur = blkId
+    emitW64Closed = false
+    return blkId
+}
+
+fn splitOversizedBlock(curId: i64, off: i64) -> i64 {
+    let nxtId: i64 = w64AllocBlock(off + W64MaxBlockBytes, 0)
+    if nxtId < 0 { return -1 }
+    let blk: i64 = emitW64Blks + curId * W64_SIZE
+    set16(blk + 8, W64MaxBlockBytes)
+    set32(blk + 32, nxtId)
+    set32(blk + 36, W128_NO_SUCC)
+    set64(emitBlkLens + curId * 8, W64MaxBlockBytes)
+    return nxtId
+}
+
+share fn w64CloseBlock(end: i64, extraFlags: i64, succ0: i64, succ1: i64) -> i64 {
+    if emitW64Cur < 0 or emitW64Closed { return -1 }
+    mut curId: i64 = emitW64Cur
+    let head: i64 = emitW64Blks + curId * W64_SIZE
+    mut off: i64 = get32(head + 4)
+    mut rem: i64 = end - off
+    if rem < 0 { rem = 0 }
+    while rem > W64MaxBlockBytes {
+        let nxtId: i64 = splitOversizedBlock(curId, off)
+        if nxtId < 0 {
+            emitW64Closed = true
+            return -1
+        }
+        curId = nxtId
+        off += W64MaxBlockBytes
+        rem -= W64MaxBlockBytes
+    }
+    let tail: i64 = emitW64Blks + curId * W64_SIZE
+    set16(tail + 8, rem)
+    set16(tail + 10, get16(tail + 10) | extraFlags)
+    set32(tail + 32, succ0)
+    set32(tail + 36, succ1)
+    set64(emitBlkLens + curId * 8, rem)
+    emitW64Closed = true
+    return curId
+}
+
+share fn emitRecordBranch(kind: i64, srcBlk: i64, dstBlk: i64) -> i64 {
+    if srcBlk < 0 or dstBlk < 0 or emitBrCount >= EmitMaxW64 { return 0 }
+    let rec: i64 = emitBrRecs + emitBrCount * 32
+    set64(rec + 0, kind)
+    set64(rec + 8, BR_STATE_SHORT)
+    set64(rec + 16, srcBlk)
+    set64(rec + 24, dstBlk)
+    emitBrCount += 1
+    return 0
+}
+
+// Record an OpenBSD pinned syscall site
+share fn emitRecordPinSyscall(off: i64, num: i64) -> i64 {
+    if emitScCount >= 64 { return 0 }
+    set64(emitScOffs + emitScCount * 8, off)
+    set64(emitScNums + emitScCount * 8, num)
+    emitScCount += 1
+    return 0
+}
+
+fn makeConstIntNode(val: i64) -> i64 {
+    let node: i64 = astNew(Ast.Int)
+    astSet(node, AstVal, val)
+    astSet(node, AstType, TyLitPos)
+    return node
+}
+
+// Build Linux mmap argument list for CSL alloc
+share fn cslAllocArgs(sizeNode: i64) -> i64 {
+    let copy: i64 = astNew(astGet(sizeNode, AstKind))
+    mem_copy(astPool + copy * AstNodeSize, astPool + sizeNode * AstNodeSize, AstNodeSize)
+    astSet(copy, AstNext, 0)
+    let a0: i64 = makeConstIntNode(SysMmap)
+    let a1: i64 = makeConstIntNode(0)
+    let a3: i64 = makeConstIntNode(MmapProtRw)
+    let a4: i64 = makeConstIntNode(MmapFlagsAnon)
+    let a5: i64 = makeConstIntNode(-1)
+    let a6: i64 = makeConstIntNode(0)
+    astSet(a0, AstNext, a1)
+    astSet(a1, AstNext, copy)
+    astSet(copy, AstNext, a3)
+    astSet(a3, AstNext, a4)
+    astSet(a4, AstNext, a5)
+    astSet(a5, AstNext, a6)
+    return a0
+}
+
+share fn cslFreeArgs(args: i64) -> i64 {
+    let a0: i64 = makeConstIntNode(SysMunmap)
+    astSet(a0, AstNext, args)
+    return a0
+}
+
+fn scanCslNode(node: i64) -> i64 {
+    if node == 0 { return 0 }
+    mut mask: i64 = 0
+    let kind: i64 = astGet(node, AstKind)
+    when kind {
+        Ast.Call => {
+            mask |= symbolCapLen(astGet(node, AstName), astGet(node, AstNameLen))
+            mut arg: i64 = astGet(node, AstA)
+            while arg != 0 {
+                mask |= scanCslNode(arg)
+                arg = astGet(arg, AstNext)
+            }
+            return mask
+        }
+        Ast.Block => {
+            mut cur: i64 = astGet(node, AstA)
+            while cur != 0 {
+                mask |= scanCslNode(cur)
+                cur = astGet(cur, AstNext)
+            }
+            return mask
+        }
+        Ast.Fn | Ast.Global | Ast.Let | Ast.Assign | Ast.Ret | Ast.ExprStmt | Ast.Unary => {
+            return scanCslNode(astGet(node, AstA))
+        }
+        Ast.Bin | Ast.While => {
+            return scanCslNode(astGet(node, AstA)) | scanCslNode(astGet(node, AstB))
+        }
+        Ast.If | Ast.IfExpr => {
+            return scanCslNode(astGet(node, AstA)) | scanCslNode(astGet(node, AstB)) | scanCslNode(astGet(node, AstC))
+        }
+        _ => { return 0 }
+    }
+}
+
+share fn scanCslAuth(prog: i64) -> i64 {
+    mut mask: i64 = 0
+    mut cur: i64 = prog
+    while cur != 0 {
+        mask |= scanCslNode(cur)
+        cur = astGet(cur, AstNext)
+    }
+    emitCslMask = mask
+    return mask
+}
+
+// Recompute BLAKE3 block hashes after patching
+share fn resealW64Hashes() -> i64 {
+    if emitW64Count == 0 { return W128_OK }
+    let digest: i64 = mem_alloc(32)
+    for i of 0..emitW64Count {
+        let blk: i64 = emitW64Blks + i * W64_SIZE
+        let off: i64 = get32(blk + 4)
+        let len: i64 = get16(blk + 8)
+        if off < 0 or len < 0 or off + len > emitLen { return W128_ERR_ELF_FOOTER }
+        blake3_hash(emitCode + off, len, digest)
+        set64(blk + 40, get64(digest))
+        set64(blk + 48, get64(digest + 8))
+    }
+    return W128_OK
+}
+
+// Relax branches and verify final W64 CFG
+share fn finalizeRelaxAndW64() -> i64 {
+    if emitW64Count == 0 { return W128_OK }
+    let rc: i64 = resealW64Hashes()
+    if rc != W128_OK { return rc }
+    if emitBrCount > 0 {
+        let rrc: i64 = relaxBranches(emitBlkLens, emitW64Count, emitBrRecs, emitBrCount, emitBlkOffs)
+        if rrc < 0 { return W128_ERR_SUCC_OOB }
+    }
+    return w64VerifyCfg(emitW64Blks, emitW64Count, emitCode, emitLen)
+}

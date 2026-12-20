@@ -1,0 +1,75 @@
+// PE32+ base relocation (.reloc) builder
+
+summon bootstrap/core/bytes
+
+// PE32+ relocation constants
+const PePageMask: i64 = -4096
+const PePageOffsetMask: i64 = 4095
+const PeRelocDir64: i64 = 10
+const PeRelocHeaderBytes: i64 = 8
+
+// Write empty 8-byte relocation block
+fn writeEmptyReloc(out: Ptr) -> i64 {
+    set32(out + 0, 0)
+    set32(out + 4, PeRelocHeaderBytes)
+    return PeRelocHeaderBytes
+}
+
+fn countPageFixups(rvas: Ptr, start: i64, count: i64, page: i64) -> i64 {
+    mut index: i64 = start
+    while index < count and (get64(rvas + index * 8) & PePageMask) == page {
+        index += 1
+    }
+    return index - start
+}
+
+// Encode one DIR64 relocation entry
+fn encodeDir64Entry(rva: i64) -> i64 {
+    return (PeRelocDir64 << 12) | (rva & PePageOffsetMask)
+}
+
+// Write page relocation entries
+fn writeRelocEntries(out: Ptr, pos: i64, rvas: Ptr, start: i64, blockCount: i64) -> i64 {
+    mut cur: i64 = pos
+    for j of 0..blockCount {
+        let entry: i64 = encodeDir64Entry(get64(rvas + (start + j) * 8))
+        set16(out + cur, entry)
+        cur += 2
+    }
+    return cur
+}
+
+// Pad odd relocation entry count
+fn padRelocBlock(out: Ptr, pos: i64, blockCount: i64) -> i64 {
+    if (blockCount & 1) == 0 {
+        return pos
+    }
+    set16(out + pos, 0)
+    return pos + 2
+}
+
+// Write one page relocation block
+fn writeRelocBlock(out: Ptr, pos: i64, rvas: Ptr, start: i64, blockCount: i64, page: i64) -> i64 {
+    set32(out + pos, page)
+    mut cur: i64 = pos + PeRelocHeaderBytes
+    cur = writeRelocEntries(out, cur, rvas, start, blockCount)
+    cur = padRelocBlock(out, cur, blockCount)
+    set32(out + pos + 4, cur - pos)
+    return cur
+}
+
+// Emit PE32+ base relocation section
+share fn emitPeReloc(rvas: Ptr, count: i64, out: Ptr) -> i64 {
+    if count <= 0 {
+        return writeEmptyReloc(out)
+    }
+    mut pos: i64 = 0
+    mut index: i64 = 0
+    while index < count {
+        let page: i64 = get64(rvas + index * 8) & PePageMask
+        let blockCount: i64 = countPageFixups(rvas, index, count, page)
+        pos = writeRelocBlock(out, pos, rvas, index, blockCount, page)
+        index += blockCount
+    }
+    return pos
+}

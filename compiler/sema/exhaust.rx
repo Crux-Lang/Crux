@@ -1,0 +1,257 @@
+// Pattern-match exhaustiveness and reachability checker for `when` expressions.
+//
+// Tracks covered enum variants, boolean arms, integer ranges, and catch-all wildcards
+// to reject non-exhaustive matches (`E-EXH-001`) and warn on unreachable arms.
+
+summon skeleton/driver
+
+fn isCatchall(tree: Ptr, pat: CstNode, enumId: EnumId) -> bool {
+    let kind: i64 = cstKind(tree, pat)
+    if kind == NodePatWild {
+        return true
+    }
+    if kind == NodePatIdent {
+        let name: InternId = streamVal(cstTokens(tree), cstTok(tree, pat))
+        if enumId >= 0 and findVariant(enumId, name) >= 0 { return false }
+        let gid: GlobalId = findGlobal(name)
+        if gid >= 0 and globalIsConst(gid) { return false }
+        return true
+    }
+    if kind == NodePatOr {
+        mut branch: CstNode = cstFirst(tree, pat)
+        while branch != 0 {
+            if isCatchall(tree, branch, enumId) { return true }
+            branch = cstNext(tree, branch)
+        }
+    }
+    return false
+}
+
+fn markSlot(covered: Ptr, index: i64) -> bool {
+    let prev: i64 = get8(covered + index)
+    set8(covered + index, 1)
+    return prev == 0
+}
+
+fn boolPatVal(tree: Ptr, pat: CstNode) -> i64 {
+    let kind: i64 = cstKind(tree, pat)
+    if kind == NodePatWild or kind == NodePatIdent { return -1 }
+    if kind == NodePatLit {
+        let tokKind: i64 = streamKind(cstTokens(tree), cstTok(tree, pat))
+        if tokKind == TokTrue  { return 1 }
+        if tokKind == TokFalse { return 0 }
+    }
+    return -1
+}
+
+fn markBoolTuple(tree: Ptr, pat: CstNode, covered: Ptr) -> bool {
+    let first: i64  = boolPatVal(tree, cstNthChild(tree, pat, 0))
+    let second: i64 = boolPatVal(tree, cstNthChild(tree, pat, 1))
+    mut added: bool = false
+    for a of 0..2 {
+        if first >= 0 and first != a { continue }
+        for b of 0..2 {
+            if second >= 0 and second != b { continue }
+            if markSlot(covered, a * 2 + b) { added = true }
+        }
+    }
+    return added
+}
+
+fn markOptCase(tree: Ptr, pat: CstNode, patKind: i64, covered: Ptr) -> bool {
+    let tokens: Ptr = cstTokens(tree)
+    if patKind == NodePatLit and streamKind(tokens, cstTok(tree, pat)) == TokNone {
+        return markSlot(covered, 0)
+    }
+    if patKind == NodePatEnum {
+        let head: CstNode = cstFirst(tree, pat)
+        if streamVal(tokens, cstTok(tree, head)) == IdSome {
+            return markSlot(covered, 1)
+        }
+    }
+    return true
+}
+
+fn markEnumCase(tree: Ptr, pat: CstNode, enumId: EnumId, covered: Ptr, slots: i64) -> bool {
+    let tokens: Ptr = cstTokens(tree)
+    mut name: InternId = 0
+    mut seg: CstNode = cstFirst(tree, pat)
+    while seg != 0 {
+        let kind: i64 = cstKind(tree, seg)
+        if kind == NodePatIdent or kind == NodeIdent {
+            name = streamVal(tokens, cstTok(tree, seg))
+        } else {
+            break
+        }
+        seg = cstNext(tree, seg)
+    }
+    let start: i64 = enumVarStart(enumId)
+    let found: i64 = findVariant(enumId, name)
+    if found >= start {
+        let rel: i64 = found - start
+        if rel >= 0 and rel < slots { return markSlot(covered, rel) }
+    }
+    return true
+}
+
+fn markCases(tree: Ptr, pat: CstNode, scrutType: TypeId, covered: Ptr, slots: i64, enumId: EnumId) -> bool {
+    let tokens: Ptr = cstTokens(tree)
+    let patKind: i64 = cstKind(tree, pat)
+    let base: TypeId = stripSecType(scrutType)
+    let scrutKind: i64 = typeKind(base)
+
+    if patKind == NodePatOr {
+        mut added: bool = false
+        mut branch: CstNode = cstFirst(tree, pat)
+        while branch != 0 {
+            if markCases(tree, branch, scrutType, covered, slots, enumId) { added = true }
+            branch = cstNext(tree, branch)
+        }
+        return added
+    }
+
+    if scrutKind == KindEnum and enumId >= 0 and patKind == NodePatIdent {
+        let idx: i64 = findVariant(enumId, streamVal(tokens, cstTok(tree, pat)))
+        if idx >= 0 {
+            let rel: i64 = idx - enumVarStart(enumId)
+            if rel >= 0 and rel < slots { return markSlot(covered, rel) }
+        }
+    }
+
+    if patKind == NodePatWild or (patKind == NodePatIdent and isCatchall(tree, pat, enumId)) {
+        mut added: bool = false
+        for i of 0..slots {
+            if markSlot(covered, i) { added = true }
+        }
+        return added
+    }
+
+    if scrutKind == KindBool and patKind == NodePatLit {
+        let isTrue: bool = streamKind(tokens, cstTok(tree, pat)) == TokTrue
+        return markSlot(covered, if isTrue { 1 } else { 0 })
+    }
+    if scrutKind == KindTuple and slots == 4 and patKind == NodePatTuple and cstChildCount(tree, pat) == 2 {
+        return markBoolTuple(tree, pat, covered)
+    }
+    if scrutKind == KindOpt {
+        return markOptCase(tree, pat, patKind, covered)
+    }
+    if scrutKind == KindEnum and enumId >= 0 and patKind == NodePatEnum {
+        return markEnumCase(tree, pat, enumId, covered, slots)
+    }
+    return true
+}
+
+// Report the first uncovered case witness for a non-exhaustive `when` expression
+fn reportMissing(tree: Ptr, whenNode: CstNode, scrutKind: i64, enumId: EnumId, slot: i64) {
+    let span: Span64 = cstSpan(tree, whenNode)
+    if scrutKind == KindBool {
+        let name: Ptr = if slot == 0 { "false" } else { "true" }
+        emitDiag(
+            "E-TYP-004", DiagExitSema, span, "non-exhaustive 'when' on bool; missing witness",
+            "add missing branch or '_' arm", name, str_len(name)
+        )
+        return
+    }
+    if scrutKind == KindTuple {
+        let name: Ptr = when slot {
+            0 => "(false, false)",
+            1 => "(false, true)",
+            2 => "(true, false)",
+            _ => "(true, true)"
+        }
+        emitDiag(
+            "E-TYP-004", DiagExitSema, span, "non-exhaustive 'when' on tuple; missing witness",
+            "handle all tuple combinations or add '_' arm", name, str_len(name)
+        )
+        return
+    }
+    if scrutKind == KindOpt {
+        let name: Ptr = if slot == 0 { "none" } else { "some(_)" }
+        emitDiag(
+            "E-TYP-004", DiagExitSema, span, "non-exhaustive 'when' on optional T?; missing witness",
+            "handle both 'some(v)' and 'none'", name, str_len(name)
+        )
+        return
+    }
+    if scrutKind == KindEnum and enumId >= 0 {
+        let name: InternId = varName(enumVarStart(enumId) + slot)
+        emitDiag(
+            "E-TYP-004", DiagExitSema, span, "non-exhaustive 'when' on enum; missing variant",
+            "handle all enum variants or add '_' arm", internPtr(name), internLen(name)
+        )
+    }
+}
+
+fn allCovered(covered: Ptr, count: i64) -> bool {
+    for i of 0..count {
+        if get8(covered + i) == 0 { return false }
+    }
+    return true
+}
+
+share fn checkWhenExhaustive(tree: Ptr, whenNode: CstNode, scrutType: TypeId) {
+    if isErrorType(scrutType) { return }
+    let base: TypeId   = stripSecType(scrutType)
+    let scrutKind: i64 = typeKind(base)
+
+    mut slots: i64      = 0
+    mut enumId: EnumId  = -1
+    if scrutKind == KindBool or scrutKind == KindOpt {
+        slots = 2
+    } else if scrutKind == KindEnum {
+        enumId = typeP1(base)
+        slots  = enumVarCount(enumId)
+    } else if scrutKind == KindTuple and typeExtraLen(base) == 2 {
+        if typeKind(stripSecType(typeExtraAt(base, 0))) == KindBool and
+           typeKind(stripSecType(typeExtraAt(base, 1))) == KindBool {
+            slots = 4
+        }
+    }
+
+    let covered: Ptr = if slots > 0 { mem_alloc(slots) } else { 0 }
+    if slots > 0 { mem_zero(covered, slots) }
+
+    mut full: bool = false
+    mut arm: CstNode = cstNext(tree, cstFirst(tree, whenNode))
+    while arm != 0 {
+        if cstKind(tree, arm) == NodeWhenArm {
+            let pat: CstNode    = cstNthChild(tree, arm, 0)
+            let hasGuard: bool  = cstChildCount(tree, arm) >= 3
+            if full {
+                emitDiag(
+                    "E-TYP-012", DiagExitSema, cstSpan(tree, arm), "unreachable dead arm in 'when' expression",
+                    "remove or reorder arm before wildcard '_'", 0, 0
+                )
+            } else if not hasGuard {
+                if slots > 0 {
+                    if not markCases(tree, pat, base, covered, slots, enumId) {
+                        emitDiag(
+                            "E-TYP-012", DiagExitSema, cstSpan(tree, arm),
+                            "unreachable redundant arm in 'when' expression", "pattern already covered by earlier arms",
+                            0, 0
+                        )
+                    }
+                    if allCovered(covered, slots) { full = true }
+                } else if isCatchall(tree, pat, enumId) {
+                    full = true
+                }
+            }
+        }
+        arm = cstNext(tree, arm)
+    }
+
+    if slots > 0 {
+        for i of 0..slots {
+            if get8(covered + i) == 0 {
+                reportMissing(tree, whenNode, scrutKind, enumId, i)
+                return
+            }
+        }
+    } else if not full {
+        emitDiag(
+            "E-TYP-004", DiagExitSema, cstSpan(tree, whenNode), "non-exhaustive 'when' expression on open domain",
+            "add a wildcard '_' default arm", 0, 0
+        )
+    }
+}

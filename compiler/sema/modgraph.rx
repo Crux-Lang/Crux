@@ -1,0 +1,310 @@
+// Module graph lookup, transitive `share summon` re-export resolution, conflict checks, and cycle detection.
+
+summon ./imports
+
+share struct OriginMatch {
+    found: bool,
+    file:  i64,
+    sym:   InternId
+}
+
+share enum QualTypeKind {
+    None,
+    Struct,
+    Enum,
+    Alias
+}
+
+share struct QualTypeHit {
+    kind: QualTypeKind,
+    id:   i64
+}
+
+// Resolve a module namespace alias (`h` in `h.httpTryParse(...)` or `math` in `math.sqrt(...)`).
+share fn resolveModuleNsImport(file: i64, aliasName: InternId) -> i64 {
+    for i of 0..normImportCount {
+        if not normImpActive(i) or normImpOwner(i) != file { continue }
+        let kind: ImportKind = normImpKind(i)
+        if (kind == ImportKind.ModuleNs or kind == ImportKind.Whole) and normImpLocal(i) == aliasName {
+            return i
+        }
+    }
+    return -1
+}
+
+// Find a selective import record in `file` binding `localName`.
+share fn findSelectiveImport(file: i64, localName: InternId) -> i64 {
+    for i of 0..normImportCount {
+        if not normImpActive(i) { continue }
+        if normImpOwner(i) == file and normImpKind(i) == ImportKind.Selective and
+           normImpLocal(i) == localName {
+            return i
+        }
+    }
+    return -1
+}
+
+// Follow `share summon` re-export chains transitively to find the original defining `(file, sym)`.
+share fn resolveReExportOrigin(modFile: i64, symName: InternId, depth: i64) -> OriginMatch {
+    if modFile < 0 or depth > 32 {
+        return OriginMatch { found: false, file: -1, sym: 0 }
+    }
+    if findFnInFile(modFile, symName, -1) >= 0 or
+       findGlobalInFile(modFile, symName) >= 0 or
+       findStructInFile(modFile, symName) >= 0 or
+       findEnumInFile(modFile, symName) >= 0 or
+       findAliasInFile(modFile, symName) >= 0 or
+       findSpecInFile(modFile, symName) >= 0 {
+        return OriginMatch { found: true, file: modFile, sym: symName }
+    }
+    for i of 0..normImportCount {
+        if not normImpActive(i) or not normImpIsShare(i) { continue }
+        if normImpOwner(i) != modFile { continue }
+        if normImpKind(i) == ImportKind.Selective and normImpLocal(i) == symName {
+            let imp: NormImport = normImportAt(i)
+            if imp.target >= 0 {
+                let hit: OriginMatch = resolveReExportOrigin(imp.target, imp.sym, depth + 1)
+                if hit.found { return hit }
+            }
+        }
+    }
+    return OriginMatch { found: false, file: -1, sym: 0 }
+}
+
+share fn resolveStructForFile(file: i64, name: InternId) -> i64 {
+    let local: i64 = findStructInFile(file, name)
+    if local >= 0 { return local }
+    let impIdx: i64 = findSelectiveImport(file, name)
+    if impIdx >= 0 {
+        let imp: NormImport = normImportAt(impIdx)
+        let orig: OriginMatch = resolveReExportOrigin(imp.target, imp.sym, 0)
+        if orig.found {
+            let sid: i64 = findStructInFile(orig.file, orig.sym)
+            if sid >= 0 {
+                markImportUsed(impIdx, DepClassDecl)
+                return sid
+            }
+        }
+    }
+    let fallback: i64 = findStruct(name)
+    if fallback >= 0 {
+        markImportChainUsed(file, structFile(fallback), DepClassDecl)
+    }
+    return fallback
+}
+
+share fn resolveEnumForFile(file: i64, name: InternId) -> i64 {
+    let local: i64 = findEnumInFile(file, name)
+    if local >= 0 { return local }
+    let impIdx: i64 = findSelectiveImport(file, name)
+    if impIdx >= 0 {
+        let imp: NormImport = normImportAt(impIdx)
+        let orig: OriginMatch = resolveReExportOrigin(imp.target, imp.sym, 0)
+        if orig.found {
+            let eid: i64 = findEnumInFile(orig.file, orig.sym)
+            if eid >= 0 {
+                markImportUsed(impIdx, DepClassDecl)
+                return eid
+            }
+        }
+    }
+    let fallback: i64 = findEnum(name)
+    if fallback >= 0 {
+        markImportChainUsed(file, enumFile(fallback), DepClassDecl)
+    }
+    return fallback
+}
+
+share fn resolveAliasForFile(file: i64, name: InternId) -> i64 {
+    let local: i64 = findAliasInFile(file, name)
+    if local >= 0 { return local }
+    let impIdx: i64 = findSelectiveImport(file, name)
+    if impIdx >= 0 {
+        let imp: NormImport = normImportAt(impIdx)
+        let orig: OriginMatch = resolveReExportOrigin(imp.target, imp.sym, 0)
+        if orig.found {
+            let aid: i64 = findAliasInFile(orig.file, orig.sym)
+            if aid >= 0 {
+                markImportUsed(impIdx, DepClassDecl)
+                return aid
+            }
+        }
+    }
+    let fallback: i64 = findAlias(name)
+    if fallback >= 0 {
+        markImportChainUsed(file, aliasFile(fallback), DepClassDecl)
+    }
+    return fallback
+}
+
+share fn resolveSpecForFile(file: i64, name: InternId) -> i64 {
+    let local: i64 = findSpecInFile(file, name)
+    if local >= 0 { return local }
+    let impIdx: i64 = findSelectiveImport(file, name)
+    if impIdx >= 0 {
+        let imp: NormImport = normImportAt(impIdx)
+        let orig: OriginMatch = resolveReExportOrigin(imp.target, imp.sym, 0)
+        if orig.found {
+            let spId: i64 = findSpecInFile(orig.file, orig.sym)
+            if spId >= 0 {
+                markImportUsed(impIdx, DepClassDecl)
+                return spId
+            }
+        }
+    }
+    let fallback: i64 = findSpec(name)
+    if fallback >= 0 {
+        markImportChainUsed(file, specFile(fallback), DepClassDecl)
+    }
+    return fallback
+}
+
+// Resolve a qualified module type `modAlias.TypeName`.
+share fn resolveQualTypeForFile(file: i64, modAlias: InternId, typeName: InternId) -> QualTypeHit {
+    let impIdx: i64 = resolveModuleNsImport(file, modAlias)
+    if impIdx < 0 {
+        return QualTypeHit { kind: QualTypeKind.None, id: -1 }
+    }
+    let targetFile: i64 = normImportAt(impIdx).target
+    let orig: OriginMatch = resolveReExportOrigin(targetFile, typeName, 0)
+    if not orig.found {
+        return QualTypeHit { kind: QualTypeKind.None, id: -1 }
+    }
+
+    let sid: i64 = findStructInFile(orig.file, orig.sym)
+    if sid >= 0 {
+        markImportUsed(impIdx, DepClassDecl)
+        return QualTypeHit { kind: QualTypeKind.Struct, id: sid }
+    }
+    let eid: i64 = findEnumInFile(orig.file, orig.sym)
+    if eid >= 0 {
+        markImportUsed(impIdx, DepClassDecl)
+        return QualTypeHit { kind: QualTypeKind.Enum, id: eid }
+    }
+    let aid: i64 = findAliasInFile(orig.file, orig.sym)
+    if aid >= 0 {
+        markImportUsed(impIdx, DepClassDecl)
+        return QualTypeHit { kind: QualTypeKind.Alias, id: aid }
+    }
+    return QualTypeHit { kind: QualTypeKind.None, id: -1 }
+}
+
+fn emitImportConflict(span: Span64, localName: InternId, pathA: Ptr, pathB: Ptr) {
+    let msgCap: i64 = 512
+    let buf: Ptr = mem_alloc(msgCap)
+    mut pos: i64 = appendBoundedText(buf, 0, msgCap, "duplicate imported binding (conflicts between ")
+    pos = appendBoundedText(buf, pos, msgCap, pathA)
+    pos = appendBoundedText(buf, pos, msgCap, " and ")
+    pos = appendBoundedText(buf, pos, msgCap, pathB)
+    pos = appendBoundedText(buf, pos, msgCap, ")")
+    set8(buf + pos, 0)
+    emitDiag(
+        "E-MOD-001", DiagExitSema, span, buf,
+        "rename one of the imports using '=>'",
+        internPtr(localName), internLen(localName)
+    )
+}
+
+// Verify no duplicate aliases, duplicate selective imports, or local-decl collisions exist.
+share fn verifyImportConflicts() {
+    for i of 0..normImportCount {
+        if not normImpActive(i) { continue }
+        let localA: InternId = normImpLocal(i)
+        if localA == IdEmpty { continue }
+        let ownerA: i64 = normImpOwner(i)
+        let kindA: ImportKind = normImpKind(i)
+
+        for j of (i + 1)..normImportCount {
+            if not normImpActive(j) { continue }
+            if normImpOwner(j) != ownerA or normImpLocal(j) != localA { continue }
+            let kindB: ImportKind = normImpKind(j)
+            if kindA == ImportKind.Whole and kindB == ImportKind.Whole { continue }
+            let impA: NormImport = normImportAt(i)
+            let impB: NormImport = normImportAt(j)
+            emitImportConflict(impB.span, localA, impA.origPath, impB.origPath)
+        }
+
+        if kindA == ImportKind.Selective {
+            if findFnInFile(ownerA, localA, -1) >= 0 or
+               findGlobalInFile(ownerA, localA) >= 0 or
+               findStructInFile(ownerA, localA) >= 0 or
+               findEnumInFile(ownerA, localA) >= 0 or
+               findAliasInFile(ownerA, localA) >= 0 {
+                let impA: NormImport = normImportAt(i)
+                emitImportConflict(impA.span, localA, impA.origPath, "local declaration")
+            }
+        }
+    }
+}
+
+struct CycleSearch {
+    state:    Ptr,
+    stack:    Ptr,
+    limit:    i64,
+    reported: bool
+}
+
+// DFS 3-color cycle detection across active module dependency edges.
+fn cycleDfs(u: i64, depth: i64, mut ctx: CycleSearch) -> bool {
+    set8(ctx.state + u, 1)
+    set64(ctx.stack + depth * 8, u)
+
+    for i of 0..normImportCount {
+        if not normImpActive(i) or normImpOwner(i) != u { continue }
+        let v: i64 = normImpTarget(i)
+        if v < 0 or v >= ctx.limit { continue }
+
+        let color: i64 = get8(ctx.state + v)
+        if color == 1 {
+            if not ctx.reported {
+                ctx.reported = true
+                let imp: NormImport = normImportAt(i)
+                let msgCap: i64 = 512
+                let msg: Ptr = mem_alloc(msgCap)
+                mut pos: i64 = appendBoundedText(msg, 0, msgCap, "circular module import detected: ")
+                mut startIdx: i64 = 0
+                for k of 0..(depth + 1) {
+                    if get64(ctx.stack + k * 8) == v {
+                        startIdx = k
+                        break
+                    }
+                }
+                for k of startIdx..(depth + 1) {
+                    pos = appendBoundedText(msg, pos, msgCap, moduleDisplayName(get64(ctx.stack + k * 8)))
+                    pos = appendBoundedText(msg, pos, msgCap, " -> ")
+                }
+                pos = appendBoundedText(msg, pos, msgCap, moduleDisplayName(v))
+                set8(msg + pos, 0)
+                emitDiag(
+                    "E-MOD-002", DiagExitSema, imp.span, msg,
+                    "break the cycle by moving shared declarations into a leaf module",
+                    0, 0
+                )
+            }
+            return true
+        }
+        if color == 0 {
+            if cycleDfs(v, depth + 1, ctx) { return true }
+        }
+    }
+
+    set8(ctx.state + u, 2)
+    return false
+}
+
+share fn detectImportCycles(fileCount: i64) -> bool {
+    if fileCount <= 0 { return false }
+    mut ctx: CycleSearch = CycleSearch {
+        state:    mem_alloc(fileCount),
+        stack:    mem_alloc(fileCount * 8),
+        limit:    fileCount,
+        reported: false
+    }
+    mem_zero(ctx.state, fileCount)
+    for f of 0..fileCount {
+        if get8(ctx.state + f) == 0 {
+            cycleDfs(f, 0, ctx)
+        }
+    }
+    return ctx.reported
+}

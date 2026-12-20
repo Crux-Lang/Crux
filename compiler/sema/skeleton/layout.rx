@@ -1,0 +1,23 @@
+// Capability authority bitmask constants shared across semantic analysis and module ceilings.
+
+summon sema/ops
+summon parse/module
+
+share const AuthNone: i64       = 0
+share const AuthIoStdout: i64   = 1
+share const AuthIoStdin: i64    = 2
+share const AuthIo: i64         = 3
+share const AuthFsRead: i64     = 4
+share const AuthFsWrite: i64    = 8
+share const AuthFsDelete: i64   = 16
+share const AuthFs: i64         = 28
+share const AuthNetConnect: i64 = 32
+share const AuthNetListen: i64  = 64
+share const AuthNet: i64        = 96
+share const AuthEnvRead: i64    = 128
+share const AuthEnv: i64        = 128
+share const AuthProcSpawn: i64  = 256
+share const AuthProcess: i64    = 256
+share const AuthClockRead: i64  = 512
+share const AuthClock: i64      = 512
+share const AuthRaw: i64        = 1024

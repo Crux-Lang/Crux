@@ -1,0 +1,282 @@
+summon {
+    core/bytes
+    core/blake3
+    seed/out/driver
+    seed/vm/exec
+}
+
+mut ffBuf: i64 = 0
+mut ffPos: i64 = 0
+mut ffCap: i64 = 0
+mut ffRng: i64 = 0
+
+fn ffNextU64() -> i64 {
+    mut x: i64 = ffRng
+    x = x ^ (x << 13)
+    x = x ^ ushr64(x, 7)
+    x = x ^ (x << 17)
+    ffRng = x
+    return x
+}
+
+fn ffRange(lo: i64, hi: i64) -> i64 {
+    if hi <= lo { return lo }
+    let span: i64 = hi - lo
+    let r: i64 = ffNextU64() & 0x7FFFFFFFFFFFFFFF
+    return lo + (r % span)
+}
+
+fn ffReset() -> i64 {
+    ffCap = 16384
+    ffBuf = mem_alloc(ffCap)
+    ffPos = 0
+    return 0
+}
+
+fn ffC(ch: i64) -> i64 {
+    if ffPos < ffCap {
+        set8(ffBuf + ffPos, ch & 255)
+        ffPos += 1
+    }
+    return 0
+}
+
+fn ffS(s: i64) -> i64 {
+    let n: i64 = str_len(s)
+    for i of 0..n { ffC(get8(s + i)) }
+    return 0
+}
+
+fn ffInt(v: i64) -> i64 {
+    if v == 0 { return ffC('0') }
+    mut x: i64 = v
+    if x < 0 { ffC('-') x = -x }
+    let d: i64 = mem_alloc(24)
+    mut n: i64 = 0
+    while x > 0 {
+        set8(d + n, '0' + (x % 10))
+        x = x / 10
+        n += 1
+    }
+    mut i: i64 = n - 1
+    while i >= 0 { ffC(get8(d + i)) i -= 1 }
+    return 0
+}
+
+fn ffOpStr(idx: i64) -> i64 {
+    when idx {
+        0 => { return " + " }
+        1 => { return " - " }
+        2 => { return " * " }
+        3 => { return " ^ " }
+        4 => { return " & " }
+        _ => { return " | " }
+    }
+}
+
+fn ffGenProgram(caseId: i64) -> i64 {
+    ffReset()
+    let c1: i64 = ffRange(3, 97)
+    let c2: i64 = ffRange(5, 89)
+    let c3: i64 = ffRange(2, 19)
+    let lim: i64 = ffRange(4, 15)
+    let op1: i64 = ffRange(0, 6)
+    let op2: i64 = ffRange(0, 6)
+    let divK: i64 = ffRange(2, 13)
+    let selC: i64 = ffRange(0, 2)
+
+    ffS("fn mix(a: i64, b: i64) -> i64 ") ffC(123) ffC(10)
+    ffS("    mut r: i64 = (a") ffS(ffOpStr(op1)) ffS("b) + ") ffInt(c1) ffC(10)
+    ffS("    if a > b ") ffC(123) ffS(" r = r") ffS(ffOpStr(op2)) ffInt(c2) ffS(" ") ffC(125)
+    ffS(" else ") ffC(123) ffS(" r = r + (b * ") ffInt(c3) ffS(") ") ffC(125) ffC(10)
+    ffS("    let m: i64 = (r & 3)\n")
+    ffS("    when m ") ffC(123) ffC(10)
+    ffS("        0 => ") ffC(123) ffS(" r += ") ffInt(c1 + 1) ffS(" ") ffC(125) ffC(10)
+    ffS("        1 => ") ffC(123) ffS(" r ^= ") ffInt(c2 + 3) ffS(" ") ffC(125) ffC(10)
+    ffS("        _ => ") ffC(123) ffS(" r = r / ") ffInt(divK) ffS(" + (r % ") ffInt(divK) ffS(") ") ffC(125) ffC(10)
+    ffS("    ") ffC(125) ffC(10)
+    ffS("    return r\n") ffC(125) ffC(10)
+
+    ffS("fn unused_dead_") ffInt(caseId) ffS("(x: i64) -> i64 ") ffC(123)
+    ffS(" return x * 1337 ") ffC(125) ffC(10)
+
+    ffS("fn main() -> i64 ") ffC(123) ffC(10)
+    ffS("    mut acc: i64 = ") ffInt(c1 * 7 + caseId) ffC(10)
+    ffS("    for i of 0..") ffInt(lim) ffS(" ") ffC(123) ffC(10)
+    ffS("        after ") ffC(123) ffS(" acc += 1 ") ffC(125) ffC(10)
+    ffS("        acc = mix(acc & 65535, i * ") ffInt(c3) ffS(" + ") ffInt(c2) ffS(")\n")
+    ffS("    ") ffC(125) ffC(10)
+    ffS("    let wa: u128 = ") ffInt(c1 * 1000003) ffC(10)
+    ffS("    let wb: u128 = ") ffInt(c2 * 1000033) ffC(10)
+    ffS("    let wc: u128 = ct_select(") ffInt(selC) ffS(", wa * wb + 17, wa + wb * 31)\n")
+    ffS("    let wr: u128 = wc % 97\n")
+    ffS("    let wlo: i64 = wr\n")
+    ffS("    let out: i64 = (acc + wlo) & 0x7FFFFFFF\n")
+    ffS("    return out % 199\n")
+    ffC(125) ffC(10)
+    ffC(0)
+    return ffPos - 1
+}
+
+share fn fuzzRunDifferential(count: i64, seed0: i64) -> i64 {
+    mut n: i64 = count
+    if n <= 0 { n = 10 }
+    if seed0 == 0 { ffRng = 0x5EED12349ABCDEF1 } else { ffRng = seed0 }
+
+    let srcP: i64 = "/tmp/crux_fuzz_case.rx"
+    let devP: i64 = "/tmp/crux_fuzz_dev"
+    let relP: i64 = "/tmp/crux_fuzz_rel"
+    let pArr: i64 = mem_alloc(8)
+    set64(pArr, srcP)
+    after {
+        os_unlink(srcP)
+        os_unlink(devP)
+        os_unlink(relP)
+    }
+
+    for i of 0..n {
+        let slen: i64 = ffGenProgram(i)
+        if not write_whole_file(srcP, ffBuf, slen, 420) { return 2 }
+
+        optRelease = false
+        optCacheDir = 0
+        if compileFiles("x86_64-linux-none", devP, pArr, 1) != 0 { return 10 }
+        let devExit: i64 = eiaRunElfFile(devP)
+        if devExit < 0 { return 11 }
+
+        optRelease = true
+        let relCompileRc: i64 = compileFiles("x86_64-linux-none", relP, pArr, 1)
+        optRelease = false
+        if relCompileRc != 0 { return 12 }
+        let relExit: i64 = eiaRunElfFile(relP)
+        if relExit < 0 { return 13 }
+
+        let vmExit: i64 = runOracleFile(srcP)
+        if devExit != relExit or devExit != vmExit {
+            put_err("FAIL fuzz case ")
+            put_err_int(i)
+            put_err(": dev=")
+            put_err_int(devExit)
+            put_err(" rel=")
+            put_err_int(relExit)
+            put_err(" vm=")
+            put_err_int(vmExit)
+            put_err("\n")
+            return 20
+        }
+    }
+    return 0
+}
+
+fn faultResealW128(img: i64, sz: i64) -> i64 {
+    let f: i64 = img + sz - 128
+    let codeLen: i64 = get32(f + 20)
+    let roLen: i64 = get32(f + 24)
+    let textOff: i64 = get32(f + 28)
+    let phoff: i64 = get64(img + 32)
+    let phent: i64 = get16(img + 54)
+    let phnum: i64 = get16(img + 56)
+    let hdrSz: i64 = phoff + phnum * phent
+    blake3_hash(img + textOff, codeLen, f + 32)
+    blake3_hash(img + hdrSz, roLen, f + 64)
+    blake3_hash(img, sz - 128, f + 96)
+    return 0
+}
+
+share fn faultRunRealBinarySuite() -> i64 {
+    let srcP: i64 = "/tmp/crux_fault_src.rx"
+    let binP: i64 = "/tmp/crux_fault_bin"
+    after {
+        os_unlink(srcP)
+        os_unlink(binP)
+    }
+
+    ffReset()
+    ffS("fn work(n: i64) -> i64 ") ffC(123)
+    ffS(" mut s: i64 = 0 for i of 0..n ") ffC(123) ffS(" s += i ") ffC(125)
+    ffS(" return s ") ffC(125) ffC(10)
+    ffS("fn main() -> i64 ") ffC(123) ffS(" return work(10) - 45 ") ffC(125) ffC(10)
+    if not write_whole_file(srcP, ffBuf, ffPos, 420) { return 0 }
+
+    let pArr: i64 = mem_alloc(8)
+    set64(pArr, srcP)
+    optRelease = false
+    optCacheDir = 0
+    if compileFiles("x86_64-linux-none", binP, pArr, 1) != 0 { return 0 }
+
+    let orig: i64 = read_whole_file(binP)
+    let sz: i64 = io_last_len
+    if orig == 0 or sz < 512 { return 0 }
+    if w128VerifyElfBuf(orig, sz) != W128_OK or eiaVerifyContainer(orig, sz) != EIA_OK { return 0 }
+
+    let tmp: i64 = mem_alloc(sz)
+    let f: i64 = orig + sz - 128
+    let textOff: i64 = get32(f + 28)
+    mut caught: i64 = 0
+
+    mem_copy(tmp, orig, sz)
+    set8(tmp + textOff, get8(tmp + textOff) ^ 1)
+    if w128VerifyElfBuf(tmp, sz) == W128_ERR_ELF_HASH and eiaVerifyContainer(tmp, sz) == EIA_ERR_SEAL {
+        caught += 1
+    }
+
+    mem_copy(tmp, orig, sz)
+    set32(tmp + 64 + 56 + 4, 7)
+    if w128VerifyElfBuf(tmp, sz) == W128_ERR_ELF_WX { caught += 1 }
+
+    mem_copy(tmp, orig, sz)
+    set32(tmp + 64 + 4, 5)
+    if w128VerifyElfBuf(tmp, sz) == W128_ERR_ELF_RO_EXEC { caught += 1 }
+
+    let shoff: i64 = get64(orig + 40)
+    let shent: i64 = get16(orig + 58)
+    let shnum: i64 = get16(orig + 60)
+    mut w64Off: i64 = 0
+    mut w64Sz: i64 = 0
+    for si of 0..shnum {
+        let sh: i64 = orig + shoff + si * shent
+        if get32(sh + 4) == SHT_CRUX_W64 {
+            w64Off = get64(sh + 24)
+            w64Sz = get64(sh + 32)
+            break
+        }
+    }
+
+    if w64Off > 0 and w64Sz >= W64_SIZE {
+        mem_copy(tmp, orig, sz)
+        let nblks: i64 = w64Sz / W64_SIZE
+        for bi of 0..nblks {
+            let b: i64 = tmp + w64Off + bi * W64_SIZE
+            if (get16(b + 10) & W128_FLAG_EXIT) != 0 {
+                set32(b + 12, 16)
+                break
+            }
+        }
+        faultResealW128(tmp, sz)
+        if w128VerifyElfBuf(tmp, sz) == W128_ERR_STACK_EXIT { caught += 1 }
+    }
+
+    if w64Off > 0 and w64Sz >= W64_SIZE {
+        mem_copy(tmp, orig, sz)
+        let b0: i64 = tmp + w64Off
+        let b0Off: i64 = get32(b0 + 4)
+        let b0Len: i64 = get16(b0 + 8)
+        set8(tmp + textOff + b0Off, 0xFA)
+        let h32: i64 = mem_alloc(32)
+        blake3_hash(tmp + textOff + b0Off, b0Len, h32)
+        set64(b0 + 40, get64(h32))
+        set64(b0 + 48, get64(h32 + 8))
+        faultResealW128(tmp, sz)
+        if w128VerifyElfBuf(tmp, sz) == W128_ERR_ISA_DECODE { caught += 1 }
+    }
+
+    mem_copy(tmp, orig, sz)
+    let eiaSh: i64 = tmp + shoff + 5 * shent
+    let eiaOff: i64 = get64(eiaSh + 24)
+    if eiaOff > 0 and eiaOff + 80 < sz - 128 {
+        set8(tmp + eiaOff + 72, get8(tmp + eiaOff + 72) ^ 1)
+        if eiaVerifyContainer(tmp, sz) == EIA_ERR_SEAL { caught += 1 }
+    }
+
+    return caught
+}

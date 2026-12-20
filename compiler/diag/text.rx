@@ -1,0 +1,576 @@
+// Plain-English diagnostic labels, `--explain` reference entries, and human-readable text rendering.
+//
+// Diagnostics always surface plain-English category labels (`type mismatch`, `capability denied`)
+// in CLI and IDE views while keeping stable internal error codes for JSON/CI consumers and `--explain`.
+
+summon {
+    bootstrap/core/bytes
+    ./store
+}
+
+share fn diagFriendlyLabel(code: Ptr) -> Ptr {
+    if code == 0 { return "error" }
+    let clen: ByteLen = str_len(code)
+    if str_eq(code, "E-MOD-001")           { return "import conflict" }
+    if str_eq(code, "E-MOD-002")           { return "import cycle" }
+    if str_eq(code, "E-MOD-003")           { return "capability denied" }
+    if str_eq(code, "E-EOP-001")           { return "capability denied" }
+    if str_eq(code, "E-RES-001") or str_eq(code, "E-RES-002") { return "undefined name" }
+    if str_eq(code, "E-RES-003")           { return "module not found" }
+    if str_eq(code, "E-RES-004") or str_eq(code, "E-RES-005") { return "duplicate name" }
+    if str_eq(code, "E-RES-006")           { return "private symbol" }
+    if str_eq(code, "E-TYP-001")           { return "type mismatch" }
+    if str_eq(code, "E-TYP-002")           { return "invalid arguments" }
+    if str_eq(code, "E-TYP-003")           { return "immutable value" }
+    if str_eq(code, "E-TYP-004")           { return "missing match case" }
+    if str_eq(code, "E-TYP-005")           { return "missing spec method" }
+    if str_eq(code, "E-TYP-006")           { return "unknown field" }
+    if str_eq(code, "E-TYP-007") or str_eq(code, "E-TYP-008") { return "error handling" }
+    if str_eq(code, "E-TYP-009")           { return "unwrap optional" }
+    if clen >= 6 and (mem_eq(code, "E-LEX-", 6) or mem_eq(code, "E-SYN-", 6)) { return "syntax" }
+    if clen >= 6 and mem_eq(code, "E-TYP-", 6) { return "type error" }
+    if clen >= 6 and mem_eq(code, "E-MOD-", 6) { return "import error" }
+    if clen >= 6 and mem_eq(code, "E-SEC-", 6) { return "security" }
+    if clen >= 6 and mem_eq(code, "E-EOP-", 6) { return "memory safety" }
+    if clen >= 6 and mem_eq(code, "E-ERR-", 6) { return "error handling" }
+    if clen >= 6 and mem_eq(code, "E-LNK-", 6) { return "link error" }
+    if clen >= 6 and mem_eq(code, "E-EIA-", 6) { return "integrity check" }
+    if clen >= 6 and mem_eq(code, "E-CAP-", 6) { return "capacity limit" }
+    if clen >= 5 and mem_eq(code, "E-CE", 4)   { return "compile-time eval" }
+    if clen >= 5 and mem_eq(code, "E-OS-", 5)  { return "zero-ABI rule" }
+    if clen >= 7 and mem_eq(code, "W-DEAD-", 7) { return "unused code" }
+    if clen >= 2 and get8(code) == 'W'         { return "warning" }
+    return "error"
+}
+
+fn fmtExplain(summary: Ptr, fix: Ptr) -> Ptr {
+    let slen: ByteLen = str_len(summary)
+    let flen: ByteLen = str_len(fix)
+    let out: Ptr = mem_alloc(slen + flen + 8)
+    mem_copy(out, summary, slen)
+    mem_copy(out + slen, "\nFix: ", 6)
+    mem_copy(out + slen + 6, fix, flen)
+    set8(out + slen + 6 + flen, '\n')
+    set8(out + slen + 6 + flen + 1, 0)
+    return out
+}
+
+fn lookupLexSynExplain(code: Ptr) -> Ptr {
+    if str_eq(code, "E-LEX-001") {
+        return fmtExplain(
+            "Invalid UTF-8 byte sequence.",
+            "Re-save source as valid UTF-8."
+        )
+    }
+    if str_eq(code, "E-LEX-002") {
+        return fmtExplain(
+            "Forbidden Unicode BiDi or invisible control character.",
+            "Remove Trojan Source overrides and zero-width characters."
+        )
+    }
+    if str_eq(code, "E-LEX-003") {
+        return fmtExplain(
+            "Forbidden NUL byte in source text.",
+            "Remove raw 0x00 bytes from source files."
+        )
+    }
+    if str_eq(code, "E-LEX-004") {
+        return fmtExplain(
+            "Unterminated string, char, or nested /* ... */ block comment.",
+            "Close every literal and block comment cleanly."
+        )
+    }
+    if str_eq(code, "E-LEX-005") {
+        return fmtExplain(
+            "Malformed numeric or float literal.",
+            "Provide valid digits after 0x/0b/decimal point/exponent."
+        )
+    }
+    if str_eq(code, "E-LEX-006") {
+        return fmtExplain(
+            "Integer literal exceeds 1024-bit maximum width.",
+            "Constant integers must fit within u1024."
+        )
+    }
+    if str_eq(code, "E-LEX-007") {
+        return fmtExplain(
+            "Invalid character literal or escape sequence.",
+            "Use a single valid character or standard escape."
+        )
+    }
+    if str_eq(code, "E-LEX-008") {
+        return fmtExplain(
+            "Unknown compile-time unit suffix.",
+            "Use canonical byte/time units (B, KB, MB, GB, TB, ns, us, ms, s, m, h)."
+        )
+    }
+    if str_eq(code, "E-SYN-001") or str_eq(code, "syntax") {
+        return fmtExplain(
+            "Syntax error: unexpected token in expression, statement, or import.",
+            "Check Crux syntax ('mut', 'and'/'or'/'not', 'when', slash paths in 'summon')."
+        )
+    }
+    if str_eq(code, "E-SYN-002") {
+        return fmtExplain(
+            "Syntax error: invalid top-level declaration or malformed type expression.",
+            "Check fn/struct/enum/spec/alias/const/summon syntax."
+        )
+    }
+    if str_eq(code, "E-SYN-003") {
+        return fmtExplain(
+            "Syntax error: duplicate wildcard '_' arm in 'when'.",
+            "Keep at most one '_' default arm per 'when' expression."
+        )
+    }
+    if str_eq(code, "E-SYN-004") {
+        return fmtExplain(
+            "Syntax error: chained comparison is forbidden.",
+            "Write 'a < b and b < c' instead of 'a < b < c'."
+        )
+    }
+    if str_eq(code, "E-SYN-005") {
+        return fmtExplain(
+            "Syntax error: assignment is statement-only and forbidden inside expressions.",
+            "Move '=' out of conditions; use '==' for equality."
+        )
+    }
+    if str_eq(code, "E-SYN-006") {
+        return fmtExplain(
+            "Syntax error: 'break' or 'continue' outside a loop.",
+            "Place 'break'/'continue' inside a 'while' or 'for' loop."
+        )
+    }
+    if str_eq(code, "E-SYN-007") {
+        return fmtExplain(
+            "Syntax error: 'ensure' else-branch must diverge.",
+            "End the 'ensure cond else' block with return, fail, break, continue, or panic."
+        )
+    }
+    if str_eq(code, "E-SYN-008") {
+        return fmtExplain(
+            "Syntax error: invalid 'as' cast usage.",
+            "Use explicit conversion methods like x.to_i64() instead of 'as'."
+        )
+    }
+    if str_eq(code, "E-SYN-009") {
+        return fmtExplain(
+            "Syntax error: unclosed string interpolation expression.",
+            "Close every interpolation expression or double braces to escape."
+        )
+    }
+    if str_eq(code, "E-SYN-010") {
+        return fmtExplain(
+            "Syntax error: invalid pattern syntax in 'when' arm.",
+            "Use literals, ranges (a..=b), or-patterns (a | b), enum/struct patterns, or '_'."
+        )
+    }
+    return 0
+}
+
+fn lookupResTypeExplain(code: Ptr) -> Ptr {
+    if str_eq(code, "E-RES-001") or str_eq(code, "undefined name") {
+        return fmtExplain(
+            "Undefined name: variable, type, or identifier not found in scope.",
+            "Declare before use, summon its module, or check spelling."
+        )
+    }
+    if str_eq(code, "E-RES-002") {
+        return fmtExplain(
+            "Undefined function or method.",
+            "Define the function/method or summon the module exporting it."
+        )
+    }
+    if str_eq(code, "E-RES-003") or str_eq(code, "module not found") {
+        return fmtExplain(
+            "Module not found: source file or summoned module does not exist.",
+            "Verify the relative ('./', '../') or project-root module path."
+        )
+    }
+    if str_eq(code, "E-RES-004") or str_eq(code, "duplicate name") {
+        return fmtExplain(
+            "Duplicate name: field, method, or declaration already exists in scope.",
+            "Rename or remove the duplicate declaration."
+        )
+    }
+    if str_eq(code, "E-RES-005") {
+        return fmtExplain(
+            "Duplicate declaration in the same scope.",
+            "Rename or remove the duplicate symbol."
+        )
+    }
+    if str_eq(code, "E-RES-006") or str_eq(code, "private symbol") {
+        return fmtExplain(
+            "Private symbol: accessing a non-shared symbol from another module.",
+            "Mark the declaration with 'share' in its defining module."
+        )
+    }
+    if str_eq(code, "E-MOD-001") or str_eq(code, "import conflict") {
+        return fmtExplain(
+            "Import conflict: duplicate imported module alias or symbol name.",
+            "Rename one import with '=>', e.g. std/fmt/json [parse => parseJson]."
+        )
+    }
+    if str_eq(code, "E-MOD-002") or str_eq(code, "import cycle") {
+        return fmtExplain(
+            "Import cycle: circular module dependency detected across summon declarations.",
+            "Extract shared declarations into a leaf module so imports form a DAG."
+        )
+    }
+    if str_eq(code, "E-MOD-003") or str_eq(code, "capability denied") {
+        return fmtExplain(
+            "Capability denied: function or dependency exceeds its granted capability ceiling.",
+            "Grant the capability in the enclosing 'with' clause or remove the privileged call."
+        )
+    }
+    if str_eq(code, "E-MOD-004") or str_eq(code, "import error") {
+        return fmtExplain(
+            "Import error: wildcard '[*]' imports are not allowed in Crux.",
+            "Use a qualified module alias or list explicit symbols '[a, b]'."
+        )
+    }
+    if str_eq(code, "E-MOD-005") {
+        return fmtExplain(
+            "Import error: relative module path escapes above the project root.",
+            "Keep '../' paths inside the project root or use a package-root path."
+        )
+    }
+    if str_eq(code, "E-MOD-006") {
+        return fmtExplain(
+            "Import error: invalid nested module path inside summon group.",
+            "Use child segments or bare '.' for the parent module."
+        )
+    }
+    if str_eq(code, "E-MOD-007") {
+        return fmtExplain(
+            "Import error: directory prefix group cannot have a '=>' alias.",
+            "Alias the parent module inside the group with '. => alias'."
+        )
+    }
+    if str_eq(code, "E-TYP-001") or str_eq(code, "type mismatch") or str_eq(code, "type error") {
+        return fmtExplain(
+            "Type mismatch between expected and actual expression.",
+            "Convert explicitly (Crux has no implicit numeric coercion)."
+        )
+    }
+    if str_eq(code, "E-TYP-002") or str_eq(code, "invalid arguments") {
+        return fmtExplain(
+            "Invalid arguments: wrong argument count or unknown named argument.",
+            "Match the callee's parameter list and names."
+        )
+    }
+    if str_eq(code, "E-TYP-003") or str_eq(code, "immutable value") {
+        return fmtExplain(
+            "Immutable value: cannot mutate a 'let' binding, const, or read-only receiver.",
+            "Use 'mut name = ...' or 'mut fn Type.method(...)'."
+        )
+    }
+    if str_eq(code, "E-TYP-004") or str_eq(code, "missing match case") {
+        return fmtExplain(
+            "Missing match case: non-exhaustive 'when' expression.",
+            "Handle every missing variant or add a '_' default arm."
+        )
+    }
+    if str_eq(code, "E-TYP-005") or str_eq(code, "missing spec method") {
+        return fmtExplain(
+            "Missing spec method: type does not satisfy its required 'spec' contract.",
+            "Implement every required method signature and declare ': Spec'."
+        )
+    }
+    if str_eq(code, "E-TYP-006") or str_eq(code, "unknown field") {
+        return fmtExplain(
+            "Unknown field: struct field or member does not exist.",
+            "Check the struct definition and field spelling."
+        )
+    }
+    if str_eq(code, "E-TYP-007") or str_eq(code, "error handling") {
+        return fmtExplain(
+            "Error handling: postfix '?' used without a compatible '! Error' return type.",
+            "Add '! ErrType' to the function signature or handle with 'catch'."
+        )
+    }
+    if str_eq(code, "E-TYP-008") {
+        return fmtExplain(
+            "Error handling: ignored fallible 'T ! E' result.",
+            "Propagate with '?' or recover explicitly with 'catch'."
+        )
+    }
+    if str_eq(code, "E-TYP-009") or str_eq(code, "unwrap optional") {
+        return fmtExplain(
+            "Optional value 'T?' used without unwrapping or narrowing.",
+            "Narrow with 'if x != none', coalesce with '??', or match with 'when'."
+        )
+    }
+    if str_eq(code, "E-TYP-010") {
+        return fmtExplain(
+            "Invalid indexing 'a[i]' on non-indexable type or non-integer index.",
+            "Index only slices [T], fixed arrays [T; N], or str with an integer index."
+        )
+    }
+    if str_eq(code, "E-TYP-011") {
+        return fmtExplain(
+            "Generic arity mismatch or recursive infinite-size struct.",
+            "Supply all generic type parameters and break cycles via handles or pointers."
+        )
+    }
+    if str_eq(code, "E-TYP-012") {
+        return fmtExplain(
+            "Unreachable dead arm in 'when' pattern matrix.",
+            "Reorder or remove shadowed arms."
+        )
+    }
+    if str_eq(code, "E-ERR-003") {
+        return fmtExplain(
+            "Invalid 'fail' usage (infallible function or incompatible '! Error' type).",
+            "Add a matching '! ErrType' to the function signature or handle locally."
+        )
+    }
+    return 0
+}
+
+fn lookupSafetyExplain(code: Ptr) -> Ptr {
+    if str_eq(code, "E-EOP-001") {
+        return fmtExplain(
+            "Capability denied: missing required 'with <capability>' declaration.",
+            "Declare 'with io/fs/net/clock/raw' on the function or wrap in a capability scope."
+        )
+    }
+    if str_eq(code, "E-EOP-002") or str_eq(code, "memory safety") {
+        return fmtExplain(
+            "Memory safety: value escapes its lexical 'with extent' lifetime scope.",
+            "Allocate into an outer extent or copy an owned value out."
+        )
+    }
+    if str_eq(code, "E-EOP-003") {
+        return fmtExplain(
+            "Memory safety: overlapping mutable borrow at call site.",
+            "Pass disjoint fields instead of aliasing the same path."
+        )
+    }
+    if str_eq(code, "E-EOP-004") {
+        return fmtExplain(
+            "Memory safety: use of value after ownership moved via 'pass'.",
+            "Stop reading the binding after 'pass' or clone before moving."
+        )
+    }
+    if str_eq(code, "E-EOP-005") {
+        return fmtExplain(
+            "Memory safety: escaping closure captures stack-borrowed variable.",
+            "Move owned values via 'pass' or capture an extent handle."
+        )
+    }
+    if str_eq(code, "E-EOP-006") {
+        return fmtExplain(
+            "Memory safety: 'spawn' used outside a structured 'with' concurrency scope.",
+            "Wrap concurrent child tasks in a lexical 'with' block."
+        )
+    }
+    if str_eq(code, "E-EOP-007") {
+        return fmtExplain(
+            "Memory safety: raw memory or syscall operation outside 'unchecked'.",
+            "Quarantine low-level pointer/syscall operations inside 'unchecked'."
+        )
+    }
+    if str_eq(code, "E-SEC-001") or str_eq(code, "security") {
+        return fmtExplain(
+            "Security: timing side-channel from branching on a 'secret' value.",
+            "Use constant-time 'ct_select' or explicitly declassify with 'release_secret(x)'."
+        )
+    }
+    if str_eq(code, "E-SEC-002") {
+        return fmtExplain(
+            "Security: timing side-channel from division/modulo on a 'secret' operand.",
+            "Avoid '/' and '%' on secret values or declassify via 'release_secret(x)'."
+        )
+    }
+    if str_eq(code, "E-SEC-003") {
+        return fmtExplain(
+            "Security: 'secret' value escapes to a public sink.",
+            "Keep secrets in secret-typed bindings or declassify explicitly."
+        )
+    }
+    if str_eq(code, "E-SEC-004") {
+        return fmtExplain(
+            "Security: untrusted 'taint' value reaches a trusted sink without sanitization.",
+            "Validate and sanitize through 'bless_clean(x)' before trusted use."
+        )
+    }
+    if str_eq(code, "E-SEC-005") {
+        return fmtExplain(
+            "Security: cache timing side-channel from indexing with a 'secret' index.",
+            "Replace table lookup with a constant-time scan or declassify explicitly."
+        )
+    }
+    if str_eq(code, "E-SEC-006") {
+        return fmtExplain(
+            "Security: secret-dependent memory allocation or variable loop bound.",
+            "Use public fixed sizes for buffers and iteration bounds."
+        )
+    }
+    if str_eq(code, "E-OS-002") or str_eq(code, "zero-ABI rule") {
+        return fmtExplain(
+            "Zero-ABI rule: raw syscall is forbidden inside a portable zero-ABI scope.",
+            "Use a portable std/rt wrapper instead of calling syscall directly."
+        )
+    }
+    if str_eq(code, "E-CE1-001") or str_eq(code, "compile-time eval") {
+        return fmtExplain(
+            "Compile-time eval: unhandled 'fail' escalated during const/bake evaluation.",
+            "Handle with 'catch' or fix the compile-time input."
+        )
+    }
+    if str_eq(code, "E-CE2-001") {
+        return fmtExplain(
+            "Compile-time eval: trap in const/bake (panic, div-by-zero, overflow, bounds).",
+            "Validate inputs or use checked operations returning T ! E."
+        )
+    }
+    if str_eq(code, "E-CE4-001") {
+        return fmtExplain(
+            "Compile-time eval: side effects (io/fs/net/clock/raw) forbidden in const/bake.",
+            "Remove I/O or system calls from pure compile-time code."
+        )
+    }
+    if str_eq(code, "E-CE5-001") {
+        return fmtExplain(
+            "Compile-time eval: deterministic step or memory limit exceeded.",
+            "Bound compile-time loops or move heavy work to runtime."
+        )
+    }
+    if str_eq(code, "E-CE6-001") {
+        return fmtExplain(
+            "Compile-time eval: non-deterministic operation in const/bake.",
+            "Keep compile-time math target-independent."
+        )
+    }
+    if str_eq(code, "E-CE7-001") {
+        return fmtExplain(
+            "Compile-time eval: cyclic const/bake dependency detected.",
+            "Break the circular constant definition."
+        )
+    }
+    if str_eq(code, "E-LNK-001") or str_eq(code, "link error") {
+        return fmtExplain(
+            "Link error: missing entry point 'main' or unresolved link symbol.",
+            "Define 'fn main()' or include the defining module."
+        )
+    }
+    if str_eq(code, "E-CAP-001") or str_eq(code, "capacity limit") {
+        return fmtExplain(
+            "Capacity limit: compiler extent or static table capacity exceeded.",
+            "Increase extent budget or split oversized compilation unit."
+        )
+    }
+    return 0
+}
+
+share fn lookupExplain(code: Ptr) -> Ptr {
+    let a: Ptr = lookupLexSynExplain(code)
+    if a != 0 { return a }
+    let b: Ptr = lookupResTypeExplain(code)
+    if b != 0 { return b }
+    return lookupSafetyExplain(code)
+}
+
+const TextOutCap: ByteLen  = 65536
+const SnapshotMax: ByteLen = 4095
+
+fn appendHeader(rec: DiagRecord, file: i64, loc: DiagLoc) {
+    let label: Ptr = diagFriendlyLabel(rec.code)
+
+    when rec.severity {
+        DiagSeverity.Warning => { diagPutStr("warning (") }
+        _                    => { diagPutStr("error (") }
+    }
+    diagPutStr(label)
+    diagPutStr("): ")
+    if rec.message != 0 and str_len(rec.message) > 0 {
+        let c0: i64 = get8(rec.message)
+        if c0 >= 'a' and c0 <= 'z' {
+            diagPutChar(c0 - 32)
+            diagPutSlice(rec.message + 1, str_len(rec.message) - 1)
+        } else {
+            diagPutStr(rec.message)
+        }
+    }
+    if rec.symbol != 0 and rec.symbolLen > 0 {
+        diagPutStr(" '")
+        diagPutSlice(rec.symbol, rec.symbolLen)
+        diagPutChar('\'')
+    }
+    diagPutChar('\n')
+
+    diagPutStr(" --> ")
+    diagPutStr(diagFileName(file))
+    diagPutChar(':')
+    diagPutInt(loc.line)
+    diagPutChar(':')
+    diagPutInt(loc.col)
+    diagPutChar('\n')
+}
+
+fn appendSnippet(file: i64, loc: DiagLoc, width: i64) {
+    let buf: Ptr     = diagFileBuf(file)
+    let len: ByteLen = diagFileLen(file)
+    if buf == 0 or loc.lineEnd > len or loc.lineEnd < loc.lineStart { return }
+
+    diagPutStr("  |\n")
+    diagPutInt(loc.line)
+    diagPutStr(" | ")
+    diagPutSlice(buf + loc.lineStart, loc.lineEnd - loc.lineStart)
+    diagPutChar('\n')
+    diagPutStr("  | ")
+
+    mut pad: i64 = loc.col - 1
+    if pad < 0   { pad = 0 }
+    if pad > 120 { pad = 120 }
+    for step of 0..pad { diagPutChar(' ') }
+
+    mut carets: i64 = width
+    if carets < 1  { carets = 1 }
+    if carets > 64 { carets = 64 }
+    for step of 0..carets { diagPutChar('^') }
+    diagPutChar('\n')
+}
+
+fn appendOneText(idx: i64) {
+    let rec: DiagRecord = diagAt(idx)
+    let file: i64       = spanFile(rec.span)
+    let loc: DiagLoc    = resolveDiagLoc(file, spanOffset(rec.span))
+
+    appendHeader(rec, file, loc)
+    appendSnippet(file, loc, spanLen(rec.span))
+    if rec.hint != 0 {
+        diagPutStr("  = help: ")
+        diagPutStr(rec.hint)
+        diagPutChar('\n')
+    }
+}
+
+share fn formatDiagsText() -> Ptr {
+    diagBeginBuf(TextOutCap)
+    for i of 0..diagCount() {
+        appendOneText(i)
+    }
+    return diagFinishBuf()
+}
+
+share fn saveDiagSnapshot(ptr: Ptr, len: ByteLen) {
+    if diagSavedBuf == 0 { return }
+    mut count: ByteLen = len
+    if count > SnapshotMax { count = SnapshotMax }
+    if count < 0 { count = 0 }
+    if count > 0 and ptr != 0 { mem_copy(diagSavedBuf, ptr, count) }
+    set8(diagSavedBuf + count, 0)
+    diagSavedLen = count
+}
+
+// Look up the explanation text for a diagnostic code and set `diagOutLen`.
+share fn explainDiagText(code: Ptr) -> Ptr {
+    let out: Ptr = lookupExplain(code)
+    if out == 0 {
+        diagOutLen = 0
+        return 0
+    }
+    diagOutLen = str_len(out)
+    return out
+}

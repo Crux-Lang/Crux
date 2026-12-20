@@ -1,0 +1,295 @@
+summon ./ast
+
+// Lookup output slots for enum values and type aliases
+share mut foundVal: i64  = 0
+share mut foundType: i64 = 0
+
+// Type bit-width and qualifier predicates
+share fn typeBits(ty: i64) -> i64       { return ty & 0xFFFF }
+share fn typeSigned(ty: i64) -> i64     { return (ty >> 16) & 1 }
+share fn typeIsLit(ty: i64) -> bool     { return ((ty >> 17) & 1) != 0 }
+share fn typeIsSecret(ty: i64) -> bool  { return ((ty >> 18) & 1) != 0 }
+share fn typeIsTaint(ty: i64) -> bool   { return ((ty >> 19) & 1) != 0 }
+share fn typeSecBits(ty: i64) -> i64    { return ty & (TySecretBit | TyTaintBit) }
+share fn typeWide(ty: i64) -> bool      { return (ty & 0xFFFF) > 64 }
+share fn typeConcrete(ty: i64) -> i64   { return ty & 0x1FFFF }
+
+// Compute minimal bit length (>= 65) of 1024-bit integer
+share fn limbsBitLen(big: Ptr) -> i64 {
+    mut idx: i64 = 15
+    while idx >= 0 {
+        let word: i64 = get64(big + idx * 8)
+        if word != 0 {
+            mut bit: i64 = 63
+            while bit > 0 {
+                if (ushr64(word, bit) & 1) != 0 { break }
+                bit -= 1
+            }
+            let width: i64 = idx * 64 + bit + 1
+            if width < 65 { return 65 }
+            return width
+        }
+        idx -= 1
+    }
+    return 65
+}
+
+// Combine operand types while preserving security qualifiers
+share fn combineTypes(a: i64, b: i64) -> i64 {
+    let sec: i64 = typeSecBits(a) | typeSecBits(b)
+    let aLit: bool = typeIsLit(a)
+    let bLit: bool = typeIsLit(b)
+    let aBits: i64 = typeBits(a)
+    let bBits: i64 = typeBits(b)
+
+    if aLit and bLit {
+        if typeWide(a) or typeWide(b) {
+            let maxBits: i64 = if bBits > aBits { bBits } else { aBits }
+            if typeSigned(a) == 1 or typeSigned(b) == 1 { return (0x10000 | maxBits) | sec }
+            return maxBits | sec
+        }
+        if typeSigned(a) == 0 or typeSigned(b) == 0 { return TyU64 | sec }
+        return TyI64 | sec
+    }
+    if aLit {
+        if typeWide(a) and aBits > bBits { return typeConcrete(a) | sec }
+        if typeConcrete(a) == TyU64 and bBits <= 64 and (bBits < 64 or typeSigned(b) == 1) { return TyU64 | sec }
+        return typeConcrete(b) | sec
+    }
+    if bLit {
+        if typeWide(b) and bBits > aBits { return typeConcrete(b) | sec }
+        if typeConcrete(b) == TyU64 and aBits <= 64 and (aBits < 64 or typeSigned(a) == 1) { return TyU64 | sec }
+        return typeConcrete(a) | sec
+    }
+    if aBits > bBits { return typeConcrete(a) | sec }
+    if bBits > aBits { return typeConcrete(b) | sec }
+    if typeSigned(a) == 0 or typeSigned(b) == 0 { return aBits | sec }
+    return typeConcrete(a) | sec
+}
+
+share fn findEnumType(name: Ptr, len: ByteLen) -> bool {
+    for i of 0..parseEnumCount {
+        let entry: Ptr = parseEnums + i * 40
+        if bytes_id_eq(get64(entry + 0), get64(entry + 8), name, len) { return true }
+    }
+    return false
+}
+
+// Look up enum variant value into foundVal
+share fn findEnumVariant(ename: Ptr, elen: ByteLen, vname: Ptr, vlen: ByteLen) -> bool {
+    for i of 0..parseEnumCount {
+        let entry: Ptr = parseEnums + i * 40
+        if bytes_id_eq(get64(entry + 0), get64(entry + 8), ename, elen) {
+            if bytes_id_eq(get64(entry + 16), get64(entry + 24), vname, vlen) {
+                foundVal = get64(entry + 32)
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// Look up type alias into foundType
+share fn findAlias(name: Ptr, len: ByteLen) -> bool {
+    for i of 0..parseAliasCount {
+        let entry: Ptr = parseAliases + i * 24
+        if bytes_id_eq(get64(entry + 0), get64(entry + 8), name, len) {
+            foundType = get64(entry + 16)
+            return true
+        }
+    }
+    return false
+}
+
+share fn findConst(name: Ptr, len: ByteLen, outBuf: Ptr) -> bool {
+    for i of 0..parseConstCount {
+        let entry: Ptr = parseConsts + i * 32
+        if bytes_id_eq(get64(entry + 0), get64(entry + 8), name, len) {
+            mem_copy(outBuf, get64(entry + 16), 128)
+            return true
+        }
+    }
+    return false
+}
+
+share fn registerConst(name: Ptr, len: ByteLen, buf: Ptr, ty: i64) -> i64 {
+    if parseConstCount >= 1024 { return 0 }
+    let copy: Ptr = mem_alloc(128)
+    mem_copy(copy, buf, 128)
+    let entry: Ptr = parseConsts + parseConstCount * 32
+    set64(entry + 0, name)
+    set64(entry + 8, len)
+    set64(entry + 16, copy)
+    set64(entry + 24, ty)
+    parseConstCount += 1
+    return 0
+}
+
+fn parseIntWidth(text: Ptr, len: ByteLen, signed: i64) -> i64 {
+    if len > 2 and get8(text + 1) == '0' {
+        parseFail("E-SYN-002", 21, prevSpan(), len, "leading zero in integer type width", 0, text, len)
+        return TyI64
+    }
+    mut bits: i64 = 0
+    for i of 1..len {
+        let dig: i64 = get8(text + i)
+        if dig < '0' or dig > '9' {
+            parseFail("E-SYN-002", 21, prevSpan(), len, "unknown type name", 0, text, len)
+            return TyI64
+        }
+        bits = bits * 10 + (dig - '0')
+    }
+    if bits > 1024 or (signed == 1 and bits == 0) {
+        parseFail("E-SYN-002", 21, prevSpan(), len, "integer width out of range (u0..u1024, i1..i1024)", 0, text, len)
+        return TyI64
+    }
+    return (signed << 16) | bits
+}
+
+share fn parseTypeName(text: Ptr, len: ByteLen) -> i64 {
+    if word_eq(text, 0, len, "bool")  { return TyBool }
+    if word_eq(text, 0, len, "usize") { return parseWordBits & 0xFFFF }
+    if word_eq(text, 0, len, "isize") { return 0x10000 | (parseWordBits & 0xFFFF) }
+    if findAlias(text, len) { return foundType }
+    if findEnumType(text, len) { return TyI64 }
+    if len < 2 or len > 5 {
+        parseFail("E-SYN-002", 21, prevSpan(), len, "unknown type name", "use bool, usize, isize, u0..u1024, i1..i1024, alias, or enum", text, len)
+        return TyI64
+    }
+    let lead: i64 = get8(text)
+    if lead == 'i' { return parseIntWidth(text, len, 1) }
+    if lead == 'u' { return parseIntWidth(text, len, 0) }
+    parseFail("E-SYN-002", 21, prevSpan(), len, "unknown type name", "use integer type u0..u1024 or i1..i1024", text, len)
+    return TyI64
+}
+
+share fn parseType() -> i64 {
+    mut qual: i64 = 0
+    while true {
+        if matchTok(Tok.Secret) { qual |= TySecretBit }
+        else if matchTok(Tok.Taint) { qual |= TyTaintBit }
+        else { break }
+    }
+    let idx: i64 = expectTok(Tok.Id)
+    if parseErr != 0 { return TyI64 }
+    return parseTypeName(lexText(idx), lexLen(idx)) | qual
+}
+
+share fn parseOptType() -> i64 {
+    if matchTok(Tok.Colon) { return parseType() }
+    return TyI64
+}
+
+share fn normU1024(buf: Ptr, ty: i64) -> i64 {
+    let bits: i64 = typeBits(ty)
+    let signed: i64 = typeSigned(ty)
+    if bits == 1024 { return 0 }
+    if bits == 0 {
+        mem_zero(buf, 128)
+        return 0
+    }
+    let limb: i64 = bits >> 6
+    let rem: i64 = bits & 63
+    mut fill: i64 = 0
+    mut start: i64 = limb
+
+    if rem == 0 {
+        if signed == 1 and get64(buf + (limb - 1) * 8) < 0 { fill = -1 }
+    } else {
+        mut val: i64 = get64(buf + limb * 8)
+        if signed == 1 {
+            let shift: i64 = 64 - rem
+            val = (val << shift) >> shift
+            if val < 0 { fill = -1 }
+        } else {
+            val = val & ((1 << rem) - 1)
+        }
+        set64(buf + limb * 8, val)
+        start = limb + 1
+    }
+    for i of start..16 { set64(buf + i * 8, fill) }
+    return 0
+}
+
+share fn limbsNeg(buf: Ptr) -> i64 {
+    mut borrow: i64 = 0
+    for i of 0..16 {
+        let word: i64 = get64(buf + i * 8)
+        let res: i64 = -word - borrow
+        borrow = if word != 0 or borrow != 0 { 1 } else { 0 }
+        set64(buf + i * 8, res)
+    }
+    return 0
+}
+
+share fn loadIntNode1024(node: AstNode, out: Ptr) -> i64 {
+    let big: Ptr = astGet(node, AstBig)
+    if big != 0 {
+        mem_copy(out, big, 128)
+        return 0
+    }
+    let lo: i64 = astGet(node, AstVal)
+    set64(out, lo)
+    let fill: i64 = if astGet(node, AstType) == TyLitPos and lo < 0 { -1 } else { 0 }
+    for i of 1..16 { set64(out + i * 8, fill) }
+    return 0
+}
+
+fn evalBinConst(op: i64, x: i64, y: i64, outBox: Ptr) -> bool {
+    mut res: i64 = 0
+    when op {
+        Tok.Plus  => { res = x + y }
+        Tok.Minus => { res = x - y }
+        Tok.Star  => { res = x * y }
+        Tok.Amp   => { res = x & y }
+        Tok.Pipe  => { res = x | y }
+        Tok.Caret => { res = x ^ y }
+        Tok.Shl   => {
+            if y < 0 or y >= 64 { return false }
+            res = x << y
+        }
+        Tok.Shr   => {
+            if y < 0 or y >= 64 { return false }
+            res = x >> y
+        }
+        _ => { return false }
+    }
+    set64(outBox, res)
+    return true
+}
+
+share fn evalConstInit(init: AstNode, ty: i64, out: Ptr) -> bool {
+    if init == 0 { return false }
+    let kind: i64 = astGet(init, AstKind)
+    if kind == Ast.Int {
+        loadIntNode1024(init, out)
+        normU1024(out, ty)
+        return true
+    }
+    if kind == Ast.Var {
+        if not findConst(astGet(init, AstName), astGet(init, AstNameLen), out) { return false }
+        normU1024(out, ty)
+        return true
+    }
+    if kind == Ast.Unary and astGet(init, AstOp) == Tok.Minus {
+        if not evalConstInit(astGet(init, AstA), TyU1024, out) { return false }
+        limbsNeg(out)
+        normU1024(out, ty)
+        return true
+    }
+    if kind == Ast.Bin and not typeWide(ty) {
+        let lb: Ptr = mem_alloc(128)
+        let rb: Ptr = mem_alloc(128)
+        if not evalConstInit(astGet(init, AstA), TyI64, lb) { return false }
+        if not evalConstInit(astGet(init, AstB), TyI64, rb) { return false }
+        let resBox: Ptr = mem_alloc(8)
+        if not evalBinConst(astGet(init, AstOp), get64(lb), get64(rb), resBox) { return false }
+        let res: i64 = get64(resBox)
+        mem_zero(out, 128)
+        set64(out, res)
+        if res < 0 { for i of 1..16 { set64(out + i * 8, -1) } }
+        normU1024(out, ty)
+        return true
+    }
+    return false
+}

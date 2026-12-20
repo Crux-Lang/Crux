@@ -1,0 +1,269 @@
+summon ./os
+summon ./arena
+
+mut waitStatusBuf: i64 = 0
+share mut io_last_len: i64 = 0
+
+// Lazily allocate reusable waitpid status slot
+fn waitStatusPtr() -> i64 {
+    if waitStatusBuf == 0 {
+        let prev: Extent = active_ext
+        if root_ext_desc != 0 { active_ext = root_ext_desc }
+        waitStatusBuf = mem_alloc(8)
+        active_ext = prev
+    }
+    return waitStatusBuf
+}
+
+// Execute memfd binary and wait for exit
+share fn os_fexec_wait(fd: FileDesc, argv: Ptr) -> ExitCode {
+    return os_fexec_wait_buf(fd, argv, waitStatusPtr())
+}
+
+share fn os_spawn_wait(exe: Ptr, argv: Ptr) -> ExitCode {
+    return os_spawn_wait_buf(exe, argv, waitStatusPtr())
+}
+
+share fn mem_zero(ptr: Ptr, len: ByteLen) -> i64 {
+    for i of 0..len {
+        set8(ptr + i, 0)
+    }
+    return 0
+}
+
+share fn mem_copy(dst: Ptr, src: Ptr, len: ByteLen) -> i64 {
+    for i of 0..len {
+        set8(dst + i, get8(src + i))
+    }
+    return 0
+}
+
+share fn mem_eq(a: Ptr, b: Ptr, len: ByteLen) -> bool {
+    for i of 0..len {
+        if get8(a + i) != get8(b + i) { return false }
+    }
+    return true
+}
+
+share fn str_join(a: Ptr, b: Ptr) -> Ptr {
+    let la: ByteLen = str_len(a)
+    let lb: ByteLen = str_len(b)
+    let out: Ptr = mem_alloc(la + lb + 1)
+    mem_copy(out, a, la)
+    mem_copy(out + la, b, lb)
+    set8(out + la + lb, 0)
+    return out
+}
+
+share fn str_len(s: Ptr) -> ByteLen {
+    mut n: i64 = 0
+    while get8(s + n) != 0 {
+        n += 1
+    }
+    return n
+}
+
+share fn str_eq(a: Ptr, b: Ptr) -> bool {
+    mut i: i64 = 0
+    while true {
+        let ca: i64 = get8(a + i)
+        let cb: i64 = get8(b + i)
+        if ca != cb { return false }
+        if ca == 0 { return true }
+        i += 1
+    }
+    return false
+}
+
+share fn str_cmp(a: Ptr, b: Ptr) -> i64 {
+    mut i: i64 = 0
+    while true {
+        let ca: i64 = get8(a + i)
+        let cb: i64 = get8(b + i)
+        if ca != cb { return ca - cb }
+        if ca == 0 { return 0 }
+        i += 1
+    }
+    return 0
+}
+
+share fn bytes_id_eq(a: Ptr, alen: ByteLen, b: Ptr, blen: ByteLen) -> bool {
+    if alen != blen { return false }
+    return mem_eq(a, b, alen)
+}
+
+share fn word_eq(src: Ptr, start: i64, wlen: ByteLen, target: Ptr) -> bool {
+    if wlen != str_len(target) { return false }
+    return mem_eq(src + start, target, wlen)
+}
+
+// Logical unsigned 64-bit right shift
+share fn ushr64(x: i64, n: i64) -> i64 {
+    if n <= 0 { return x }
+    if n >= 64 { return 0 }
+    return ((x >> 1) & 0x7FFFFFFFFFFFFFFF) >> (n - 1)
+}
+
+// Unsigned 64-bit less-than comparison
+share fn ult64(a: i64, b: i64) -> bool {
+    let sbit: i64 = -9223372036854775807 - 1
+    return (a ^ sbit) < (b ^ sbit)
+}
+
+share fn join_path(dir: Ptr, rel: Ptr) -> Ptr {
+    let dl: ByteLen = str_len(dir)
+    let rl: ByteLen = str_len(rel)
+    let out: Ptr = mem_alloc(dl + 1 + rl + 1)
+    mem_copy(out, dir, dl)
+    set8(out + dl, '/')
+    mem_copy(out + dl + 1, rel, rl)
+    set8(out + dl + 1 + rl, 0)
+    return out
+}
+
+share fn str_starts_with(s: Ptr, prefix: Ptr) -> bool {
+    mut i: i64 = 0
+    while true {
+        let cp: i64 = get8(prefix + i)
+        if cp == 0 { return true }
+        if get8(s + i) != cp { return false }
+        i += 1
+    }
+    return false
+}
+
+share fn put_str(s: Ptr) -> i64 {
+    return os_write(1, s, str_len(s))
+}
+
+share fn put_err(s: Ptr) -> i64 {
+    return os_write(2, s, str_len(s))
+}
+
+mut ioNumScratch: Ptr = 0
+
+// Format signed 64-bit integer as decimal ASCII into `outBuf` (at least 24 bytes) and return length.
+share fn fmt_i64_dec(outBuf: Ptr, val: i64) -> i64 {
+    let minI64: i64 = -9223372036854775807 - 1
+    if val == minI64 {
+        mem_copy(outBuf, "-9223372036854775808", 20)
+        set8(outBuf + 20, 0)
+        return 20
+    }
+    mut num: i64 = val
+    mut pos: i64 = 0
+    if num < 0 {
+        set8(outBuf, '-')
+        pos = 1
+        num = -num
+    }
+    if num == 0 {
+        set8(outBuf + pos, '0')
+        set8(outBuf + pos + 1, 0)
+        return pos + 1
+    }
+    let start: i64 = pos
+    while num > 0 {
+        set8(outBuf + pos, '0' + (num % 10))
+        pos += 1
+        num = num / 10
+    }
+    mut lo: i64 = start
+    mut hi: i64 = pos - 1
+    while lo < hi {
+        let tmp: i64 = get8(outBuf + lo)
+        set8(outBuf + lo, get8(outBuf + hi))
+        set8(outBuf + hi, tmp)
+        lo += 1
+        hi -= 1
+    }
+    set8(outBuf + pos, 0)
+    return pos
+}
+
+share fn put_int_fd(fd: FileDesc, val: i64) -> i64 {
+    if ioNumScratch == 0 {
+        ioNumScratch = mem_alloc(32)
+    }
+    let n: i64 = fmt_i64_dec(ioNumScratch, val)
+    return os_write(fd, ioNumScratch, n)
+}
+
+share fn put_int(val: i64) -> i64 {
+    return put_int_fd(1, val)
+}
+
+share fn put_err_int(val: i64) -> i64 {
+    return put_int_fd(2, val)
+}
+
+share fn bytes_to_hex(src: Ptr, len: ByteLen, out: Ptr) -> i64 {
+    let hex: Ptr = "0123456789abcdef"
+    for i of 0..len {
+        let b: i64 = get8(src + i)
+        set8(out + i * 2, get8(hex + ((b >> 4) & 15)))
+        set8(out + i * 2 + 1, get8(hex + (b & 15)))
+    }
+    set8(out + len * 2, 0)
+    return 0
+}
+
+fn growReadBuffer(curExt: Extent, curBuf: Ptr, total: ByteLen, newCap: ByteLen, outBuf: Ptr) -> Extent {
+    let nextExt: Extent = extent_new(newCap + 4096)
+    if nextExt == 0 {
+        extent_free(curExt)
+        return 0
+    }
+    let nextBuf: Ptr = extent_try_alloc(nextExt, newCap)
+    mem_copy(nextBuf, curBuf, total)
+    extent_free(curExt)
+    set64(outBuf, nextBuf)
+    return nextExt
+}
+
+fn copyExactToArena(curExt: Extent, curBuf: Ptr, total: ByteLen) -> Ptr {
+    let out: Ptr = mem_alloc(total + 1)
+    if total > 0 { mem_copy(out, curBuf, total) }
+    set8(out + total, 0)
+    extent_free(curExt)
+    io_last_len = total
+    return out
+}
+
+share fn read_whole_file(path: Ptr) -> Ptr {
+    io_last_len = 0
+    let fd: FileDesc = os_open_read(path)
+    if fd < 0 { return 0 }
+    after { os_close(fd) }
+
+    let statBuf: Ptr = mem_alloc(144)
+    mut cap: ByteLen = os_stat_size(path, statBuf)
+    if cap < 65536 { cap = 65536 } else { cap += 4096 }
+
+    mut curExt: Extent = extent_new(cap + 4096)
+    if curExt == 0 { return 0 }
+    mut curBuf: Ptr = extent_try_alloc(curExt, cap)
+    let bufBox: Ptr = mem_alloc(8)
+    mut total: ByteLen = 0
+
+    while true {
+        if total == cap {
+            cap *= 2
+            curExt = growReadBuffer(curExt, curBuf, total, cap, bufBox)
+            if curExt == 0 { return 0 }
+            curBuf = get64(bufBox)
+        }
+        let n: ByteLen = os_read(fd, curBuf + total, cap - total)
+        if n < 0 { extent_free(curExt) return 0 }
+        if n == 0 { break }
+        total += n
+    }
+    return copyExactToArena(curExt, curBuf, total)
+}
+
+share fn write_whole_file(path: Ptr, buf: Ptr, len: ByteLen, mode: i64) -> bool {
+    let fd: FileDesc = os_open_write(path, mode)
+    if fd < 0 { return false }
+    after { os_close(fd) }
+    return os_write(fd, buf, len) == len
+}

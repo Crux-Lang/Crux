@@ -1,0 +1,332 @@
+// W128 128-byte control-flow-graph witness validator and ELF segment checker.
+//
+// Each basic block carries a 128-byte witness record sealing its entry/exit stack depth,
+// successor indices, CFI/W^X flags, and BLAKE3 instruction-range digest. The verifier
+// validates every block edge, stack-depth merge invariant, and ELF W^X load segment.
+
+summon core/bytes
+summon core/blake3
+
+share const W128_SIZE: i64 = 128
+share const W128_NO_SUCC: i64 = 0xFFFFFFFF
+
+share const W128_FLAG_EXIT: i64 = 1
+share const W128_FLAG_CFI: i64 = 2
+share const W128_FLAG_CHKSTK: i64 = 4
+share const W128_FLAG_EIA_HOLES: i64 = 8
+share const W128_FLAG_SECRET_CLEAN: i64 = 16
+share const W128_FLAG_MULTI_SUCC: i64 = 32
+share const W128_FLAG_AFTER_EDGE: i64 = 64
+share const W128_FLAG_VALID_MASK: i64 = 127
+
+share const W128_OK: i64 = 0
+share const W128_ERR_FLAGS: i64 = 1
+share const W128_ERR_RESERVED: i64 = 2
+share const W128_ERR_SUCC_OOB: i64 = 3
+share const W128_ERR_STACK_MERGE: i64 = 4
+share const W128_ERR_STACK_EXIT: i64 = 5
+share const W128_ERR_SIG_HASH: i64 = 6
+share const W128_ERR_HOLE_HASH: i64 = 7
+share const W128_ERR_ELF_MAGIC: i64 = 8
+share const W128_ERR_ELF_WX: i64 = 9
+share const W128_ERR_ELF_RO_EXEC: i64 = 10
+share const W128_ERR_ELF_FOOTER: i64 = 11
+share const W128_ERR_ELF_HASH: i64 = 12
+
+share fn w128InitBlock(blk: i64, id: i64, off: i64, len: i64, flags: i64, spDelta: i64, s0: i64, s1: i64) -> i64 {
+    mem_zero(blk, W128_SIZE)
+    set32(blk + 0, id)
+    set32(blk + 4, off)
+    set32(blk + 8, len)
+    set32(blk + 12, flags)
+    set32(blk + 16, spDelta & 0xFFFFFFFF)
+    set32(blk + 20, s0)
+    set32(blk + 24, s1)
+    set32(blk + 28, 0)
+    return 0
+}
+
+share fn w128StackDelta(blk: i64) -> i64 {
+    let raw: i64 = get32(blk + 16)
+    if (raw & 0x80000000) != 0 {
+        return raw - 4294967296
+    }
+    return raw
+}
+
+share fn w128HashSemInst(op: i64, pred: i64, dst: i64, s1: i64, s2: i64, imm: i64, base: i64, off: i64, sym: i64, sec: i64, out32: i64) -> i64 {
+    let rec: i64 = mem_alloc(80)
+    set64(rec + 0, op)
+    set64(rec + 8, pred)
+    set64(rec + 16, dst)
+    set64(rec + 24, s1)
+    set64(rec + 32, s2)
+    set64(rec + 40, imm)
+    set64(rec + 48, base)
+    set64(rec + 56, off)
+    set64(rec + 64, sym)
+    set64(rec + 72, sec)
+    blake3_hash(rec, 80, out32)
+    return 0
+}
+
+share fn w128SetSig(blk: i64, hash32: i64) -> i64 {
+    mem_copy(blk + 64, hash32, 32)
+    return 0
+}
+
+share fn w128SetHoleHash(blk: i64, hole16: i64) -> i64 {
+    mem_copy(blk + 96, hole16, 16)
+    return 0
+}
+
+mut w128QTail: i64 = 0
+
+fn w128VisitEdge(succ: i64, nextPhi: i64, nblocks: i64, seen: i64, phi: i64, q: i64) -> i64 {
+    if succ == W128_NO_SUCC { return W128_OK }
+    if succ < 0 or succ >= nblocks { return W128_ERR_SUCC_OOB }
+    if get8(seen + succ) == 0 {
+        set8(seen + succ, 1)
+        set64(phi + succ * 8, nextPhi)
+        set64(q + w128QTail * 8, succ)
+        w128QTail += 1
+        return W128_OK
+    }
+    if get64(phi + succ * 8) != nextPhi {
+        return W128_ERR_STACK_MERGE
+    }
+    return W128_OK
+}
+
+share fn w128VerifyCfg(blocks: i64, nblocks: i64, expSigs: i64, expHoles: i64) -> i64 {
+    if nblocks <= 0 { return W128_ERR_SUCC_OOB }
+
+    let hasPred: i64 = mem_alloc(nblocks)
+    mem_zero(hasPred, nblocks)
+
+    for i of 0..nblocks {
+        let b: i64 = blocks + i * W128_SIZE
+        let fl: i64 = get32(b + 12)
+        if (fl & (-1 - W128_FLAG_VALID_MASK)) != 0 {
+            return W128_ERR_FLAGS
+        }
+        for z of 28..64 {
+            if get8(b + z) != 0 { return W128_ERR_RESERVED }
+        }
+        for z of 0..16 {
+            if get8(b + 112 + z) != 0 { return W128_ERR_RESERVED }
+        }
+        if expSigs != 0 and not mem_eq(b + 64, expSigs + i * 32, 32) {
+            return W128_ERR_SIG_HASH
+        }
+        if expHoles != 0 and not mem_eq(b + 96, expHoles + i * 16, 16) {
+            return W128_ERR_HOLE_HASH
+        }
+        let s0: i64 = get32(b + 20)
+        let s1: i64 = get32(b + 24)
+        if (fl & W128_FLAG_EXIT) == 0 and s0 == W128_NO_SUCC and s1 == W128_NO_SUCC {
+            return W128_ERR_SUCC_OOB
+        }
+        if s0 != W128_NO_SUCC {
+            if s0 < 0 or s0 >= nblocks { return W128_ERR_SUCC_OOB }
+            set8(hasPred + s0, 1)
+        }
+        if s1 != W128_NO_SUCC {
+            if s1 < 0 or s1 >= nblocks { return W128_ERR_SUCC_OOB }
+            set8(hasPred + s1, 1)
+        }
+    }
+
+    let seen: i64 = mem_alloc(nblocks)
+    let phi: i64 = mem_alloc(nblocks * 8)
+    let q: i64 = mem_alloc(nblocks * 8)
+    mem_zero(seen, nblocks)
+
+    for phase of 0..2 {
+        for root of 0..nblocks {
+            if get8(seen + root) != 0 { continue }
+            if phase == 0 and get8(hasPred + root) != 0 { continue }
+            set8(seen + root, 1)
+            set64(phi + root * 8, 0)
+            set64(q + 0, root)
+            w128QTail = 1
+            mut qHead: i64 = 0
+
+            while qHead < w128QTail {
+                let cur: i64 = get64(q + qHead * 8)
+                qHead += 1
+                let b: i64 = blocks + cur * W128_SIZE
+                let fl: i64 = get32(b + 12)
+                let outPhi: i64 = get64(phi + cur * 8) + w128StackDelta(b)
+
+                if (fl & W128_FLAG_EXIT) != 0 and outPhi != 0 {
+                    return W128_ERR_STACK_EXIT
+                }
+
+                let r0: i64 = w128VisitEdge(get32(b + 20), outPhi, nblocks, seen, phi, q)
+                if r0 != W128_OK { return r0 }
+                let r1: i64 = w128VisitEdge(get32(b + 24), outPhi, nblocks, seen, phi, q)
+                if r1 != W128_OK { return r1 }
+            }
+        }
+    }
+    return W128_OK
+}
+
+share const W64_SIZE: i64 = 64
+
+share fn w64InitBlock(
+    blk: i64, id: i64, codeOff: i64, codeLen: i64,
+    flags: i64, spDelta: i64, liveIn: i64, liveOut: i64,
+    s0: i64, s1: i64, sigLo: i64, sigHi: i64
+) -> i64 {
+    mem_zero(blk, W64_SIZE)
+    set32(blk + 0, id)
+    set32(blk + 4, codeOff)
+    set16(blk + 8, codeLen)
+    set16(blk + 10, flags)
+    set32(blk + 12, spDelta & 0xFFFFFFFF)
+    set64(blk + 16, liveIn)
+    set64(blk + 24, liveOut)
+    set32(blk + 32, s0)
+    set32(blk + 36, s1)
+    set64(blk + 40, sigLo)
+    set64(blk + 48, sigHi)
+    set64(blk + 56, 0)
+    return 0
+}
+
+fn w64StackDelta(blk: i64) -> i64 {
+    let raw: i64 = get32(blk + 12)
+    if (raw & 0x80000000) != 0 { return raw - 4294967296 }
+    return raw
+}
+
+share fn w64VerifyCfg(blocks: i64, nblocks: i64, codeBuf: i64, textLen: i64) -> i64 {
+    if nblocks <= 0 { return W128_ERR_SUCC_OOB }
+    let hasPred: i64 = mem_alloc(nblocks)
+    mem_zero(hasPred, nblocks)
+    let h32: i64 = mem_alloc(32)
+
+    for i of 0..nblocks {
+        let b: i64 = blocks + i * W64_SIZE
+        if get32(b + 0) != i { return W128_ERR_FLAGS }
+        let fl: i64 = get16(b + 10)
+        if (fl & (-1 - W128_FLAG_VALID_MASK)) != 0 { return W128_ERR_FLAGS }
+        if get64(b + 56) != 0 { return W128_ERR_RESERVED }
+        let coff: i64 = get32(b + 4)
+        let clen: i64 = get16(b + 8)
+        if coff < 0 or clen < 0 or coff + clen > textLen { return W128_ERR_ELF_FOOTER }
+        if codeBuf != 0 {
+            blake3_hash(codeBuf + coff, clen, h32)
+            if get64(b + 40) != get64(h32) or get64(b + 48) != get64(h32 + 8) {
+                return W128_ERR_SIG_HASH
+            }
+        }
+        let s0: i64 = get32(b + 32)
+        let s1: i64 = get32(b + 36)
+        if (fl & W128_FLAG_EXIT) == 0 and s0 == W128_NO_SUCC and s1 == W128_NO_SUCC {
+            return W128_ERR_SUCC_OOB
+        }
+        if s0 != W128_NO_SUCC {
+            if s0 < 0 or s0 >= nblocks { return W128_ERR_SUCC_OOB }
+            set8(hasPred + s0, 1)
+        }
+        if s1 != W128_NO_SUCC {
+            if s1 < 0 or s1 >= nblocks { return W128_ERR_SUCC_OOB }
+            set8(hasPred + s1, 1)
+        }
+    }
+
+    let seen: i64 = mem_alloc(nblocks)
+    let phi: i64 = mem_alloc(nblocks * 8)
+    let q: i64 = mem_alloc(nblocks * 8)
+    mem_zero(seen, nblocks)
+
+    for phase of 0..2 {
+        for root of 0..nblocks {
+            if get8(seen + root) != 0 { continue }
+            if phase == 0 and get8(hasPred + root) != 0 { continue }
+            set8(seen + root, 1)
+            set64(phi + root * 8, 0)
+            set64(q + 0, root)
+            w128QTail = 1
+            mut qHead: i64 = 0
+
+            while qHead < w128QTail {
+                let cur: i64 = get64(q + qHead * 8)
+                qHead += 1
+                let b: i64 = blocks + cur * W64_SIZE
+                let fl: i64 = get16(b + 10)
+                let outPhi: i64 = get64(phi + cur * 8) + w64StackDelta(b)
+
+                if (fl & W128_FLAG_EXIT) != 0 and outPhi != 0 {
+                    return W128_ERR_STACK_EXIT
+                }
+                let r0: i64 = w128VisitEdge(get32(b + 32), outPhi, nblocks, seen, phi, q)
+                if r0 != W128_OK { return r0 }
+                let r1: i64 = w128VisitEdge(get32(b + 36), outPhi, nblocks, seen, phi, q)
+                if r1 != W128_OK { return r1 }
+            }
+        }
+    }
+    return W128_OK
+}
+
+share fn w64Run10Attacks() -> i64 {
+    let code: i64 = mem_alloc(64)
+    for ci of 0..64 { set8(code + ci, (ci * 37 + 13) & 255) }
+    let blks: i64 = mem_alloc(4 * W64_SIZE)
+    let h32: i64 = mem_alloc(32)
+    mut caught: i64 = 0
+
+    blake3_hash(code + 0, 16, h32)
+    w64InitBlock(blks + 0 * W64_SIZE, 0, 0, 16, W128_FLAG_CFI, -16, 1, 2, 1, 2, get64(h32), get64(h32 + 8))
+    blake3_hash(code + 16, 12, h32)
+    w64InitBlock(blks + 1 * W64_SIZE, 1, 16, 12, 0, 16, 2, 4, 3, W128_NO_SUCC, get64(h32), get64(h32 + 8))
+    blake3_hash(code + 28, 12, h32)
+    w64InitBlock(blks + 2 * W64_SIZE, 2, 28, 12, 0, 16, 2, 4, 3, W128_NO_SUCC, get64(h32), get64(h32 + 8))
+    blake3_hash(code + 40, 8, h32)
+    w64InitBlock(blks + 3 * W64_SIZE, 3, 40, 8, W128_FLAG_EXIT, 0, 4, 0, W128_NO_SUCC, W128_NO_SUCC, get64(h32), get64(h32 + 8))
+    if w64VerifyCfg(blks, 4, code, 64) != W128_OK { return 0 }
+
+    set64(blks + 56, 1)
+    if w64VerifyCfg(blks, 4, code, 64) == W128_ERR_RESERVED { caught += 1 }
+    set64(blks + 56, 0)
+
+    set16(blks + 10, 0x8000)
+    if w64VerifyCfg(blks, 4, code, 64) == W128_ERR_FLAGS { caught += 1 }
+    set16(blks + 10, W128_FLAG_CFI)
+
+    set16(blks + 3 * W64_SIZE + 8, 40)
+    if w64VerifyCfg(blks, 4, code, 64) == W128_ERR_ELF_FOOTER { caught += 1 }
+    set16(blks + 3 * W64_SIZE + 8, 8)
+
+    set32(blks + 1 * W64_SIZE + 12, 8)
+    if w64VerifyCfg(blks, 4, code, 64) == W128_ERR_STACK_MERGE { caught += 1 }
+    set32(blks + 1 * W64_SIZE + 12, 16)
+
+    set32(blks + 1 * W64_SIZE + 36, 1)
+    if w64VerifyCfg(blks, 4, code, 64) == W128_ERR_STACK_MERGE { caught += 1 }
+    set32(blks + 1 * W64_SIZE + 36, W128_NO_SUCC)
+
+    set32(blks + 3 * W64_SIZE + 12, -8 & 0xFFFFFFFF)
+    if w64VerifyCfg(blks, 4, code, 64) == W128_ERR_STACK_EXIT { caught += 1 }
+    set32(blks + 3 * W64_SIZE + 12, 0)
+
+    set32(blks + 2 * W64_SIZE + 32, 99)
+    if w64VerifyCfg(blks, 4, code, 64) == W128_ERR_SUCC_OOB { caught += 1 }
+    set32(blks + 2 * W64_SIZE + 32, 3)
+
+    if w64VerifyCfg(blks, 0, code, 64) == W128_ERR_SUCC_OOB { caught += 1 }
+
+    set8(code + 20, get8(code + 20) ^ 1)
+    if w64VerifyCfg(blks, 4, code, 64) == W128_ERR_SIG_HASH { caught += 1 }
+    set8(code + 20, get8(code + 20) ^ 1)
+
+    set64(blks + 2 * W64_SIZE + 48, get64(blks + 2 * W64_SIZE + 48) ^ 1)
+    if w64VerifyCfg(blks, 4, code, 64) == W128_ERR_SIG_HASH { caught += 1 }
+    set64(blks + 2 * W64_SIZE + 48, get64(blks + 2 * W64_SIZE + 48) ^ 1)
+
+    return caught
+}

@@ -1,0 +1,184 @@
+summon ssa/builders
+
+const MaxCgFns: i64   = 8192
+const MaxCgEdges: i64 = 65536
+
+share mut cgEdgeOff: Ptr     = 0
+share mut cgEdgeCount: Ptr   = 0
+share mut cgEdgeDst: Ptr     = 0
+share mut cgCallerCount: Ptr = 0
+share mut cgAddrTaken: Ptr   = 0
+share mut cgLive: Ptr        = 0
+share mut cgSccId: Ptr       = 0
+share mut cgSccOrder: Ptr    = 0
+share mut cgSccCount: i64    = 0
+share mut cgIsRec: Ptr       = 0
+
+struct TarjanCtx {
+    dfn:     Ptr,
+    low:     Ptr,
+    onStack: Ptr,
+    stack:   Ptr,
+    sp:      i64,
+    timer:   i64,
+    ordPos:  i64
+}
+
+fn ensureCgTables() {
+    if cgEdgeOff != 0 { return }
+    cgEdgeOff = mem_alloc(MaxCgFns * 8)
+    cgEdgeCount = mem_alloc(MaxCgFns * 8)
+    cgEdgeDst = mem_alloc(MaxCgEdges * 8)
+    cgCallerCount = mem_alloc(MaxCgFns * 4)
+    cgAddrTaken = mem_alloc(MaxCgFns)
+    cgLive = mem_alloc(MaxCgFns)
+    cgSccId = mem_alloc(MaxCgFns * 4)
+    cgSccOrder = mem_alloc(MaxCgFns * 4)
+    cgIsRec = mem_alloc(MaxCgFns)
+}
+
+mut fn TarjanCtx.dfs(u: i64) {
+    .timer += 1
+    set32(.dfn + u * 4, .timer)
+    set32(.low + u * 4, .timer)
+    set32(.stack + .sp * 4, u)
+    .sp += 1
+    set8(.onStack + u, 1)
+
+    let off: i64 = get64(cgEdgeOff + u * 8)
+    let deg: i64 = get64(cgEdgeCount + u * 8)
+    for k of 0..deg {
+        let v: i64 = get64(cgEdgeDst + (off + k) * 8)
+        if v == u { set8(cgIsRec + u, 1) }
+        if v < 0 or v >= irFnCount { continue }
+        if get32(.dfn + v * 4) == 0 {
+            .dfs(v)
+            let lv: i64 = get32(.low + v * 4)
+            if lv < get32(.low + u * 4) { set32(.low + u * 4, lv) }
+        } else if get8(.onStack + v) != 0 {
+            let dv: i64 = get32(.dfn + v * 4)
+            if dv < get32(.low + u * 4) { set32(.low + u * 4, dv) }
+        }
+    }
+
+    if get32(.low + u * 4) == get32(.dfn + u * 4) {
+        let sccId: i64 = cgSccCount
+        cgSccCount += 1
+        mut size: i64 = 0
+        let startPos: i64 = .ordPos
+        while .sp > 0 {
+            .sp -= 1
+            let w: i64 = get32(.stack + .sp * 4)
+            set8(.onStack + w, 0)
+            set32(cgSccId + w * 4, sccId)
+            set32(cgSccOrder + .ordPos * 4, w)
+            .ordPos += 1
+            size += 1
+            if w == u { break }
+        }
+        if size > 1 {
+            for k of startPos..(.ordPos) {
+                set8(cgIsRec + get32(cgSccOrder + k * 4), 1)
+            }
+        }
+    }
+}
+
+fn markLiveFromEntry(fnTotal: i64) {
+    if irEntryFn < 0 or irEntryFn >= fnTotal { return }
+    let queue: Ptr = mem_alloc(fnTotal * 4)
+    mut head: i64 = 0
+    mut tail: i64 = 1
+    set8(cgLive + irEntryFn, 1)
+    set32(queue, irEntryFn)
+    while head < tail {
+        let cur: i64 = get32(queue + head * 4)
+        head += 1
+        let start: BlockId = irFnBlockStart(cur)
+        let end: BlockId = start + irFnBlockCount(cur)
+        for blk of start..end {
+            mut id: InstId = blockHead(blk)
+            while id != 0 {
+                let op: i64 = instOp(id)
+                if op == OpCall or op == OpFAddr {
+                    let tgt: i64 = instImm(id)
+                    if tgt >= 0 and tgt < fnTotal and get8(cgLive + tgt) == 0 {
+                        set8(cgLive + tgt, 1)
+                        set32(queue + tail * 4, tgt)
+                        tail += 1
+                    }
+                }
+                id = instNext(id)
+            }
+        }
+    }
+}
+
+share fn buildCallGraph() -> i64 {
+    ensureCgTables()
+    let total: i64 = irFnCount
+    if total <= 0 or total > MaxCgFns { return 0 }
+    mem_zero(cgCallerCount, total * 4)
+    mem_zero(cgAddrTaken, total)
+    mem_zero(cgLive, total)
+    mem_zero(cgIsRec, total)
+
+    mut edgeTotal: i64 = 0
+    for fnId of 0..total {
+        set64(cgEdgeOff + fnId * 8, edgeTotal)
+        mut deg: i64 = 0
+        let start: BlockId = irFnBlockStart(fnId)
+        let end: BlockId = start + irFnBlockCount(fnId)
+        for blk of start..end {
+            mut id: InstId = blockHead(blk)
+            while id != 0 {
+                let op: i64 = instOp(id)
+                if op == OpCall {
+                    let tgt: FnId = instImm(id)
+                    if tgt >= 0 and tgt < total {
+                        set32(cgCallerCount + tgt * 4, get32(cgCallerCount + tgt * 4) + 1)
+                        if edgeTotal < MaxCgEdges {
+                            set64(cgEdgeDst + edgeTotal * 8, tgt)
+                            edgeTotal += 1
+                            deg += 1
+                        }
+                    }
+                } else if op == OpFAddr {
+                    let tgt: FnId = instImm(id)
+                    if tgt >= 0 and tgt < total { set8(cgAddrTaken + tgt, 1) }
+                }
+                id = instNext(id)
+            }
+        }
+        set64(cgEdgeCount + fnId * 8, deg)
+    }
+
+    markLiveFromEntry(total)
+    cgSccCount = 0
+    mut tj: TarjanCtx = TarjanCtx {
+        dfn:     mem_alloc(total * 4),
+        low:     mem_alloc(total * 4),
+        onStack: mem_alloc(total),
+        stack:   mem_alloc(total * 4),
+        sp:      0,
+        timer:   0,
+        ordPos:  0
+    }
+    mem_zero(tj.dfn, total * 4)
+    mem_zero(tj.onStack, total)
+    for fnId of 0..total {
+        if get32(tj.dfn + fnId * 4) == 0 { tj.dfs(fnId) }
+    }
+    return cgSccCount
+}
+
+// Call-graph query helpers
+share fn fnIsLive(fnId: FnId) -> bool      { return fnId >= 0 and fnId < irFnCount and get8(cgLive + fnId) != 0 }
+share fn fnIsAddrTaken(fnId: FnId) -> bool { return fnId >= 0 and fnId < irFnCount and get8(cgAddrTaken + fnId) != 0 }
+share fn fnIsRecursive(fnId: FnId) -> bool { return fnId >= 0 and fnId < irFnCount and get8(cgIsRec + fnId) != 0 }
+share fn fnCallerCount(fnId: FnId) -> i64 {
+    if fnId >= 0 and fnId < irFnCount {
+        return get32(cgCallerCount + fnId * 4)
+    }
+    return 0
+}

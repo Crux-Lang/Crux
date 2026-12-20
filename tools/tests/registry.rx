@@ -1,0 +1,44 @@
+summon ./harness
+summon pkg/registry
+
+share fn runToolsRegistryTests() -> i64 {
+    let sparseSb: Ptr = sbNew(64)
+    sparseIndexPath("crypto", sparseSb)
+    tCheck(mem_eq(sbPtr(sparseSb), "index/cr/yp/crypto.rxd", 22), "pkg: sparse index shard cr/yp/crypto.rxd")
+
+    let l0: Ptr = mem_alloc(32)
+    let l1: Ptr = mem_alloc(32)
+    let l2: Ptr = mem_alloc(32)
+    let l3: Ptr = mem_alloc(32)
+    sumdbLeafHash("pkgA@1.0.0", 10, l0)
+    sumdbLeafHash("pkgB@1.2.0", 10, l1)
+    sumdbLeafHash("pkgC@2.0.0", 10, l2)
+    sumdbLeafHash("pkgD@3.1.0", 10, l3)
+    let n01: Ptr = mem_alloc(32)
+    let n23: Ptr = mem_alloc(32)
+    let root: Ptr = mem_alloc(32)
+    sumdbNodeHash(l0, l1, n01)
+    sumdbNodeHash(l2, l3, n23)
+    sumdbNodeHash(n01, n23, root)
+
+    let proof: Ptr = mem_alloc(64)
+    mem_copy(proof, l3, 32)
+    mem_copy(proof + 32, n01, 32)
+    tCheck(sumdbVerifyInclusion(l2, 2, 4, proof, 2, root), "sumdb: RFC 6962 inclusion proof verifies leaf 2")
+    set8(l2, get8(l2) ^ 1)
+    tCheck(not sumdbVerifyInclusion(l2, 2, 4, proof, 2, root), "sumdb: rejects 1-bit tampered leaf")
+
+    let storeSb: Ptr = sbNew(128)
+    let hexHash: Ptr = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+    pkgCowStorePath("/home/u/.crux/store", "http", hexHash, storeSb)
+    tCheck(
+        mem_eq(sbPtr(storeSb), "/home/u/.crux/store/ab/http-abcdef0123456789", 44),
+        "pkg: CoW store path sharded by BLAKE3 prefix"
+    )
+    let emptyLf: Lockfile = lockNew()
+    let vendorSb: Ptr = sbNew(128)
+    pkgEmitVendorRxd(emptyLf, "vendor", vendorSb)
+    let okVendor: bool = sbLen(vendorSb) > 50 and mem_eq(sbPtr(vendorSb), "// Offline Crux Vendor", 22)
+    tCheck(okVendor, "pkg: offline vendor manifest emitted")
+    return 0
+}

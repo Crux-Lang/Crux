@@ -1,0 +1,55 @@
+// Crux Self-Hosting Compiler Manifest (RXD v1)
+
+pkg: {
+    name: "@crux/compiler"
+    version: "0.1.0"
+    entry: "main.rx"
+}
+
+bootstrap: {
+    root: "../bootstrap"
+    manifest: "../bootstrap/crux.boot.rxd"
+    lock: "../bootstrap/bootstrap.lock.rxd"
+    shared_modules: [
+        "bootstrap.core.*"
+        "bootstrap.rxd.*"
+        "bootstrap.verify.w128.*"
+        "bootstrap.verify.eia.*"
+        "bootstrap.verify.ddc"
+    ]
+}
+
+target: {
+    default: "x86_64-linux-none"
+    supported: [
+        "x86_64-linux-none"
+        "aarch64-linux-none"
+        "riscv64-linux-none"
+        "i386-linux-none"
+        "armv7-linux-none"
+        "riscv32-linux-none"
+        "aarch64-android-none"
+        "x86_64-freebsd-none"
+        "x86_64-openbsd-none"
+        "x86_64-windows-none"
+        "aarch64-windows-none"
+        "i386-windows-none"
+        "x86_64-darwin-none"
+        "aarch64-darwin-none"
+        "x86_64-uefi-none"
+        "i386-multiboot-none"
+        "aarch64-image-none"
+        "riscv64-opensbi-none"
+        "thumbv7m-none-eabi"
+        "wasm32-wasi"
+        "c99"
+    ]
+}
+
+limits: {
+    arena_budget: 256MB
+    bake_max_steps: 1000000
+    bake_max_heap: 16MB
+    diag_max_records: 128
+    foreign_files: 0
+}

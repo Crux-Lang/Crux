@@ -1,0 +1,172 @@
+summon core/bytes
+summon abi/defs
+
+// Primitive type kinds
+share const TypeVoid: i64    = 0
+share const TypeBool: i64    = 1
+share const TypeInt8: i64    = 2
+share const TypeInt16: i64   = 3
+share const TypeInt32: i64   = 4
+share const TypeInt64: i64   = 5
+share const TypeFloat32: i64 = 6
+share const TypeFloat64: i64 = 7
+share const TypePtr: i64     = 8
+share const TypeEnum: i64    = 9
+share const TypeSlice: i64   = 10
+share const TypeHandle: i64  = 11
+
+// Round value up to alignment
+share fn alignUp(value: i64, alignment: i64) -> i64 {
+    if alignment <= 1 { return value }
+    return (value + alignment - 1) & (-(alignment))
+}
+
+// Optional T? niche sentinel, or -1
+share fn nicheSentinel(kind: i64, variants: i64) -> i64 {
+    if kind == TypeBool { return 2 }
+    if kind == TypePtr or kind == TypeSlice { return 0 }
+    if kind == TypeEnum and variants >= 1 and variants < 255 { return variants }
+    return -1
+}
+
+fn initOrder(order: i64, count: i64) -> i64 {
+    for index of 0..count { set64(order + index * 8, index) }
+    return 0
+}
+
+fn fieldBefore(left: i64, right: i64, sizes: i64, aligns: i64) -> bool {
+    let leftAlign: i64 = get64(aligns + left * 8)
+    let rightAlign: i64 = get64(aligns + right * 8)
+    if leftAlign != rightAlign { return leftAlign > rightAlign }
+    return get64(sizes + left * 8) > get64(sizes + right * 8)
+}
+
+fn insertField(order: i64, index: i64, sizes: i64, aligns: i64) -> i64 {
+    let key: i64 = get64(order + index * 8)
+    mut pos: i64 = index - 1
+    while pos >= 0 {
+        let current: i64 = get64(order + pos * 8)
+        if not fieldBefore(key, current, sizes, aligns) { break }
+        set64(order + (pos + 1) * 8, current)
+        pos -= 1
+    }
+    set64(order + (pos + 1) * 8, key)
+    return 0
+}
+
+// Sort field indices for minimal padding
+fn sortFieldOrder(order: i64, count: i64, sizes: i64, aligns: i64) -> i64 {
+    for index of 1..count { insertField(order, index, sizes, aligns) }
+    return 0
+}
+
+fn writeLayoutMeta(outMeta: i64, total: i64, maxAlign: i64) -> i64 {
+    set64(outMeta + 0, total)
+    set64(outMeta + 8, maxAlign)
+    return total
+}
+
+// Compute aligned field offsets in order
+fn placeFields(order: i64, count: i64, sizes: i64, aligns: i64, offsets: i64, outMeta: i64) -> i64 {
+    mut cursor: i64 = 0
+    mut maxAlign: i64 = 1
+    for i of 0..count {
+        let index: i64 = get64(order + i * 8)
+        let rawAlign: i64 = get64(aligns + index * 8)
+        let rawSize: i64 = get64(sizes + index * 8)
+        let align: i64 = if rawAlign < 1 { 1 } else { rawAlign }
+        let size: i64 = if rawSize < 0 { 0 } else { rawSize }
+        if align > maxAlign { maxAlign = align }
+        cursor = alignUp(cursor, align)
+        set64(offsets + index * 8, cursor)
+        cursor += size
+    }
+    return writeLayoutMeta(outMeta, alignUp(cursor, maxAlign), maxAlign)
+}
+
+share fn packFields(
+    sizes: i64,
+    aligns: i64,
+    count: i64,
+    keepOrder: bool,
+    offsets: i64,
+    orderBuf: i64,
+    outMeta: i64
+) -> i64 {
+    if count <= 0 { return writeLayoutMeta(outMeta, 0, 1) }
+    let order: i64 = if orderBuf != 0 { orderBuf } else { mem_alloc(count * 8) }
+    initOrder(order, count)
+    if not keepOrder { sortFieldOrder(order, count, sizes, aligns) }
+    return placeFields(order, count, sizes, aligns, offsets, outMeta)
+}
+
+fn initIndegree(depCount: i64, count: i64, indegree: i64) -> i64 {
+    for node of 0..count { set64(indegree + node * 8, get64(depCount + node * 8)) }
+    return 0
+}
+
+fn enqueueRoots(indegree: i64, count: i64, queue: i64) -> i64 {
+    mut tail: i64 = 0
+    for node of 0..count {
+        if get64(indegree + node * 8) == 0 {
+            set64(queue + tail * 8, node)
+            tail += 1
+        }
+    }
+    return tail
+}
+
+fn countEdgesTo(node: i64, target: i64, depOff: i64, depCount: i64, depTarget: i64) -> i64 {
+    let start: i64 = get64(depOff + node * 8)
+    let deps: i64 = get64(depCount + node * 8)
+    mut hits: i64 = 0
+    for edge of 0..deps {
+        if get64(depTarget + (start + edge) * 8) == target { hits += 1 }
+    }
+    return hits
+}
+
+// Decrement dependents of resolved type
+fn releaseDependents(
+    resolved: i64,
+    count: i64,
+    depOff: i64,
+    depCount: i64,
+    depTarget: i64,
+    indegree: i64,
+    queue: i64,
+    tail: i64
+) -> i64 {
+    mut nextTail: i64 = tail
+    for node of 0..count {
+        let hits: i64 = countEdgesTo(node, resolved, depOff, depCount, depTarget)
+        if hits == 0 { continue }
+        let left: i64 = get64(indegree + node * 8) - hits
+        set64(indegree + node * 8, left)
+        if left == 0 {
+            set64(queue + nextTail * 8, node)
+            nextTail += 1
+        }
+    }
+    return nextTail
+}
+
+// Topological sort of composite types
+share fn sortTypes(count: i64, depOff: i64, depCount: i64, depTarget: i64, outOrder: i64) -> i64 {
+    if count <= 0 { return ABI_ERR_OK }
+    let indegree: i64 = mem_alloc(count * 8)
+    let queue: i64 = mem_alloc(count * 8)
+    initIndegree(depCount, count, indegree)
+    mut head: i64 = 0
+    mut tail: i64 = enqueueRoots(indegree, count, queue)
+    mut emitted: i64 = 0
+    while head < tail {
+        let resolved: i64 = get64(queue + head * 8)
+        head += 1
+        set64(outOrder + emitted * 8, resolved)
+        emitted += 1
+        tail = releaseDependents(resolved, count, depOff, depCount, depTarget, indegree, queue, tail)
+    }
+    if emitted != count { return ABI_ERR_CYCLE_LAYOUT }
+    return ABI_ERR_OK
+}

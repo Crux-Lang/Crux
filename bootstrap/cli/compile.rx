@@ -1,0 +1,92 @@
+summon {
+    ./common
+    seed/out/driver
+    verify/ddc
+}
+
+fn resetCompileOpts() -> i64 {
+    optEpoch = 1
+    optRequireSigned = false
+    optMinimalElf = false
+    optRelease = false
+    optAuthCeiling = -1
+    optDiagJson = false
+    optDiagQuiet = false
+    optCacheDir = 0
+    return 0
+}
+
+fn parseCompileFlag(flag: Ptr, tripleBox: Ptr) -> i64 {
+    if str_starts_with(flag, "--target=") {
+        set64(tripleBox, flag + 9)
+        return 1
+    }
+    if str_eq(flag, "--require-signed") { optRequireSigned = true return 1 }
+    if str_eq(flag, "--minimal-elf")    { optMinimalElf = true return 1 }
+    if str_eq(flag, "--release")        { optRelease = true return 1 }
+    if str_eq(flag, "--format=json")    { optDiagJson = true return 1 }
+    if str_eq(flag, "--format=text")    { optDiagJson = false return 1 }
+    if str_starts_with(flag, "--cache-dir=") {
+        optCacheDir = flag + 12
+        return 1
+    }
+    if str_starts_with(flag, "--auth-ceiling=") {
+        let mask: i64 = parseDecimal(flag + 15)
+        if mask < 0 { errMsg("invalid --auth-ceiling value") return -1 }
+        optAuthCeiling = mask
+        return 1
+    }
+    if str_starts_with(flag, "--abi-epoch=") {
+        let epoch: i64 = parseDecimal(flag + 12)
+        if epoch <= 0 { errMsg("invalid --abi-epoch value") return -1 }
+        optEpoch = epoch
+        return 1
+    }
+    if str_starts_with(flag, "--") {
+        errStr("unknown compile flag", flag)
+        return -1
+    }
+    return 0
+}
+
+share fn runExplain(code: Ptr) -> ExitCode {
+    let text: Ptr = explainDiag(code)
+    if text == 0 or diagOutLen <= 0 {
+        errStr("unknown diagnostic code", code)
+        return ExitUsage
+    }
+    os_write(1, text, diagOutLen)
+    return ExitOk
+}
+
+share fn runCompile(argc: i64, argv: Ptr) -> ExitCode {
+    resetCompileOpts()
+    let tripleBox: Ptr = mem_alloc(8)
+    set64(tripleBox, 0)
+
+    mut idx: i64 = 2
+    while idx < argc {
+        let state: i64 = parseCompileFlag(get64(argv + idx * 8), tripleBox)
+        if state < 0 { return ExitUsage }
+        if state == 0 { break }
+        idx += 1
+    }
+
+    let triple: Ptr = get64(tripleBox)
+    if triple == 0 {
+        errMsg("missing required --target=<triple> flag")
+        return ExitUsage
+    }
+    if argc - idx < 2 {
+        put_err("usage: bootstrap compile --target=<triple> [--release] [--cache-dir=DIR] <out> <file1.rx> [...]\n")
+        return ExitUsage
+    }
+
+    let outPath: Ptr = get64(argv + idx * 8)
+    let rc: ExitCode = compileFiles(triple, outPath, argv + (idx + 1) * 8, argc - idx - 1)
+    if rc != ExitOk {
+        if diagSavedLen == 0 { errCode("compile failed", rc) }
+        return rc
+    }
+    return ExitOk
+}

@@ -1,0 +1,168 @@
+summon ssa/builders
+summon core/softfloat
+summon opt/stats
+
+const I64MinVal: i64 = -9223372036854775807 - 1
+
+// Return log2(val) if `val` is a power of two >= 2, or -1 otherwise
+share fn exactLog2(val: i64) -> i64 {
+    if val <= 1 or (val & (val - 1)) != 0 { return -1 }
+    mut shift: i64 = 0
+    mut x: i64 = val
+    while x > 1 {
+        x = ushr64(x, 1)
+        shift += 1
+    }
+    return shift
+}
+
+// Chase `OpCopy` chains while preserving security tags
+share fn resolveCopyRef(refIn: SsaRef) -> SsaRef {
+    mut ref: SsaRef = refIn
+    mut guard: i64 = 0
+    while refTag(ref) == RefTagInst and guard < 32 {
+        let id: InstId = refIdx(ref)
+        if instOp(id) != OpCopy { break }
+        let src: SsaRef = instA(id)
+        if refTag(src) == RefTagInst and instSec(id) != instSec(refIdx(src)) { break }
+        ref = src
+        guard += 1
+    }
+    return ref
+}
+
+// Constant reference predicates and value reader
+share fn isIConstRef(ref: SsaRef) -> bool { return refTag(ref) == RefTagInst and instOp(refIdx(ref)) == OpIConst }
+share fn isFConstRef(ref: SsaRef) -> bool { return refTag(ref) == RefTagInst and instOp(refIdx(ref)) == OpFConst }
+share fn iConstVal(ref: SsaRef) -> i64    { return instImm(refIdx(ref)) }
+
+share fn setInstIConst(id: InstId, opConst: i64, val: i64, mut stats: OptStats) {
+    setInstOp(id, opConst)
+    setInstA(id, RefNone)
+    setInstB(id, RefNone)
+    setInstC(id, RefNone)
+    setInstImm(id, val)
+    stats.instFolded += 1
+}
+
+share fn setInstCopy(id: InstId, src: SsaRef, mut stats: OptStats) {
+    setInstOp(id, OpCopy)
+    setInstA(id, src)
+    setInstB(id, RefNone)
+    setInstC(id, RefNone)
+    setInstImm(id, 0)
+    stats.instFolded += 1
+}
+
+share fn isPureCseOp(op: i64, sec: i64) -> bool {
+    if (sec & (SecFlagTrap | SecFlagVolatile)) != 0 { return false }
+    return op == OpIConst or op == OpFConst or op == OpSConst or op == OpGAddr or
+           op == OpAdd or op == OpSub or op == OpMul or op == OpAnd or op == OpOr or
+           op == OpXor or op == OpShl or op == OpAShr or op == OpLShr or
+           op == OpNeg or op == OpBNot or op == OpLNot or
+           (op >= OpEq and op <= OpULe) or op == OpCtSelect or
+           (op >= OpFAdd and op <= OpF64ToI64)
+}
+
+share fn isSideEffectOp(op: i64, sec: i64) -> bool {
+    if (sec & (SecFlagTrap | SecFlagVolatile)) != 0 { return true }
+    if isTermOp(op) { return true }
+    return op == OpStore64 or op == OpStore32 or op == OpStore8 or
+           op == OpCall or op == OpICall or op == OpSyscall or isSpawnOp(op) or
+           op == OpWipe or op == OpSDiv or op == OpSRem or op == OpUDiv or op == OpURem
+}
+
+fn foldIntConsts(id: InstId, op: i64, a: i64, b: i64, mut stats: OptStats) {
+    let safeDiv: bool = b != 0 and not (a == I64MinVal and b == -1)
+    when op {
+        OpAdd  => { setInstIConst(id, OpIConst, a + b, stats) }
+        OpSub  => { setInstIConst(id, OpIConst, a - b, stats) }
+        OpMul  => { setInstIConst(id, OpIConst, a * b, stats) }
+        OpSDiv => { if safeDiv { setInstIConst(id, OpIConst, a / b, stats) } }
+        OpSRem => { if safeDiv { setInstIConst(id, OpIConst, a % b, stats) } }
+        OpAnd  => { setInstIConst(id, OpIConst, a & b, stats) }
+        OpOr   => { setInstIConst(id, OpIConst, a | b, stats) }
+        OpXor  => { setInstIConst(id, OpIConst, a ^ b, stats) }
+        OpShl  => { setInstIConst(id, OpIConst, a << (b & 63), stats) }
+        OpAShr => { setInstIConst(id, OpIConst, a >> (b & 63), stats) }
+        OpLShr => { setInstIConst(id, OpIConst, ushr64(a, b & 63), stats) }
+        OpEq   => { setInstIConst(id, OpIConst, if a == b { 1 } else { 0 }, stats) }
+        OpNe   => { setInstIConst(id, OpIConst, if a != b { 1 } else { 0 }, stats) }
+        OpSLt  => { setInstIConst(id, OpIConst, if a < b  { 1 } else { 0 }, stats) }
+        OpSLe  => { setInstIConst(id, OpIConst, if a <= b { 1 } else { 0 }, stats) }
+        OpSGt  => { setInstIConst(id, OpIConst, if a > b  { 1 } else { 0 }, stats) }
+        OpSGe  => { setInstIConst(id, OpIConst, if a >= b { 1 } else { 0 }, stats) }
+        OpULt  => { setInstIConst(id, OpIConst, if ult64(a, b) { 1 } else { 0 }, stats) }
+        OpULe  => { setInstIConst(id, OpIConst, if ult64(a, b) or a == b { 1 } else { 0 }, stats) }
+        _      => {}
+    }
+}
+
+fn foldFloatConsts(id: InstId, op: i64, a: Float64Bits, b: Float64Bits, mut stats: OptStats) {
+    when op {
+        OpFAdd => { setInstIConst(id, OpFConst, f64Add(a, b), stats) }
+        OpFSub => { setInstIConst(id, OpFConst, f64Sub(a, b), stats) }
+        OpFMul => { setInstIConst(id, OpFConst, f64Mul(a, b), stats) }
+        OpFDiv => { setInstIConst(id, OpFConst, f64Div(a, b), stats) }
+        OpFEq  => { setInstIConst(id, OpIConst, if f64Eq(a, b) { 1 } else { 0 }, stats) }
+        OpFLt  => { setInstIConst(id, OpIConst, if f64Lt(a, b) { 1 } else { 0 }, stats) }
+        OpFLe  => { setInstIConst(id, OpIConst, if f64Le(a, b) { 1 } else { 0 }, stats) }
+        _      => {}
+    }
+}
+
+fn foldIdentities(id: InstId, op: i64, a: SsaRef, b: SsaRef, constA: bool, constB: bool, mut stats: OptStats) {
+    if op == OpAdd {
+        if constB and iConstVal(b) == 0 { setInstCopy(id, a, stats) }
+        else if constA and iConstVal(a) == 0 { setInstCopy(id, b, stats) }
+    } else if op == OpSub {
+        if constB and iConstVal(b) == 0 { setInstCopy(id, a, stats) }
+        else if a == b { setInstIConst(id, OpIConst, 0, stats) }
+    } else if op == OpMul {
+        if (constB and iConstVal(b) == 0) or (constA and iConstVal(a) == 0) { setInstIConst(id, OpIConst, 0, stats) }
+        else if constB and iConstVal(b) == 1 { setInstCopy(id, a, stats) }
+        else if constA and iConstVal(a) == 1 { setInstCopy(id, b, stats) }
+        else if constA and not constB {
+            setInstA(id, b)
+            setInstB(id, a)
+        }
+    } else if op == OpAnd {
+        if (constB and iConstVal(b) == 0) or (constA and iConstVal(a) == 0) { setInstIConst(id, OpIConst, 0, stats) }
+        else if constB and iConstVal(b) == -1 { setInstCopy(id, a, stats) }
+        else if a == b { setInstCopy(id, a, stats) }
+    } else if op == OpOr {
+        if constB and iConstVal(b) == 0 { setInstCopy(id, a, stats) }
+        else if constA and iConstVal(a) == 0 { setInstCopy(id, b, stats) }
+        else if a == b { setInstCopy(id, a, stats) }
+    } else if op == OpXor {
+        if constB and iConstVal(b) == 0 { setInstCopy(id, a, stats) }
+        else if a == b { setInstIConst(id, OpIConst, 0, stats) }
+    } else if (op == OpShl or op == OpAShr or op == OpLShr) and constB and (iConstVal(b) & 63) == 0 {
+        setInstCopy(id, a, stats)
+    } else if op == OpEq and a == b {
+        setInstIConst(id, OpIConst, 1, stats)
+    } else if op == OpNe and a == b {
+        setInstIConst(id, OpIConst, 0, stats)
+    }
+}
+
+share fn foldOneInst(id: InstId, op: i64, a: SsaRef, b: SsaRef, mut stats: OptStats) {
+    let constA: bool = isIConstRef(a)
+    let constB: bool = isIConstRef(b)
+    if constA and constB {
+        foldIntConsts(id, op, iConstVal(a), iConstVal(b), stats)
+        return
+    }
+    if constA and (op == OpNeg or op == OpBNot or op == OpLNot) {
+        let val: i64 = iConstVal(a)
+        if op == OpNeg { setInstIConst(id, OpIConst, -val, stats) }
+        else if op == OpBNot { setInstIConst(id, OpIConst, ~val, stats) }
+        else if op == OpLNot { setInstIConst(id, OpIConst, if val == 0 { 1 } else { 0 }, stats) }
+        return
+    }
+    if isFConstRef(a) and isFConstRef(b) {
+        foldFloatConsts(id, op, instImm(refIdx(a)), instImm(refIdx(b)), stats)
+        return
+    }
+    foldIdentities(id, op, a, b, constA, constB, stats)
+}

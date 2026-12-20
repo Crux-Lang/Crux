@@ -1,0 +1,129 @@
+// Shared ABI, EIA, and 28-bit CSL capability constants
+
+summon core/bytes
+
+// Individual CSL capability bits
+share const CSL_BIT_ARGS_GET: i64     = 1 << 0
+share const CSL_BIT_EXIT: i64         = 1 << 1
+share const CSL_BIT_STDIO_READ: i64   = 1 << 2
+share const CSL_BIT_STDIO_WRITE: i64  = 1 << 3
+share const CSL_BIT_FS_OPEN: i64      = 1 << 4
+share const CSL_BIT_FS_CLOSE: i64     = 1 << 5
+share const CSL_BIT_FS_SEEK: i64      = 1 << 6
+share const CSL_BIT_FS_STAT: i64      = 1 << 7
+share const CSL_BIT_FS_FSTAT: i64     = 1 << 8
+share const CSL_BIT_FS_MKDIR: i64     = 1 << 9
+share const CSL_BIT_FS_UNLINK: i64    = 1 << 10
+share const CSL_BIT_FS_RENAME: i64    = 1 << 11
+share const CSL_BIT_FS_READDIR: i64   = 1 << 12
+share const CSL_BIT_MEM_ALLOC: i64    = 1 << 13
+share const CSL_BIT_MEM_FREE: i64     = 1 << 14
+share const CSL_BIT_JIT_ALLOC: i64    = 1 << 15
+share const CSL_BIT_JIT_SEAL: i64     = 1 << 16
+share const CSL_BIT_CLOCK_MONO: i64   = 1 << 17
+share const CSL_BIT_CLOCK_WALL: i64   = 1 << 18
+share const CSL_BIT_SLEEP_NS: i64     = 1 << 19
+share const CSL_BIT_RAND_BYTES: i64   = 1 << 20
+share const CSL_BIT_PROC_SPAWN: i64   = 1 << 21
+share const CSL_BIT_NET_SOCKET: i64   = 1 << 22
+share const CSL_BIT_NET_CONNECT: i64  = 1 << 23
+share const CSL_BIT_NET_BIND: i64     = 1 << 24
+share const CSL_BIT_NET_LISTEN: i64   = 1 << 25
+share const CSL_BIT_NET_ACCEPT: i64   = 1 << 26
+share const CSL_BIT_NET_POLL: i64     = 1 << 27
+
+// Grouped CSL capability masks
+share const CSL_GRP_CORE: i64  = 0x0000003
+share const CSL_GRP_STDIO: i64 = 0x000000C
+share const CSL_GRP_FS: i64    = 0x0001FF0
+share const CSL_GRP_MEM: i64   = 0x0006000
+share const CSL_GRP_JIT: i64   = 0x0018000
+share const CSL_GRP_CLOCK: i64 = 0x00E0000
+share const CSL_GRP_RAND: i64  = 0x0100000
+share const CSL_GRP_PROC: i64  = 0x0200000
+share const CSL_GRP_NET: i64   = 0xFC00000
+share const CSL_ALL_28: i64    = 0x0FFFFFFF
+
+// Target operating system IDs
+share const ABI_OS_LINUX: i64   = 1
+share const ABI_OS_WINDOWS: i64 = 2
+share const ABI_OS_DARWIN: i64  = 3
+share const ABI_OS_OPENBSD: i64 = 4
+share const ABI_OS_FREEBSD: i64 = 5
+share const ABI_OS_ANDROID: i64 = 6
+share const ABI_OS_WASI: i64    = 7
+share const ABI_OS_BARE: i64    = 8
+
+// Target ISA IDs
+share const ABI_ISA_X64: i64    = 1
+share const ABI_ISA_ARM64: i64  = 2
+share const ABI_ISA_RV64: i64   = 3
+share const ABI_ISA_WASM32: i64 = 4
+share const ABI_ISA_I386: i64   = 5
+share const ABI_ISA_ARM32: i64  = 6
+share const ABI_ISA_RV32: i64   = 7
+share const ABI_ISA_THUMB2: i64 = 8
+share const ABI_ISA_MSP430: i64 = 9
+share const ABI_ISA_AVR: i64    = 10
+
+// Calling convention IDs
+share const CC_SYSV_X64: i64    = 1
+share const CC_WIN64_X64: i64   = 2
+share const CC_AAPCS64: i64     = 3
+share const CC_DARWIN_A64: i64  = 4
+share const CC_WIN64_A64: i64   = 5
+share const CC_RV64_LP64D: i64  = 6
+share const CC_WASM32: i64      = 7
+
+// ABI and EIA error status codes
+share const ABI_ERR_OK: i64                = 0
+share const ABI_ERR_NO_SECTION: i64        = -1
+share const ABI_ERR_BAD_MAGIC: i64         = -2
+share const ABI_ERR_INTEGRITY: i64         = -3
+share const ABI_ERR_BAD_FORMAT: i64        = -4
+share const ABI_ERR_HOLE_RANGE: i64        = -5
+share const ABI_ERR_HOLE_ALIGN: i64        = -6
+share const ABI_ERR_FIELD_NOT_FOUND: i64   = -7
+share const ABI_ERR_BAD_INSN: i64          = -8
+share const ABI_ERR_MAJOR_MISMATCH: i64    = -9
+share const ABI_ERR_RELOC_OVERLAP: i64     = -10
+share const ABI_ERR_CYCLE_LAYOUT: i64      = -11
+share const ABI_ERR_FRAME_OVERFLOW: i64    = -12
+share const ABI_ERR_NARROWING: i64         = -13
+share const ABI_ERR_VARIANT_UNHANDLED: i64 = -14
+share const ABI_ERR_AUTH_ESCALATION: i64   = -15
+share const ABI_ERR_EPOCH_REPLAY: i64      = -16
+share const ABI_ERR_WX_VIOLATION: i64      = -18
+
+// Relocation hole patch kinds
+share const PATCH_X64_DISP32: i64      = 1
+share const PATCH_X64_CALL32: i64      = 2
+share const PATCH_X64_FRAME_SZ: i64    = 3
+share const PATCH_ARM64_IMM12: i64     = 4
+share const PATCH_ARM64_BL26: i64      = 5
+share const PATCH_RV64_IMM12: i64      = 6
+share const PATCH_RV64_JAL20: i64      = 7
+share const PATCH_ARM32_IMM12: i64     = 8
+share const PATCH_MSP430_IMM16: i64    = 9
+share const PATCH_AVR_RJMP12: i64      = 10
+share const PATCH_ARM64_ADRP_ADD: i64  = 11
+share const PATCH_RV64_AUIPC_ADDI: i64 = 12
+share const PATCH_STACK_SLOT: i64      = 13
+share const PATCH_SIZEOF_IMM: i64      = 14
+share const PATCH_SPEC_SLOT: i64       = 15
+share const PATCH_TAG_IMM: i64         = 16
+share const PATCH_SOA_STENCIL: i64     = 17
+
+share fn abiOsMaxCaps(osId: i64) -> i64 {
+    if osId == ABI_OS_LINUX or osId == ABI_OS_WINDOWS or osId == ABI_OS_DARWIN or
+       osId == ABI_OS_OPENBSD or osId == ABI_OS_FREEBSD {
+        return CSL_ALL_28
+    }
+    if osId == ABI_OS_ANDROID {
+        return CSL_ALL_28 & (~CSL_BIT_PROC_SPAWN)
+    }
+    if osId == ABI_OS_WASI {
+        return CSL_GRP_CORE | CSL_GRP_STDIO | CSL_GRP_FS | CSL_GRP_MEM | CSL_GRP_CLOCK | CSL_GRP_RAND
+    }
+    return CSL_GRP_CORE | CSL_GRP_MEM
+}

@@ -1,0 +1,266 @@
+// Stage-0 primary expression parser with compile-time constant integer folding.
+//
+// Parses literals, identifiers, parenthesized expressions, calls, and struct/array access,
+// folding overflow-checked 64-bit integer arithmetic immediately during parse so Stage-0
+// `const` expressions require no separate evaluator pass.
+
+summon ./types
+
+fn foldArith(op: i64, x: i64, y: i64, outBox: Ptr) -> bool {
+    let max64: i64 = 9223372036854775807
+    let min64: i64 = -9223372036854775807 - 1
+    mut res: i64 = 0
+
+    when op {
+        Tok.Plus => {
+            if (y > 0 and x > max64 - y) or (y < 0 and x < min64 - y) { return false }
+            res = x + y
+        }
+        Tok.Minus => {
+            if (y < 0 and x > max64 + y) or (y > 0 and x < min64 + y) { return false }
+            res = x - y
+        }
+        Tok.Star => {
+            if (x == min64 and y == -1) or (y == min64 and x == -1) { return false }
+            if x != 0 and y != 0 {
+                let prod: i64 = x * y
+                if (prod / x) != y { return false }
+                res = prod
+            }
+        }
+        Tok.Slash => {
+            if y == 0 or (x == min64 and y == -1) { return false }
+            res = x / y
+        }
+        Tok.Percent => {
+            if y == 0 or (x == min64 and y == -1) { return false }
+            res = x % y
+        }
+        Tok.Amp   => { res = x & y }
+        Tok.Pipe  => { res = x | y }
+        Tok.Caret => { res = x ^ y }
+        Tok.Shl   => {
+            if x < 0 or y < 0 or y >= 63 { return false }
+            let shifted: i64 = x << y
+            if shifted < 0 or (shifted >> y) != x { return false }
+            res = shifted
+        }
+        Tok.Shr   => {
+            if y < 0 or y >= 64 { return false }
+            res = x >> y
+        }
+        _ => { return false }
+    }
+    set64(outBox, res)
+    return true
+}
+
+fn foldCompare(op: i64, x: i64, y: i64, outBox: Ptr) -> bool {
+    mut bit: bool = false
+    when op {
+        Tok.Eq  => { bit = x == y }
+        Tok.Ne  => { bit = x != y }
+        Tok.Lt  => { bit = x < y }
+        Tok.Le  => { bit = x <= y }
+        Tok.Gt  => { bit = x > y }
+        Tok.Ge  => { bit = x >= y }
+        Tok.And => { bit = x != 0 and y != 0 }
+        Tok.Or  => { bit = x != 0 or y != 0 }
+        _       => { return false }
+    }
+    set64(outBox, if bit { 1 } else { 0 })
+    return true
+}
+
+share fn foldBin(op: i64, lhs: AstNode, rhs: AstNode) -> AstNode {
+    let okL: bool = astGet(lhs, AstKind) == Ast.Int and astGet(lhs, AstType) == TyLitPos and astGet(lhs, AstBig) == 0
+    let okR: bool = astGet(rhs, AstKind) == Ast.Int and astGet(rhs, AstType) == TyLitPos and astGet(rhs, AstBig) == 0
+    if not okL or not okR { return makeBin(op, lhs, rhs) }
+
+    let x: i64 = astGet(lhs, AstVal)
+    let y: i64 = astGet(rhs, AstVal)
+    let outBox: Ptr = mem_alloc(8)
+    if foldArith(op, x, y, outBox) {
+        astSet(lhs, AstVal, get64(outBox))
+        astSet(lhs, AstBig, 0)
+        return lhs
+    }
+    if foldCompare(op, x, y, outBox) {
+        astSet(lhs, AstVal, get64(outBox))
+        astSet(lhs, AstBig, 0)
+        astSet(lhs, AstType, TyBool)
+        return lhs
+    }
+    return makeBin(op, lhs, rhs)
+}
+
+share fn parseCallArgs(name: Ptr, len: ByteLen) -> AstNode {
+    mut head: AstNode = 0
+    mut tail: AstNode = 0
+    mut count: i64 = 0
+    if not matchTok(Tok.RParen) {
+        while parseErr == 0 {
+            let arg: AstNode = parseExpr()
+            if head == 0 { head = arg } else { astSet(tail, AstNext, arg) }
+            tail = arg
+            count += 1
+            if matchTok(Tok.Comma) {
+                if matchTok(Tok.RParen) { break }
+                continue
+            }
+            expectTok(Tok.RParen)
+            break
+        }
+    }
+
+    if word_eq(name, 0, len, "release_secret") and count == 1 {
+        astSet(head, AstType, astGet(head, AstType) | TyReleaseBit)
+        return head
+    }
+    if word_eq(name, 0, len, "bless_clean") and count == 1 {
+        astSet(head, AstType, astGet(head, AstType) | TyBlessBit)
+        return head
+    }
+    if word_eq(name, 0, len, "ct_select") and count == 3 {
+        let cond: AstNode = head
+        let yes: AstNode = astGet(cond, AstNext)
+        let alt: AstNode = astGet(yes, AstNext)
+        astSet(cond, AstNext, 0)
+        astSet(yes, AstNext, 0)
+        astSet(alt, AstNext, 0)
+        let sel: AstNode = astNew(Ast.IfExpr)
+        astSet(sel, AstOp, 1)
+        astSet(sel, AstA, cond)
+        astSet(sel, AstB, yes)
+        astSet(sel, AstC, alt)
+        return sel
+    }
+    let call: AstNode = astNew(Ast.Call)
+    astSet(call, AstName, name)
+    astSet(call, AstNameLen, len)
+    astSet(call, AstA, head)
+    astSet(call, AstExtra, count)
+    return call
+}
+
+fn parseIntLit() -> AstNode {
+    let idx: i64 = parsePos
+    parsePos += 1
+    let lo: i64 = lexNum(idx)
+    let big: Ptr = lexBig(idx)
+    let node: AstNode = astNew(Ast.Int)
+    astSet(node, AstVal, lo)
+    astSet(node, AstBig, big)
+    if big != 0 { astSet(node, AstType, 0x20000 | limbsBitLen(big)) }
+    else if lo < 0 { astSet(node, AstType, TyLitU64) }
+    else { astSet(node, AstType, TyLitPos) }
+    return node
+}
+
+fn parseBoolLit(kind: i64) -> AstNode {
+    parsePos += 1
+    let node: AstNode = astNew(Ast.Int)
+    if kind == Tok.True {
+        astSet(node, AstVal, 1)
+        astSet(node, AstType, TyBool)
+    } else if kind == Tok.False {
+        astSet(node, AstVal, 0)
+        astSet(node, AstType, TyBool)
+    } else {
+        astSet(node, AstVal, 0)
+        astSet(node, AstType, TyI64)
+    }
+    return node
+}
+
+fn parseIfExpr() -> AstNode {
+    let node: AstNode = astNew(Ast.IfExpr)
+    astSet(node, AstA, parseExpr())
+    let saved: bool = parseHoistOk
+    parseHoistOk = false
+    expectTok(Tok.LBrace)
+    astSet(node, AstB, parseExpr())
+    expectTok(Tok.RBrace)
+    expectTok(Tok.Else)
+    if peekTok() == Tok.If {
+        astSet(node, AstC, parsePrimary())
+    } else {
+        expectTok(Tok.LBrace)
+        astSet(node, AstC, parseExpr())
+        expectTok(Tok.RBrace)
+    }
+    parseHoistOk = saved
+    return node
+}
+
+fn parseMemberExpr(idx: i64, name: Ptr, len: ByteLen) -> AstNode {
+    let memIdx: i64 = expectIdent()
+    let mname: Ptr = lexText(memIdx)
+    let mlen: ByteLen = lexLen(memIdx)
+    if findEnumVariant(name, len, mname, mlen) { return makeInt(foundVal) }
+    if findStruct(name, len) >= 0 {
+        if matchTok(Tok.LParen) { return parseCallArgs(mname, mlen) }
+        return makeVar(mname, mlen)
+    }
+    parseFail("E-SYN-005", 24, lexSpan(idx), len, "invalid member access on unknown receiver", "member access 'A.b' requires a declared enum or struct", name, len)
+    return 0
+}
+
+fn parseIdentExpr() -> AstNode {
+    let idx: i64 = parsePos
+    parsePos += 1
+    let name: Ptr = lexText(idx)
+    let len: ByteLen = lexLen(idx)
+    if matchTok(Tok.Dot) { return parseMemberExpr(idx, name, len) }
+    if matchTok(Tok.LParen) { return parseCallArgs(name, len) }
+    return makeVar(name, len)
+}
+
+share fn parsePrimary() -> AstNode {
+    if parseErr != 0 { return 0 }
+    let kind: i64 = peekTok()
+    if kind == Tok.Int { return parseIntLit() }
+    if kind == Tok.True or kind == Tok.False or kind == Tok.None { return parseBoolLit(kind) }
+    if kind == Tok.Str {
+        let idx: i64 = parsePos
+        parsePos += 1
+        let node: AstNode = astNew(Ast.Str)
+        astSet(node, AstName, lexText(idx))
+        astSet(node, AstNameLen, lexLen(idx))
+        return node
+    }
+    if matchTok(Tok.LParen) {
+        let expr: AstNode = parseExpr()
+        expectTok(Tok.RParen)
+        return expr
+    }
+    if matchTok(Tok.Pass) { return parseExpr() }
+    if matchTok(Tok.When) { return parseWhenExpr() }
+    if matchTok(Tok.If)   { return parseIfExpr() }
+    if kind == Tok.Id     { return parseIdentExpr() }
+
+    if parseErr == 0 {
+        parseErr = 20
+        addExpectedDiag(curSpan(), Tok.Id, kind, lexText(parsePos), lexLen(parsePos))
+    }
+    return 0
+}
+
+share fn parseUnary() -> AstNode {
+    if matchTok(Tok.Plus) { return parseUnary() }
+    if matchTok(Tok.Minus) {
+        let sub: AstNode = parseUnary()
+        if sub != 0 and astGet(sub, AstKind) == Ast.Int and astGet(sub, AstType) == TyLitPos and astGet(sub, AstBig) == 0 {
+            let val: i64 = astGet(sub, AstVal)
+            if val >= 0 {
+                astSet(sub, AstVal, -val)
+                return sub
+            }
+        }
+        return makeUnary(Tok.Minus, sub)
+    }
+    if matchTok(Tok.Tilde) {
+        return foldBin(Tok.Caret, parseUnary(), makeInt(-1))
+    }
+    return parsePrimary()
+}

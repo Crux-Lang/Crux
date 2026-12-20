@@ -1,0 +1,255 @@
+summon ./state
+summon ./expr
+
+// Type-check a `let` or `mut` local variable declaration (including tuple destructuring)
+fn checkLetStmt(tree: Ptr, stmt: CstNode, isMut: bool) -> TypeId {
+    let tokens: Ptr = cstTokens(tree)
+    let patNode: CstNode = cstNthChild(tree, stmt, 0)
+    let count: i64 = cstChildCount(tree, stmt)
+    let initNode: CstNode = cstNthChild(tree, stmt, count - 1)
+    mut annTy: TypeId = TyError
+    if count >= 3 { annTy = resolveTypeNode(tree, cstNthChild(tree, stmt, 1)) }
+
+    let initTy: TypeId = checkExpr(tree, initNode, annTy, false)
+    if stripSecType(initTy) == TyVoid {
+        emitDiag(
+            "E-TYP-001", DiagExitSema, cstSpan(tree, initNode),
+            "cannot bind void expression to a variable", 0, 0, 0
+        )
+    }
+    mut finalTy: TypeId = initTy
+    if not isErrorType(annTy) {
+        checkAssignable(annTy, initTy, cstSpan(tree, initNode), "initializer type mismatch")
+        finalTy = annTy
+    } else if typeKind(stripSecType(initTy)) == KindIntLit {
+        finalTy = withSecType(TyI64, typeSec(initTy))
+    }
+
+    let extDepth: i64 = if typeKind(stripSecType(finalTy)) == KindExtent {
+        typeP1(stripSecType(finalTy))
+    } else {
+        exprExtentDepth(tree, initNode)
+    }
+    if cstKind(tree, patNode) == NodeIdent {
+        setNodeType(patNode, finalTy)
+        bindLocal(streamVal(tokens, cstTok(tree, patNode)), finalTy, isMut, extDepth, cstSpan(tree, patNode))
+    } else if cstKind(tree, patNode) == NodePatTuple {
+        let base: TypeId = stripSecType(finalTy)
+        let pcnt: i64 = cstChildCount(tree, patNode)
+        for pi of 0..pcnt {
+            let sub: CstNode = cstNthChild(tree, patNode, pi)
+            if cstKind(tree, sub) == NodePatIdent {
+                let ety: TypeId = if typeKind(base) == KindTuple and pi < typeExtraLen(base) {
+                    withSecType(typeExtraAt(base, pi), typeSec(finalTy) | typeSec(typeExtraAt(base, pi)))
+                } else {
+                    TyI64
+                }
+                setNodeType(sub, ety)
+                bindLocal(
+                    streamVal(tokens, cstTok(tree, sub)), ety, isMut or (cstFlags(tree, sub) & CstFlagMut) != 0,
+                    extDepth, cstSpan(tree, sub)
+                )
+            }
+        }
+    }
+    return TyVoid
+}
+
+// Type-check a `with extent` or structured `with` capability block
+fn checkWithStmt(tree: Ptr, stmt: CstNode, kind: i64) -> TypeId {
+    let tokens: Ptr = cstTokens(tree)
+    let count: i64 = cstChildCount(tree, stmt)
+
+    if kind == NodeStmtWithExt {
+        let nameNode: CstNode = cstNthChild(tree, stmt, 0)
+        let bodyNode: CstNode = cstNthChild(tree, stmt, count - 1)
+        let isSecret: bool = (cstFlags(tree, stmt) & CstFlagSecret) != 0
+        if count >= 3 {
+            let capNode: CstNode = cstNthChild(tree, stmt, 1)
+            if cstKind(tree, capNode) != NodeTyName {
+                checkAllocSec(checkExpr(tree, capNode, TyI64, false), cstSpan(tree, capNode))
+            }
+        }
+        safeExtDepth += 1
+        pushScope()
+        let extTy: TypeId = withSecType(makeExtentType(safeExtDepth), if isSecret { SecSecret } else { SecNone })
+        setNodeType(nameNode, extTy)
+        bindLocal(streamVal(tokens, cstTok(tree, nameNode)), extTy, false, safeExtDepth, cstSpan(tree, nameNode))
+        checkBlock(tree, bodyNode, TyVoid)
+        popScope()
+        safeExtDepth -= 1
+        return TyVoid
+    }
+
+    let savedAuth: i64 = safeCurAuth
+    let savedGrant: i64 = safeLocalGrant
+    mut granted: i64 = AuthNone
+    pushScope()
+    for ci of 0..(count - 1) {
+        let clause: CstNode = cstNthChild(tree, stmt, ci)
+        let ckind: i64 = cstKind(tree, clause)
+        if ckind == NodeStmtLet {
+            let bnameNode: CstNode = cstNthChild(tree, clause, 0)
+            let bvalNode: CstNode = cstNthChild(tree, clause, 1)
+            let bname: InternId = streamVal(tokens, cstTok(tree, bnameNode))
+            granted |= authBitForName(bname)
+            let rawTy: TypeId = checkExpr(tree, bvalNode, TyError, false)
+            let bindTy: TypeId =
+                if typeKind(stripSecType(rawTy)) == KindIntLit { withSecType(TyI64, typeSec(rawTy)) } else { rawTy }
+            bindLocal(bname, bindTy, false, safeExtDepth, cstSpan(tree, bnameNode))
+        } else if ckind == NodeIdent {
+            let cname: InternId = streamVal(tokens, cstTok(tree, clause))
+            let bit: i64 = authBitForName(cname)
+            if bit != AuthNone { granted |= bit }
+            else { checkExpr(tree, clause, TyError, false) }
+        } else if ckind == NodeField and cstKind(tree, cstFirst(tree, clause)) == NodeIdent {
+            let nsName: InternId = streamVal(tokens, cstTok(tree, cstFirst(tree, clause)))
+            let subName: InternId = streamVal(tokens, cstTok(tree, clause))
+            let bit: i64 = authBitForCapPair(nsName, subName)
+            if bit != AuthNone { granted |= bit }
+            else { checkExpr(tree, clause, TyError, false) }
+        } else {
+            checkExpr(tree, clause, TyError, false)
+        }
+    }
+    safeCurAuth = savedAuth | granted
+    safeLocalGrant = savedGrant | granted
+    safeWithDepth += 1
+    checkBlock(tree, cstNthChild(tree, stmt, count - 1), TyVoid)
+    safeWithDepth -= 1
+    safeCurAuth = savedAuth
+    safeLocalGrant = savedGrant
+    popScope()
+    return TyVoid
+}
+
+// Type-check one statement inside a block
+share fn checkStmt(tree: Ptr, stmt: CstNode, expectedBlk: TypeId) -> TypeId {
+    let tokens: Ptr = cstTokens(tree)
+    let kind: i64 = cstKind(tree, stmt)
+    let span: Span64 = cstSpan(tree, stmt)
+
+    if kind == NodeStmtLet or kind == NodeStmtMut { return checkLetStmt(tree, stmt, kind == NodeStmtMut) }
+    if kind == NodeStmtWithExt or kind == NodeStmtWith { return checkWithStmt(tree, stmt, kind) }
+
+    if kind == NodeStmtAssign {
+        let lhs: CstNode = cstNthChild(tree, stmt, 0)
+        let rhs: CstNode = cstNthChild(tree, stmt, 1)
+        if not exprIsMutable(tree, lhs) {
+            emitDiag(
+                "E-TYP-003", DiagExitSema, cstSpan(tree, lhs), "cannot assign to immutable binding or const",
+                "declare variable with 'mut'", 0, 0
+            )
+        }
+        let lhsTy: TypeId = checkExpr(tree, lhs, TyError, false)
+        let rhsTy: TypeId = checkExpr(tree, rhs, lhsTy, true)
+        checkAssignable(lhsTy, rhsTy, cstSpan(tree, rhs), "assignment type mismatch")
+        if cstKind(tree, lhs) == NodeIdent {
+            let localId: LocalId = findLocal(streamVal(tokens, cstTok(tree, lhs)))
+            if localId >= 0 {
+                checkNoEscape(exprExtentDepth(tree, rhs), localExtent(localId), cstSpan(tree, rhs))
+                resetLocalAfterAssign(localId)
+            }
+        }
+        return TyVoid
+    }
+
+    if kind == NodeStmtReturn {
+        let valNode: CstNode = cstFirst(tree, stmt)
+        if valNode != 0 {
+            let retTy: TypeId = checkExpr(tree, valNode, checkCurRet, true)
+            checkAssignable(checkCurRet, retTy, cstSpan(tree, valNode), "return value type mismatch")
+            checkNoEscape(exprExtentDepth(tree, valNode), 0, cstSpan(tree, valNode))
+        } else if checkCurRet != TyVoid and not isErrorType(checkCurRet) {
+            emitDiag("E-TYP-001", DiagExitSema, span, "missing return value in non-void function", 0, 0, 0)
+        }
+        return TyNever
+    }
+
+    if kind == NodeStmtEnsure {
+        let condNode: CstNode = cstNthChild(tree, stmt, 0)
+        let elseBlk: CstNode = cstNthChild(tree, stmt, 1)
+        checkBranchSec(checkExpr(tree, condNode, TyBool, false), cstSpan(tree, condNode))
+        checkBlock(tree, elseBlk, TyVoid)
+        if not stmtDiverges(tree, elseBlk) {
+            emitDiag(
+                "E-SYN-007", DiagExitSyn, cstSpan(tree, elseBlk), "'ensure' else-branch must diverge",
+                "end with return, fail, break, continue, or panic", 0, 0
+            )
+        }
+        let andLocs: Ptr = mem_alloc(8 * 8)
+        let andCount: i64 = collectNonNoneLocals(tree, condNode, andLocs, 8)
+        for ni of 0..andCount { narrowOptLocal(get64(andLocs + ni * 8)) }
+        return TyVoid
+    }
+
+    if kind == NodeStmtSpawn {
+        checkSpawnScope(span)
+        checkExpr(tree, cstFirst(tree, stmt), TyError, true)
+        return TyVoid
+    }
+    if kind == NodeStmtAfter {
+        let inner: CstNode = cstFirst(tree, stmt)
+        if cstKind(tree, inner) == NodeBlock { checkBlock(tree, inner, TyVoid) }
+        else { checkStmt(tree, inner, TyVoid) }
+        return TyVoid
+    }
+    if kind == NodeStmtWhile {
+        let count: i64 = cstChildCount(tree, stmt)
+        let condNode: CstNode = cstNthChild(tree, stmt, count - 2)
+        checkBranchSec(checkExpr(tree, condNode, TyBool, false), cstSpan(tree, condNode))
+        checkBlock(tree, cstNthChild(tree, stmt, count - 1), TyVoid)
+        return TyVoid
+    }
+    if kind == NodeStmtFor {
+        let count: i64 = cstChildCount(tree, stmt)
+        let patNode: CstNode = cstNthChild(tree, stmt, count - 3)
+        let iterNode: CstNode = cstNthChild(tree, stmt, count - 2)
+        let bodyNode: CstNode = cstNthChild(tree, stmt, count - 1)
+        let iterTy: TypeId = checkExpr(tree, iterNode, TyError, false)
+        checkAllocSec(iterTy, cstSpan(tree, iterNode))
+        pushScope()
+        mut elemTy: TypeId = TyI64
+        let base: TypeId = stripSecType(iterTy)
+        if typeKind(base) == KindSlice or typeKind(base) == KindArray { elemTy = typeP1(base) }
+        if cstKind(tree, patNode) == NodePatIdent {
+            bindLocal(
+                streamVal(tokens, cstTok(tree, patNode)), elemTy, (cstFlags(tree, patNode) & CstFlagMut) != 0,
+                safeExtDepth, cstSpan(tree, patNode)
+            )
+        }
+        checkBlock(tree, bodyNode, TyVoid)
+        popScope()
+        return TyVoid
+    }
+    if kind == NodeStmtExpr {
+        let exprNode: CstNode = cstFirst(tree, stmt)
+        let isLast: bool = cstNext(tree, stmt) == 0
+        let reqTy: TypeId = if isLast { expectedBlk } else { TyVoid }
+        let exprTy: TypeId = checkExpr(tree, exprNode, reqTy, false)
+        if not isLast and not isErrorType(exprTy) and typeKind(stripSecType(exprTy)) == KindFallible {
+            emitDiag(
+                "E-TYP-008", DiagExitSema, cstSpan(tree, exprNode), "ignored fallible 'T ! E' result (#[must_use])",
+                "propagate with '?' or recover explicitly with 'catch'", 0, 0
+            )
+        }
+        return exprTy
+    }
+    return TyVoid
+}
+
+// Type-check a `{ ... }` block statement list in its own lexical scope
+share fn checkBlock(tree: Ptr, block: CstNode, expected: TypeId) -> TypeId {
+    if block <= 0 { return TyVoid }
+    pushScope()
+    mut lastTy: TypeId = TyVoid
+    mut stmt: CstNode = cstFirst(tree, block)
+    while stmt != 0 {
+        let isLast: bool = cstNext(tree, stmt) == 0
+        let exp: TypeId = if isLast { expected } else { TyError }
+        lastTy = checkStmt(tree, stmt, exp)
+        stmt = cstNext(tree, stmt)
+    }
+    popScope()
+    return lastTy
+}

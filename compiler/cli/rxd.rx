@@ -1,0 +1,169 @@
+summon ./common
+summon bootstrap/rxd/compile
+
+fn printSlot(plate: RxdPlate, slot: Ptr) {
+    let kind: i64 = slotKind(slot)
+    when kind {
+        RxdKind.None  => { put_str("none") }
+        RxdKind.Bool  => {
+            if slotInt(slot) != 0 {
+                put_str("true")
+            } else {
+                put_str("false")
+            }
+        }
+        RxdKind.I64 | RxdKind.U64 => { put_int(slotInt(slot)) }
+        RxdKind.Str   => {
+            put_str("\"")
+            os_write(1, slotPtr(plate, slot), slotLen(slot))
+            put_str("\"")
+        }
+        RxdKind.Blob  => {
+            put_str("<blob ")
+            put_int(slotLen(slot))
+            put_str("B>")
+        }
+        RxdKind.Array => {
+            put_str("<array len=")
+            put_int(slotCount(slot))
+            put_str(">")
+        }
+        RxdKind.Shape => {
+            put_str("<shape fields=")
+            put_int(slotCount(slot))
+            put_str(">")
+        }
+        _ => { put_str("<unknown>") }
+    }
+}
+
+fn compileRxd(path: Ptr, cmd: Ptr) -> RxdPlate {
+    let src: Ptr = read_whole_file(path)
+    if src == 0 {
+        put_err("FAIL: cannot read .rxd file\n")
+        return 0
+    }
+    let plate: RxdPlate = compileRxdText(src, io_last_len)
+    if plate == 0 {
+        put_err(cmd)
+        put_err(" compile error: ")
+        put_err_int(rxdLastErr())
+        put_err("\n")
+        return 0
+    }
+    let status: i64 = verifyPlate(plate, rxdOutLen)
+    if status != RxdOk {
+        put_err(cmd)
+        put_err(" verify error: ")
+        put_err_int(status)
+        put_err("\n")
+        return 0
+    }
+    return plate
+}
+
+share fn cmdCheckRxd(path: Ptr) -> ExitCode {
+    let plate: RxdPlate = compileRxd(path, "check-rxd")
+    if plate == 0 {
+        return ExitRxd
+    }
+
+    put_str("rxdb ok: bytes=")
+    put_int(rxdOutLen)
+    put_str(" root_slots=")
+    put_int(get16(plate + RxdHeadRootSlots))
+    put_str(" depth=")
+    put_int(get32(plate + RxdHeadMaxDepth))
+
+    let pkg: Ptr = plateFindPath(plate, "pkg", "name")
+    if pkg != 0 and slotKind(pkg) == RxdKind.Str {
+        put_str(" pkg=")
+        os_write(1, slotPtr(plate, pkg), slotLen(pkg))
+    }
+    let target: Ptr = plateFindPath(plate, "target", "default")
+    if target != 0 and slotKind(target) == RxdKind.Str {
+        put_str(" target=")
+        os_write(1, slotPtr(plate, target), slotLen(target))
+    }
+    let budget: Ptr = plateFindPath(plate, "limits", "arena_budget")
+    if budget != 0 and (slotKind(budget) == RxdKind.I64 or slotKind(budget) == RxdKind.U64) {
+        put_str(" arena_budget=")
+        put_int(slotInt(budget))
+    }
+    put_str("\n")
+    return ExitOk
+}
+
+share fn cmdRxdCompile(input: Ptr, output: Ptr) -> ExitCode {
+    let plate: RxdPlate = compileRxd(input, "rxd-compile")
+    if plate == 0 {
+        return ExitRxd
+    }
+    if not write_whole_file(output, plate, rxdOutLen, FileModeData) {
+        put_err("FAIL: cannot write .rxdb\n")
+        return ExitIo
+    }
+    put_str("rxdb emitted: ")
+    put_str(output)
+    put_str(" (")
+    put_int(rxdOutLen)
+    put_str(" bytes)\n")
+    return ExitOk
+}
+
+share fn cmdRxdInspect(path: Ptr) -> ExitCode {
+    let plate: RxdPlate = read_whole_file(path)
+    if plate == 0 {
+        put_err("FAIL: cannot read .rxdb file\n")
+        return ExitIo
+    }
+    let size: ByteLen = io_last_len
+    let status: i64 = verifyPlate(plate, size)
+    if status != RxdOk {
+        put_err("rxd-inspect error: ")
+        put_err_int(status)
+        put_err("\n")
+        return ExitRxd
+    }
+
+    let hex: Ptr = mem_alloc(HexBufLen)
+    let trailer: i64 = get64(plate + RxdHeadTrailer)
+    bytes_to_hex(plate + trailer, 32, hex)
+
+    put_str("RXD v1 plate verified: size=")
+    put_int(size)
+    put_str(" slots=")
+    put_int(get16(plate + RxdHeadRootSlots))
+    put_str(" depth=")
+    put_int(get32(plate + RxdHeadMaxDepth))
+    put_str(" blake3=")
+    put_str(hex)
+    put_str("\n")
+
+    let kind: i64  = get16(plate + RxdHeadRootKind)
+    let slots: i64 = get16(plate + RxdHeadRootSlots)
+    if kind == RxdKind.Shape {
+        let fields: i64 = slots / 2
+        for i of 0..fields {
+            let key: Ptr = plate + RxdHeaderSize + i * RxdPairSize
+            let val: Ptr = key + RxdSlotSize
+            if slotKind(key) != RxdKind.Str {
+                continue
+            }
+            put_str("  ")
+            os_write(1, slotPtr(plate, key), slotLen(key))
+            put_str(": ")
+            printSlot(plate, val)
+            put_str("\n")
+        }
+    } else {
+        for i of 0..slots {
+            put_str("  [")
+            put_int(i)
+            put_str("]: ")
+            printSlot(plate, plate + RxdHeaderSize + i * RxdSlotSize)
+            put_str("\n")
+        }
+    }
+    return ExitOk
+}

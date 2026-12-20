@@ -1,0 +1,68 @@
+// Verified EIA binary cache and sealed memfd loader.
+
+summon bootstrap {
+    core/bytes
+    core/blake3
+    verify/w128/elf
+    verify/eia/seal
+}
+
+share mut eiaBindLastLen: ByteLen = 0
+
+fn buildBindPath(cacheDir: Ptr, hex64: Ptr) -> Ptr {
+    let dlen: ByteLen = str_len(cacheDir)
+    let out: Ptr = mem_alloc(dlen + 1 + 64 + 5)
+    mem_copy(out, cacheDir, dlen)
+    set8(out + dlen, '/')
+    mem_copy(out + dlen + 1, hex64, 64)
+    mem_copy(out + dlen + 65, ".eia", 5)
+    return out
+}
+
+share fn eiaBindCacheStore(cacheDir: Ptr, img: Ptr, imgLen: ByteLen, outHex65: Ptr) -> i64 {
+    if cacheDir == 0 or img == 0 or imgLen <= 0 { return -1 }
+    if w128VerifyElfBuf(img, imgLen) != W128_OK { return -2 }
+    if eiaVerifyContainer(img, imgLen) != EIA_OK { return -3 }
+
+    let hex65: Ptr = mem_alloc(65)
+    blake3_hex(img, imgLen, hex65)
+    os_mkdir(cacheDir, 493)
+    let path: Ptr = buildBindPath(cacheDir, hex65)
+    if not write_whole_file(path, img, imgLen, 493) { return -4 }
+    if outHex65 != 0 { mem_copy(outHex65, hex65, 65) }
+    return 0
+}
+
+// Load and re-verify a cached EIA image by its 64-char BLAKE3 hex key.
+share fn eiaBindCacheLoad(cacheDir: Ptr, hex64: Ptr) -> Ptr {
+    eiaBindLastLen = 0
+    if cacheDir == 0 or hex64 == 0 or str_len(hex64) != 64 { return 0 }
+    let path: Ptr = buildBindPath(cacheDir, hex64)
+    let img: Ptr = read_whole_file(path)
+    let len: ByteLen = io_last_len
+    if img == 0 or len <= 0 { return 0 }
+
+    let actual: Ptr = mem_alloc(65)
+    blake3_hex(img, len, actual)
+    if not str_eq(actual, hex64) { return 0 }
+    if w128VerifyElfBuf(img, len) != W128_OK { return 0 }
+    if eiaVerifyContainer(img, len) != EIA_OK { return 0 }
+    eiaBindLastLen = len
+    return img
+}
+
+// Seal a verified EIA binary into an immutable kernel memfd ready for fexecveat.
+share fn eiaBindSealMemfd(img: Ptr, imgLen: ByteLen) -> FileDesc {
+    if img == 0 or imgLen <= 0 { return -1 }
+    if w128VerifyElfBuf(img, imgLen) != W128_OK { return -2 }
+    if eiaVerifyContainer(img, imgLen) != EIA_OK { return -3 }
+    let fd: FileDesc = os_memfd_create("crux_eia_bind")
+    if fd < 0 { return -4 }
+    if os_write(fd, img, imgLen) != imgLen {
+        os_close(fd)
+        return -5
+    }
+    os_memfd_seal(fd)
+    os_membarrier_sync_core()
+    return fd
+}

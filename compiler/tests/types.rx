@@ -1,0 +1,115 @@
+summon ./safety
+
+fn testPositiveFullProgram() -> i64 {
+    put_str("[Types] Full positive program (structs, methods, specs, generics, bake, security)\n")
+    let buf: Ptr = mem_alloc(4096)
+    mut pos: i64 = 0
+    pos = appendText(buf, pos, "spec Scoreable $ fn score() -> i64 `\n")
+    pos = appendText(buf, pos, "struct Hero : Scoreable $ hp: i64, atk: i64 `\n")
+    pos = appendText(buf, pos, "fn Hero.score() -> i64 $ return hp + atk `\n")
+    pos = appendText(buf, pos, "mut fn Hero.heal(hp: i64) $ .hp = .hp + hp `\n")
+    pos = appendText(buf, pos, "enum Color $ Red, Green, Blue `\n")
+    pos = appendText(buf, pos, "struct Pair<A, B> $ first: A, second: B `\n")
+    pos = appendText(buf, pos, "fn id<T>(x: T) -> T $ return x `\n")
+    pos = appendText(buf, pos, "fn add1(n: i64) -> i64 $ return n + 1 `\n")
+    pos = appendText(buf, pos, "fn swap_pair(mut a: i64, mut b: i64) $ a = b `\n")
+    pos = appendText(buf, pos, "fn may_fail(n: i64) -> i64 ! str $ ensure n > 0 else $ fail \"bad\" `\n return n `\n")
+    pos = appendText(
+        buf, pos, "bake fn fib(n: i64) -> i64 $ if n <= 1 $ return n `\n return fib(n - 1) + fib(n - 2) `\n"
+    )
+    pos = appendText(buf, pos, "const FIB10: i64 = fib(10)\n")
+    pos = appendText(buf, pos, "const SUM_F: f64 = 0.1 + 0.2\n")
+    pos = appendText(
+        buf, pos, "fn demo(opt: Hero?, sc: secret bool, sk: secret i64, tk: taint i64) with io -> i64 ! str $\n"
+    )
+    pos = appendText(
+        buf, pos, "  mut h: Hero = Hero $ hp: 10, atk: 5 `\n  h.heal(5)\n  swap_pair(mut h.hp, mut h.atk)\n"
+    )
+    pos = appendText(buf, pos, "  let s: i64 = h.score() |> add1()\n")
+    pos = appendText(
+        buf, pos,
+        "  let c: Color = Color.Red\n  let cv: i64 = when c $ Color.Red => 1, Color.Green => 2, Color.Blue => 3 `\n"
+    )
+    pos = appendText(buf, pos, "  let x1: i64 = id(42)\n  let x2: str = id(\"hi\")\n  let x3: i64 = id(99)\n")
+    pos = appendText(buf, pos,
+        str_join(
+            "  let clean: i64 = bless_clean(tk)\n  let sel: secret i64 = ct_select(sc, sk, 0)\n",
+            "  let pub_v: i64 = release_secret(sel)\n"
+        ))
+    pos = appendText(buf, pos, "  let f_ok: i64 = may_fail(5)?\n  let f_rec: i64 = may_fail(-1) catch 0\n")
+    pos = appendText(buf, pos, "  if opt != none $ let ohp: i64 = opt.hp `\n")
+    pos = appendText(buf, pos, "  say(\"ok\")\n  with $ spawn add1(1) `\n  unchecked $ load64(0) `\n")
+    pos = appendText(buf, pos, "  return s + cv + x1 + x3 + clean + pub_v + f_ok + f_rec + FIB10 `\n")
+
+    let ok: bool = checkSnippet(buf)
+    checkTrue("full program passes type checking", ok)
+    let fibGlob: i64 = findGlobal(internStr("FIB10"))
+    let fltGlob: i64 = findGlobal(internStr("SUM_F"))
+    checkEq("bake const FIB10 == 55",         globalVal(fibGlob), 55)
+    checkHex64("bake const 0.1+0.2 IEEE-754", globalVal(fltGlob), 0x3FD3333333333334)
+    checkEq("generic id<T> deduplicated to 2 insts", genInstCount, 2)
+    return 0
+}
+
+fn testNegativeTypeRules() -> i64 {
+    put_str("[Types] Method collisions, strict typing, specs, exhaustiveness, and error recovery\n")
+
+    checkTrue("rejects field/method collision E-RES-004",
+        not checkSnippet("struct S $ hp: i64 `\nfn S.hp() -> i64 $ return 1 `") and hasDiagCode("E-RES-004"))
+
+    checkTrue("rejects i32 + i64 implicit coercion E-TYP-001",
+        not checkSnippet("fn f(a: i32, b: i64) -> i64 $ return a + b `") and hasDiagCode("E-TYP-001"))
+
+    checkTrue("rejects mut fn on immutable let E-TYP-003",
+        not checkSnippet("struct P $ x: i64 `\nmut fn P.inc() $ x += 1 `\nfn f() $ let p = P $ x: 1 `\n p.inc() `") and
+            hasDiagCode("E-TYP-003"))
+
+    checkTrue("missing enum variant reports E-TYP-004 + Blue",
+        not checkSnippet(
+            str_join(
+                "enum Color $ Red, Green, Blue `\n",
+                "fn f(c: Color) -> i64 $ return when c $ Color.Red => 1, Color.Green => 2 ` `"
+            )) and
+        hasDiagCode("E-TYP-004") and hasDiagCode("Blue"))
+
+    checkTrue("unreachable match arm reports E-TYP-012",
+        not checkSnippet("fn f(x: i64) -> i64 $ return when x $ _ => 1, 2 => 3 ` `") and hasDiagCode("E-TYP-012"))
+
+    checkTrue("rejects missing spec method E-TYP-005",
+        not checkSnippet("spec Draw $ fn draw() -> i64 `\nstruct Box : Draw $ w: i64 `") and hasDiagCode("E-TYP-005"))
+
+    checkTrue("rejects '?' in infallible fn E-TYP-007",
+        not checkSnippet("fn g() -> i64 ! str $ return 1 `\nfn f() -> i64 $ return g()? `") and
+            hasDiagCode("E-TYP-007"))
+
+    checkTrue("rejects ignored fallible return E-TYP-008",
+        not checkSnippet("fn g() -> i64 ! str $ return 1 `\nfn f() -> i64 $ g()\n return 0 `") and
+            hasDiagCode("E-TYP-008"))
+
+    checkTrue("rejects unnarrowed optional field access E-TYP-009",
+        not checkSnippet("struct P $ x: i64 `\nfn f(p: P?) -> i64 $ return p.x `") and hasDiagCode("E-TYP-009"))
+
+    checkTrue("rejects recursive infinite-size struct E-TYP-011",
+        not checkSnippet("struct Bad $ next: Bad `") and hasDiagCode("E-TYP-011"))
+
+    checkTrue("rejects non-diverging ensure else E-SYN-007",
+        not checkSnippet("fn f(x: i64) -> i64 $ ensure x > 0 else $ let y = 1 `\n return x `") and
+            hasDiagCode("E-SYN-007"))
+
+    let supOk: bool = checkSnippet("fn f() -> i64 $ let a = bad_sym + 1\n let b = a * 2\n return a + b `")
+    checkTrue(
+        "error type suppresses cascading diagnostics", not supOk and diagErrCount() == 1 and hasDiagCode("E-RES-001")
+    )
+
+    checkTrue("did-you-mean suggests counter for coutner",
+        not checkSnippet("fn f(counter: i64) -> i64 $ return coutner `") and hasDiagCode("did you mean 'counter'?"))
+    return 0
+}
+
+share fn runTypeTests() -> i64 {
+    testPositiveFullProgram()
+    testNegativeTypeRules()
+    testOwnershipAndSecurityRules()
+    testBakeEvalLaws()
+    return 0
+}

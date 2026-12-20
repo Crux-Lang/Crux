@@ -1,0 +1,43 @@
+# Build outputs, staging artifacts, and scratch directories
+# Note: bin/ holds the verified self-hosted seed binaries (crux, crux-boot, crux-tools)
+#       and checksum files required by scripts/rebuild.sh, so bin/ is intentionally tracked.
+dist/
+target/
+build/
+tmp/
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*.wasm
+*.elf
+*.macho
+*.out
+*.dwo
+*.smt2
+*.pgo.rxd
+*.pgo.rxdb
+*.core
+core.*
+
+# Generated cross-target or Wheeler DDC C scratch artifacts
+*_ddc.c
+crux_portable.c
+
+# Extension, Node, and Python tooling artifacts
+node_modules/
+*.vsix
+__pycache__/
+*.py[cod]
+
+# Editor and OS files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.cache/
+.vscode/
+.idea/

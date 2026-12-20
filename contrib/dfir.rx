@@ -1,0 +1,115 @@
+// Tamper-evident BLAKE3 hash-chained forensic audit log.
+
+summon bootstrap/core/bytes
+summon bootstrap/core/blake3
+
+// Maximum log entries and single event record layout (48 bytes).
+const DfirMaxEvents: i64 = 256
+const DfirEvSeq:     i64 = 0
+const DfirEvTs:      i64 = 8
+const DfirEvSev:     i64 = 16
+const DfirEvMsg:     i64 = 24
+const DfirEvMsgLen:    i64 = 32
+const DfirEvHash:    i64 = 40
+const DfirEvSize:    i64 = 48
+
+share enum DfirLevel { Info, Warn, Alert }
+
+share struct DfirLog {
+    events:   Ptr,
+    count:    i64,
+    headHash: Ptr
+}
+
+share fn dfirLevelCode(lvl: DfirLevel) -> i64 {
+    return when lvl {
+        DfirLevel.Info  => 1,
+        DfirLevel.Warn  => 2,
+        DfirLevel.Alert => 3
+    }
+}
+
+share fn dfirLevelName(lvl: DfirLevel) -> Ptr {
+    return when lvl {
+        DfirLevel.Info  => "INFO",
+        DfirLevel.Warn  => "WARN",
+        DfirLevel.Alert => "ALERT"
+    }
+}
+
+// Hash an audit event chained onto prevHash using BLAKE3 domain separation.
+fn dfirHashEvent(prevHash: Ptr, seq: i64, tsNs: i64, sev: i64, msg: Ptr, msgLen: ByteLen, outHash: Ptr) -> i64 {
+    let buf: Ptr = mem_alloc(56 + msgLen)
+    mem_copy(buf + 0, prevHash, 32)
+    set64(buf + 32, seq)
+    set64(buf + 40, tsNs)
+    set64(buf + 48, sev)
+    if msgLen > 0 {
+        mem_copy(buf + 56, msg, msgLen)
+    }
+    return blake3_domain("CRUX:DFIR:v1", buf, 56 + msgLen, outHash)
+}
+
+share fn dfirNew() -> DfirLog {
+    let head: Ptr = mem_alloc(32)
+    mem_zero(head, 32)
+    return DfirLog {
+        events:   mem_alloc(DfirMaxEvents * DfirEvSize),
+        count:    0,
+        headHash: head
+    }
+}
+
+share mut fn DfirLog.append(tsNs: i64, lvl: DfirLevel, msg: Ptr) -> bool {
+    if .count >= DfirMaxEvents {
+        return false
+    }
+    let sev: i64 = dfirLevelCode(lvl)
+    let msgLen: ByteLen = str_len(msg)
+    let msgCopy: Ptr = mem_alloc(msgLen + 1)
+    mem_copy(msgCopy, msg, msgLen + 1)
+
+    let hashOut: Ptr = mem_alloc(32)
+    dfirHashEvent(.headHash, .count, tsNs, sev, msgCopy, msgLen, hashOut)
+
+    let ev: Ptr = .events + .count * DfirEvSize
+    set64(ev + DfirEvSeq, .count)
+    set64(ev + DfirEvTs, tsNs)
+    set64(ev + DfirEvSev, sev)
+    set64(ev + DfirEvMsg, msgCopy)
+    set64(ev + DfirEvMsgLen, msgLen)
+    set64(ev + DfirEvHash, hashOut)
+    mem_copy(.headHash, hashOut, 32)
+    .count += 1
+    return true
+}
+
+// Recompute every hash in the log from genesis and verify integrity.
+share fn DfirLog.verifyChain() -> bool {
+    let cur: Ptr = mem_alloc(32)
+    let next: Ptr = mem_alloc(32)
+    mem_zero(cur, 32)
+    for i of 0..(.count) {
+        let ev: Ptr = .events + i * DfirEvSize
+        if get64(ev + DfirEvSeq) != i {
+            return false
+        }
+        let ts: i64 = get64(ev + DfirEvTs)
+        let sev: i64 = get64(ev + DfirEvSev)
+        let msg: Ptr = get64(ev + DfirEvMsg)
+        let msgLen: ByteLen = get64(ev + DfirEvMsgLen)
+        dfirHashEvent(cur, i, ts, sev, msg, msgLen, next)
+        if not mem_eq(next, get64(ev + DfirEvHash), 32) {
+            return false
+        }
+        mem_copy(cur, next, 32)
+    }
+    return mem_eq(cur, .headHash, 32)
+}
+
+share fn DfirLog.eventMsg(idx: i64) -> Ptr? {
+    if idx < 0 or idx >= .count {
+        return none
+    }
+    return get64(.events + idx * DfirEvSize + DfirEvMsg)
+}

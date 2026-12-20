@@ -1,0 +1,88 @@
+// Structured JSON configuration loader demonstrating std/fmt/json,
+// optional coalescing (`T?`, `??`), `ensure` validation, and typed errors.
+
+summon {
+    std/fmt/json [JsonObj, jsonObjNew, jsonValidate, jsonFindI64]
+    std/prelude [IntRange, stdClampRange]
+}
+
+enum ConfigErr {
+    InvalidJson,
+    PortOutOfRange
+}
+
+struct ServerConfig {
+    port:      i64,
+    workers:   i64,
+    timeoutMs: i64
+}
+
+fn ServerConfig.isProductionPort() -> bool {
+    return .port == 80 or .port == 443 or .port >= 1024
+}
+
+fn loadConfig(raw: Ptr, len: ByteLen) -> ServerConfig ! ConfigErr {
+    ensure jsonValidate(raw, len) else {
+        fail ConfigErr.InvalidJson
+    }
+
+    let port: i64 = jsonFindI64(raw, len, "port") ?? 8080
+    if port < 1 or port > 65535 {
+        fail ConfigErr.PortOutOfRange
+    }
+
+    let rawWorkers: i64 = jsonFindI64(raw, len, "workers") ?? 4
+    let rawTimeout: i64 = jsonFindI64(raw, len, "timeout_ms") ?? 5000
+    let workers: i64 = stdClampRange(IntRange { lo: 1, hi: 64 }, rawWorkers)
+    let timeoutMs: i64 = stdClampRange(IntRange { lo: 100, hi: 60000 }, rawTimeout)
+
+    return ServerConfig {
+        port:      port,
+        workers:   workers,
+        timeoutMs: timeoutMs
+    }
+}
+
+fn defaultConfig() -> ServerConfig {
+    return ServerConfig { port: 8080, workers: 4, timeoutMs: 5000 }
+}
+
+fn main() -> i64 with io.stdout {
+    mut okCount: i64 = 0
+    with extent scratch(1MB) {
+        mut doc: JsonObj = jsonObjNew()
+        doc.str("service", "api-gateway")
+        doc.i64("port", 8443)
+        doc.i64("workers", 128)
+        doc.i64("timeout_ms", 2500)
+        doc.bool("tls", true)
+        let payload: Ptr = doc.finish()
+
+        let cfg: ServerConfig = loadConfig(payload, doc.len) catch {
+            defaultConfig()
+        }
+        if cfg.port == 8443 and cfg.workers == 64 and cfg.timeoutMs == 2500 and cfg.isProductionPort() {
+            okCount += 1
+        }
+        say("loaded port:", cfg.port, "workers:", cfg.workers, "timeout_ms:", cfg.timeoutMs)
+
+        // Confirm malformed JSON is cleanly rejected with ConfigErr.InvalidJson.
+        let bad: Ptr = "{{\"port\": 8080"
+        mut caughtInvalid: bool = false
+        let _fallback: ServerConfig = loadConfig(bad, 13) catch err {
+            when err {
+                ConfigErr.InvalidJson => { caughtInvalid = true }
+                ConfigErr.PortOutOfRange => {}
+            }
+            defaultConfig()
+        }
+        if caughtInvalid {
+            okCount += 1
+            say("rejected malformed JSON cleanly")
+        }
+    }
+    if okCount != 2 {
+        return 1
+    }
+    return 0
+}

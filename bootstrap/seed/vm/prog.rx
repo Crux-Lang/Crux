@@ -1,0 +1,273 @@
+// Stage-0 bytecode VM program compiler and symbol/global table initializer.
+//
+// Compiles parsed Stage-0 AST declarations into flat 24-byte VM instructions, allocates
+// static global storage (including 128-byte wide-integer slots), and backpatches forward
+// function calls and loop break/continue targets.
+
+summon ./stmt
+summon ./wide
+
+fn resetVmState() -> i64 {
+    vmCode = mem_alloc(VmInsCap * 24)
+    vmCodeLen = 0
+    vmMem = mem_alloc(VmMemCap)
+    mem_zero(vmMem, VmMemCap)
+    vmMemUsed = 4096
+    vmGlobs = mem_alloc(VmGlobCap * 48)
+    vmGlobVals = mem_alloc(VmGlobCap * 128)
+    mem_zero(vmGlobVals, VmGlobCap * 128)
+    vmGlobCount = 0
+    vmFns = mem_alloc(VmFnCap * 48)
+    vmFnCount = 0
+    vmLocs = mem_alloc(VmLocCap * 40)
+    vmRetTy = TyI64
+    vmLoopTop = mem_alloc(VmLoopCap * 8)
+    vmLoopBrk = mem_alloc(VmLoopCap * VmBreakCap * 8)
+    vmLoopBrkCount = mem_alloc(VmLoopCap * 8)
+    vmLoopDepth = 0
+    vmPatches = mem_alloc(VmPatchCap * 16)
+    vmPatchCount = 0
+    vmErr = 0
+    return 0
+}
+
+fn registerVmDecls(prog: AstNode) -> i64 {
+    mut cur: AstNode = prog
+    while cur != 0 {
+        let kind: i64 = astGet(cur, AstKind)
+        if kind == Ast.Global {
+            if vmGlobCount >= VmGlobCap { return 70 }
+            let gs: Ptr = vmGlobs + vmGlobCount * 48
+            let ty: i64 = astGet(cur, AstType)
+            set64(gs + 0, astGet(cur, AstName))
+            set64(gs + 8, astGet(cur, AstNameLen))
+            set64(gs + 32, ty)
+            if astGet(cur, AstExtra) != 0 {
+                let cbuf: Ptr = mem_alloc(128)
+                if not evalConstInit(astGet(cur, AstA), ty, cbuf) { return 22 }
+                set64(gs + 16, get64(cbuf))
+                set64(gs + 24, 1)
+                set64(gs + 40, cbuf)
+            } else {
+                set64(gs + 16, vmGlobCount)
+                set64(gs + 24, 0)
+                set64(gs + 40, 0)
+            }
+            vmGlobCount += 1
+        } else if kind == Ast.Fn {
+            if vmFnCount >= VmFnCap { return 70 }
+            let fs: Ptr = vmFns + vmFnCount * 48
+            set64(fs + 0, astGet(cur, AstName))
+            set64(fs + 8, astGet(cur, AstNameLen))
+            set64(fs + 16, -1)
+            set64(fs + 24, 0)
+            set64(fs + 32, astGet(cur, AstType))
+            set64(fs + 40, astGet(cur, AstB))
+            vmFnCount += 1
+        }
+        cur = astGet(cur, AstNext)
+    }
+    return 0
+}
+
+fn compileVmFunc(fnNode: AstNode, fidx: i64) -> i64 {
+    set64(vmFns + fidx * 48 + 16, vmCodeLen)
+    vmLocCount = 0
+    vmLocMax = 0
+    vmRetTy = astGet(fnNode, AstType)
+
+    mut param: AstNode = astGet(fnNode, AstB)
+    while param != 0 {
+        if vmLocCount >= VmLocCap { return 70 }
+        let slot: Ptr = vmLocs + vmLocCount * 40
+        set64(slot + 0, astGet(param, AstName))
+        set64(slot + 8, astGet(param, AstNameLen))
+        set64(slot + 16, vmLocMax)
+        set64(slot + 24, 0)
+        set64(slot + 32, astGet(param, AstType))
+        vmLocCount += 1
+        vmLocMax += 1
+        param = astGet(param, AstNext)
+    }
+    vmCompileStmt(astGet(fnNode, AstA))
+    vmEmit2(VmOp.Push, 0, 0)
+    vmEmit(VmOp.Ret, 0)
+    set64(vmFns + fidx * 48 + 24, vmLocMax)
+    return vmErr
+}
+
+fn emitVmGlobalInits(prog: AstNode) -> i64 {
+    vmLocCount = 0
+    mut cur: AstNode = prog
+    while cur != 0 and vmErr == 0 {
+        if astGet(cur, AstKind) == Ast.Global and astGet(cur, AstExtra) == 0 {
+            let gi: i64 = vmFindGlobal(astGet(cur, AstName), astGet(cur, AstNameLen))
+            let gs: Ptr = vmGlobs + gi * 48
+            vmCompileExprAs(astGet(cur, AstA), get64(gs + 32))
+            vmEmit(VmOp.GStore, get64(gs + 16))
+        }
+        cur = astGet(cur, AstNext)
+    }
+    return vmErr
+}
+
+fn patchVmCalls() -> i64 {
+    for ci of 0..vmPatchCount {
+        let at: i64 = get64(vmPatches + ci * 16 + 0)
+        let fi: i64 = get64(vmPatches + ci * 16 + 8)
+        let argc: i64 = get64(vmCode + at * 24 + 8)
+        let addr: i64 = get64(vmFns + fi * 48 + 16)
+        let lmax: i64 = get64(vmFns + fi * 48 + 24)
+        vmPatch(at, (addr << 16) | (argc & 65535))
+        set64(vmCode + at * 24 + 16, lmax)
+    }
+    return 0
+}
+
+fn emitVmMainEntry(mainIdx: i64) -> i64 {
+    let addr: i64 = get64(vmFns + mainIdx * 48 + 16)
+    let lmax: i64 = get64(vmFns + mainIdx * 48 + 24)
+    mut params: i64 = 0
+    mut mp: AstNode = get64(vmFns + mainIdx * 48 + 40)
+    while mp != 0 {
+        params += 1
+        mp = astGet(mp, AstNext)
+    }
+    if params == 2 {
+        let arg0: i64 = vmAllocMem(8)
+        let argv: i64 = vmAllocMem(16)
+        if vmErr != 0 { return vmErr }
+        mem_copy(vmMem + arg0, "crux", 4)
+        set8(vmMem + arg0 + 4, 0)
+        set64(vmMem + argv + 0, arg0)
+        set64(vmMem + argv + 8, 0)
+        vmEmit2(VmOp.Push, 1, 0)
+        vmEmit2(VmOp.Push, argv, 0)
+        vmEmit2(VmOp.Call, (addr << 16) | 2, lmax)
+    } else {
+        for i of 0..params { vmEmit2(VmOp.Push, 0, 0) }
+        vmEmit2(VmOp.Call, (addr << 16) | (params & 65535), lmax)
+    }
+    vmEmit(VmOp.Halt, 0)
+    return vmErr
+}
+
+share fn vmCompileProgram(prog: AstNode) -> i64 {
+    resetVmState()
+    let entryJmp: i64 = vmEmit(VmOp.Jmp, 0)
+    let rc: i64 = registerVmDecls(prog)
+    if rc != 0 { return rc }
+
+    mut fidx: i64 = 0
+    mut cur: AstNode = prog
+    while cur != 0 and vmErr == 0 {
+        if astGet(cur, AstKind) == Ast.Fn {
+            let frc: i64 = compileVmFunc(cur, fidx)
+            if frc != 0 { return frc }
+            fidx += 1
+        }
+        cur = astGet(cur, AstNext)
+    }
+    if vmErr != 0 { return vmErr }
+
+    let mainIdx: i64 = vmFindFn("main", 4)
+    if mainIdx < 0 { return 30 }
+
+    vmPatch(entryJmp, vmCodeLen)
+    if emitVmGlobalInits(prog) != 0 { return vmErr }
+    patchVmCalls()
+    return emitVmMainEntry(mainIdx)
+}
+
+fn isAllOnes1024(ptr: Ptr) -> bool {
+    for i of 0..16 {
+        if get64(ptr + i * 8) != -1 { return false }
+    }
+    return true
+}
+
+fn execDivMod1024(op: i64, ty: i64, ap: Ptr, bp: Ptr, tmp1: Ptr, tmp2: Ptr, tmp3: Ptr, tmp4: Ptr) -> i64 {
+    if vmIsZero1024(bp) { return 102 }
+    if typeBits(ty) == 64 and typeSigned(ty) == 1 and get64(ap) == (-9223372036854775807 - 1) and isAllOnes1024(bp) {
+        return 102
+    }
+    if typeSigned(ty) == 1 {
+        let negA: bool = get64(ap + 120) < 0
+        let negB: bool = get64(bp + 120) < 0
+        mem_copy(tmp1, ap, 128)
+        mem_copy(tmp2, bp, 128)
+        if negA { limbsNeg(tmp1) }
+        if negB { limbsNeg(tmp2) }
+        vmUdivMod1024(tmp1, tmp2, tmp3, tmp4)
+        if op == VmOp.Mod {
+            mem_copy(ap, tmp4, 128)
+            if negA { limbsNeg(ap) }
+        } else {
+            mem_copy(ap, tmp3, 128)
+            if negA != negB { limbsNeg(ap) }
+        }
+    } else {
+        vmUdivMod1024(ap, bp, tmp3, tmp4)
+        mem_copy(ap, if op == VmOp.Mod { tmp4 } else { tmp3 }, 128)
+    }
+    normU1024(ap, ty)
+    return 0
+}
+
+fn execCmp1024(op: i64, ty: i64, ap: Ptr, bp: Ptr) -> i64 {
+    let cmp: i64 = vmCmp1024(ap, bp, typeSigned(ty))
+    mut res: i64 = 0
+    when op {
+        VmOp.Eq => { if cmp == 0 { res = 1 } }
+        VmOp.Ne => { if cmp != 0 { res = 1 } }
+        VmOp.Lt => { if cmp < 0  { res = 1 } }
+        VmOp.Le => { if cmp <= 0 { res = 1 } }
+        VmOp.Gt => { if cmp > 0  { res = 1 } }
+        VmOp.Ge => { if cmp >= 0 { res = 1 } }
+        _       => {}
+    }
+    vmSetInt(ap, res, 0)
+    return 0
+}
+
+share fn vmExecBinOp(op: i64, ty: i64, ap: Ptr, bp: Ptr, tmp1: Ptr, tmp2: Ptr, tmp3: Ptr, tmp4: Ptr) -> i64 {
+    when op {
+        VmOp.Add => { vmAdd1024(ap, bp) normU1024(ap, ty) return 0 }
+        VmOp.Sub => { vmSub1024(ap, bp) normU1024(ap, ty) return 0 }
+        VmOp.Mul => { vmMul1024(ap, bp, tmp1) normU1024(ap, ty) return 0 }
+        VmOp.Div | VmOp.Mod => { return execDivMod1024(op, ty, ap, bp, tmp1, tmp2, tmp3, tmp4) }
+        VmOp.Band => {
+            for i of 0..16 { set64(ap + i * 8, get64(ap + i * 8) & get64(bp + i * 8)) }
+            normU1024(ap, ty)
+            return 0
+        }
+        VmOp.Bor => {
+            for i of 0..16 { set64(ap + i * 8, get64(ap + i * 8) | get64(bp + i * 8)) }
+            normU1024(ap, ty)
+            return 0
+        }
+        VmOp.Bxor => {
+            for i of 0..16 { set64(ap + i * 8, get64(ap + i * 8) ^ get64(bp + i * 8)) }
+            normU1024(ap, ty)
+            return 0
+        }
+        VmOp.Shl => {
+            if typeWide(ty) { vmShl1024(ap, get64(bp)) }
+            else { vmSetInt(ap, get64(ap) << (get64(bp) & 63), 0) }
+            normU1024(ap, ty)
+            return 0
+        }
+        VmOp.Shr => {
+            if typeWide(ty) {
+                vmShr1024(ap, get64(bp), typeSigned(ty))
+            } else {
+                let sh: i64 = get64(bp) & 63
+                if typeSigned(ty) == 1 { vmSetInt(ap, get64(ap) >> sh, 1) }
+                else { vmSetInt(ap, ushr64(get64(ap), sh), 0) }
+            }
+            normU1024(ap, ty)
+            return 0
+        }
+        _ => { return execCmp1024(op, ty, ap, bp) }
+    }
+}

@@ -1,0 +1,377 @@
+summon {
+    core/bytes
+    verify/stage0
+    ./limbs
+}
+
+// Token kind enum covering all keywords, literals, and operators
+share enum Tok {
+    Eof,
+    Int,
+    Str,
+    Id,
+    Let,
+    Mut,
+    Const,
+    Fn,
+    Return,
+    If,
+    Else,
+    While,
+    Break,
+    Continue,
+    True,
+    False,
+    And,
+    Or,
+    Not,
+    Unchecked,
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    Colon,
+    Comma,
+    Arrow,
+    Assign,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Amp,
+    Pipe,
+    Caret,
+    Shl,
+    Shr,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Summon,
+    As,
+    Share,
+    Enum,
+    Alias,
+    When,
+    For,
+    Of,
+    With,
+    Extent,
+    Secret,
+    Taint,
+    After,
+    Pass,
+    Dot,
+    DotDot,
+    DotDotEq,
+    FatArrow,
+    Tilde,
+    Semi,
+    PlusEq,
+    MinusEq,
+    AmpEq,
+    PipeEq,
+    CaretEq,
+    StarEq,
+    None,
+    Panic,
+    Bake,
+    Struct,
+    Spec,
+    Fail,
+    Catch,
+    Spawn,
+    PipeGt,
+    Coalesce,
+    LBrack,
+    RBrack,
+    Quest,
+    Bang,
+    From,
+    SlashEq,
+    PercentEq,
+    ShlEq,
+    ShrEq,
+}
+
+// Token slot layout offsets
+share const TokKind: i64 = 0
+share const TokNum: i64  = 8
+share const TokBig: i64  = 16
+share const TokText: i64 = 24
+share const TokLen: i64  = 32
+share const TokSpan: i64 = 40
+share const TokSize: i64 = 48
+
+// Lexer capacity and error codes
+share const LexMaxFiles: i64  = 512
+share const LexErrUtf8: i64   = 10
+share const LexErrBidi: i64   = 11
+share const LexErrNul: i64    = 12
+share const LexErrSyntax: i64 = 13
+share const LexErrNumber: i64 = 14
+share const LexErrBigInt: i64 = 15
+share const LexErrChar: i64   = 16
+share const LexErrIo: i64     = 66
+share const LexErrCap: i64    = 70
+
+// Token stream and active file state
+share mut lexToks: Ptr       = 0
+share mut lexCount: i64      = 0
+share mut lexCap: i64        = 0
+share mut lexErr: i64        = 0
+share mut lexErrSpan: i64    = 0
+share mut lexErrLen: i64     = 0
+share mut lexTmpLimbs: Ptr   = 0
+share mut lexCurFile: i64    = 0
+share mut lexCurOff: i64     = 0
+share mut lexLastFile: i64   = 0
+share mut lexLastLen: i64    = 0
+
+// Loaded source file table
+share mut lexSeen: Ptr       = 0
+share mut lexFileBufs: Ptr   = 0
+share mut lexFileLens: Ptr   = 0
+share mut lexSeenCount: i64  = 0
+share mut lexRootDir: Ptr    = 0
+
+share fn lexInit(cap: i64) -> i64 {
+    lexToks = mem_alloc(cap * TokSize)
+    lexTmpLimbs = mem_alloc(128)
+    lexSeen = mem_alloc(LexMaxFiles * 8)
+    lexFileBufs = mem_alloc(LexMaxFiles * 8)
+    lexFileLens = mem_alloc(LexMaxFiles * 8)
+    mem_zero(lexSeen, LexMaxFiles * 8)
+    mem_zero(lexFileBufs, LexMaxFiles * 8)
+    mem_zero(lexFileLens, LexMaxFiles * 8)
+    lexSeenCount = 0
+    lexRootDir = 0
+    lexCurFile = 0
+    lexCurOff = 0
+    lexLastFile = 0
+    lexLastLen = 0
+    lexCount = 0
+    lexCap = cap
+    lexErr = 0
+    lexErrSpan = 0
+    lexErrLen = 0
+    return 0
+}
+
+share fn lexMakeSpan(file: i64, off: i64) -> i64 {
+    return (file << 32) | (off & 0xFFFFFFFF)
+}
+
+share fn lexFail(code: i64, off: i64, len: i64) -> i64 {
+    lexErr = code
+    lexErrSpan = lexMakeSpan(lexCurFile, off)
+    lexErrLen = len
+    return -1
+}
+
+share fn lexPush(kind: i64, num: i64, text: Ptr, len: ByteLen) -> i64 {
+    if lexCount >= lexCap {
+        lexErr = LexErrCap
+        return 0
+    }
+    let slot: Ptr = lexToks + lexCount * TokSize
+    set64(slot + TokKind, kind)
+    set64(slot + TokNum, num)
+    set64(slot + TokBig, 0)
+    set64(slot + TokText, text)
+    set64(slot + TokLen, len)
+    set64(slot + TokSpan, lexMakeSpan(lexCurFile, lexCurOff))
+    lexCount += 1
+    return 0
+}
+
+share fn lexPushBig(lo: i64, big: Ptr) -> i64 {
+    if lexCount >= lexCap {
+        lexErr = LexErrCap
+        return 0
+    }
+    let slot: Ptr = lexToks + lexCount * TokSize
+    set64(slot + TokKind, Tok.Int)
+    set64(slot + TokNum, lo)
+    set64(slot + TokBig, big)
+    set64(slot + TokText, 0)
+    set64(slot + TokLen, 0)
+    set64(slot + TokSpan, lexMakeSpan(lexCurFile, lexCurOff))
+    lexCount += 1
+    return 0
+}
+
+// Token field accessors
+share fn lexKind(idx: i64) -> i64     { return get64(lexToks + idx * TokSize + TokKind) }
+share fn lexNum(idx: i64) -> i64      { return get64(lexToks + idx * TokSize + TokNum) }
+share fn lexBig(idx: i64) -> Ptr      { return get64(lexToks + idx * TokSize + TokBig) }
+share fn lexText(idx: i64) -> Ptr     { return get64(lexToks + idx * TokSize + TokText) }
+share fn lexLen(idx: i64) -> ByteLen  { return get64(lexToks + idx * TokSize + TokLen) }
+share fn lexSpan(idx: i64) -> i64     { return get64(lexToks + idx * TokSize + TokSpan) }
+share fn lexSpanFile(sp: i64) -> i64  { return ushr64(sp, 32) }
+share fn lexSpanOff(sp: i64) -> i64   { return sp & 0xFFFFFFFF }
+
+share fn lexFinish() -> i64 {
+    lexCurFile = lexLastFile
+    lexCurOff = lexLastLen
+    lexPush(Tok.Eof, 0, 0, 0)
+    return lexErr
+}
+
+share fn tokName(kind: i64) -> Ptr {
+    when kind {
+        Tok.Eof      => { return "end of file" }
+        Tok.Int      => { return "integer literal" }
+        Tok.Str      => { return "string literal" }
+        Tok.Id       => { return "identifier" }
+        Tok.Let      => { return "'let'" }
+        Tok.Mut      => { return "'mut'" }
+        Tok.Const    => { return "'const'" }
+        Tok.Fn       => { return "'fn'" }
+        Tok.Return   => { return "'return'" }
+        Tok.If       => { return "'if'" }
+        Tok.Else     => { return "'else'" }
+        Tok.While    => { return "'while'" }
+        Tok.Break    => { return "'break'" }
+        Tok.Continue => { return "'continue'" }
+        Tok.True     => { return "'true'" }
+        Tok.False    => { return "'false'" }
+        Tok.And      => { return "'and'" }
+        Tok.Or       => { return "'or'" }
+        Tok.Not      => { return "'not'" }
+        Tok.LParen   => { return "'('" }
+        Tok.RParen   => { return "')'" }
+        Tok.LBrace   => { return "open brace" }
+        Tok.RBrace   => { return "close brace" }
+        Tok.Colon    => { return "':'" }
+        Tok.Comma    => { return "','" }
+        Tok.Arrow    => { return "'->'" }
+        Tok.Assign   => { return "'='" }
+        Tok.Plus     => { return "'+'" }
+        Tok.Minus    => { return "'-'" }
+        Tok.Star     => { return "'*'" }
+        Tok.Slash    => { return "'/'" }
+        Tok.Percent  => { return "'%'" }
+        Tok.Amp      => { return "'&'" }
+        Tok.Pipe     => { return "'|'" }
+        Tok.Caret    => { return "'^'" }
+        Tok.Shl      => { return "'<<'" }
+        Tok.Shr      => { return "'>>'" }
+        Tok.Eq       => { return "'=='" }
+        Tok.Ne       => { return "'!='" }
+        Tok.Lt       => { return "'<'" }
+        Tok.Le       => { return "'<='" }
+        Tok.Gt       => { return "'>'" }
+        Tok.Ge       => { return "'>='" }
+        Tok.Of       => { return "'of'" }
+        Tok.DotDot   => { return "'..'" }
+        Tok.DotDotEq => { return "'..='" }
+        Tok.FatArrow => { return "'=>'" }
+        Tok.From     => { return "'from'" }
+        Tok.Semi     => { return "';'" }
+        _            => { return "token" }
+    }
+}
+
+share fn isLexAlpha(ch: i64) -> bool {
+    return (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or ch == '_'
+}
+
+share fn isLexDigit(ch: i64) -> bool {
+    return ch >= '0' and ch <= '9'
+}
+
+share fn matchKeyword(ptr: Ptr, len: i64) -> i64 {
+    when len {
+        2 => {
+            when get16(ptr) {
+                0x6E66 => { return Tok.Fn }
+                0x6669 => { return Tok.If }
+                0x726F => { return Tok.Or }
+                0x7361 => { return Tok.As }
+                0x666F => { return Tok.Of }
+                _      => { return Tok.Id }
+            }
+        }
+        3 => {
+            let word: i64 = get16(ptr) | (get8(ptr + 2) << 16)
+            when word {
+                0x74656C => { return Tok.Let }
+                0x74756D => { return Tok.Mut }
+                0x646E61 => { return Tok.And }
+                0x746F6E => { return Tok.Not }
+                0x726F66 => { return Tok.For }
+                _        => { return Tok.Id }
+            }
+        }
+        4 => {
+            when get32(ptr) {
+                0x656E6F6E => { return Tok.None }
+                0x656B6162 => { return Tok.Bake }
+                0x63657073 => { return Tok.Spec }
+                0x6C696166 => { return Tok.Fail }
+                0x65736C65 => { return Tok.Else }
+                0x6D6F7266 => { return Tok.From }
+                0x65757274 => { return Tok.True }
+                0x6D756E65 => { return Tok.Enum }
+                0x6E656877 => { return Tok.When }
+                0x68746977 => { return Tok.With }
+                0x73736170 => { return Tok.Pass }
+                _          => { return Tok.Id }
+            }
+        }
+        5 => {
+            let word: i64 = get32(ptr) | (get8(ptr + 4) << 32)
+            when word {
+                0x63696E6170 => { return Tok.Panic }
+                0x6863746163 => { return Tok.Catch }
+                0x6E77617073 => { return Tok.Spawn }
+                0x74736E6F63 => { return Tok.Const }
+                0x656C696877 => { return Tok.While }
+                0x6B61657262 => { return Tok.Break }
+                0x65736C6166 => { return Tok.False }
+                0x6572616873 => { return Tok.Share }
+                0x7361696C61 => { return Tok.Alias }
+                0x746E696174 => { return Tok.Taint }
+                0x7265746661 => { return Tok.After }
+                _            => { return Tok.Id }
+            }
+        }
+        6 => {
+            let word: i64 = get32(ptr) | (get16(ptr + 4) << 32)
+            when word {
+                0x746375727473 => { return Tok.Struct }
+                0x6E7275746572 => { return Tok.Return }
+                0x6E6F6D6D7573 => { return Tok.Summon }
+                0x746E65747865 => { return Tok.Extent }
+                0x746572636573 => { return Tok.Secret }
+                _              => { return Tok.Id }
+            }
+        }
+        8 => {
+            if get64(ptr) == 0x65756E69746E6F63 { return Tok.Continue }
+            return Tok.Id
+        }
+        9 => {
+            if get64(ptr) == 0x656B636568636E75 and get8(ptr + 8) == 'd' { return Tok.Unchecked }
+            return Tok.Id
+        }
+        _ => { return Tok.Id }
+    }
+}
+
+share fn unescapeChar(ch: i64) -> i64 {
+    when ch {
+        'n' => { return 10 }
+        't' => { return 9 }
+        'r' => { return 13 }
+        '0' => { return 0 }
+        92  => { return 92 }
+        '"' => { return '"' }
+        39  => { return 39 }
+        _   => { return -1 }
+    }
+}

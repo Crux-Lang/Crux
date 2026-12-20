@@ -1,0 +1,106 @@
+// Offline package store helpers: sparse index shard paths, RFC 6962 Merkle
+// transparency-log inclusion proof verification, content-addressed store paths,
+// and offline vendor.rxd manifest generation.
+
+summon {
+    strbuf
+    bootstrap/core/blake3
+    ./lockfile
+}
+
+share fn sparseIndexPath(pkgName: Ptr, outSb: Ptr) -> i64 {
+    let len: ByteLen = str_len(pkgName)
+    sbPushCstr(outSb, "index/")
+    if len == 1 {
+        sbPushCstr(outSb, "1/")
+    } else if len == 2 {
+        sbPushCstr(outSb, "2/")
+    } else if len == 3 {
+        sbPushCstr(outSb, "3/")
+        sbPushByte(outSb, get8(pkgName))
+        sbPushByte(outSb, '/')
+    } else {
+        sbPushBytes(outSb, pkgName, 2)
+        sbPushByte(outSb, '/')
+        sbPushBytes(outSb, pkgName + 2, 2)
+        sbPushByte(outSb, '/')
+    }
+    sbPushBytes(outSb, pkgName, len)
+    sbPushCstr(outSb, ".rxd")
+    return sbLen(outSb)
+}
+
+share fn sumdbLeafHash(data: Ptr, dataLen: ByteLen, outHash: Ptr) -> i64 {
+    return blake3_domain("CRUX:SUMDB:LEAF:v1", data, dataLen, outHash)
+}
+
+share fn sumdbNodeHash(left: Ptr, right: Ptr, outHash: Ptr) -> i64 {
+    let pair: Ptr = mem_alloc(64)
+    mem_copy(pair, left, 32)
+    mem_copy(pair + 32, right, 32)
+    return blake3_domain("CRUX:SUMDB:NODE:v1", pair, 64, outHash)
+}
+
+// Verify an RFC 6962 Merkle inclusion proof for leafHash against expectedRoot.
+share fn sumdbVerifyInclusion(
+    leafHash: Ptr, leafIdx: i64, treeSize: i64, proofHashes: Ptr, proofLen: i64, expectedRoot: Ptr
+) -> bool {
+    if leafIdx < 0 or leafIdx >= treeSize or proofLen < 0 {
+        return false
+    }
+    let cur: Ptr = mem_alloc(32)
+    let next: Ptr = mem_alloc(32)
+    mem_copy(cur, leafHash, 32)
+
+    mut fnIdx: i64 = leafIdx
+    mut sn: i64 = treeSize - 1
+    for i of 0..proofLen {
+        let sib: Ptr = proofHashes + i * 32
+        if (fnIdx & 1) == 1 or fnIdx == sn {
+            sumdbNodeHash(sib, cur, next)
+            while (fnIdx & 1) == 0 and fnIdx != 0 {
+                fnIdx = fnIdx >> 1
+                sn = sn >> 1
+            }
+        } else {
+            sumdbNodeHash(cur, sib, next)
+        }
+        mem_copy(cur, next, 32)
+        fnIdx = fnIdx >> 1
+        sn = sn >> 1
+    }
+    if sn != 0 {
+        return false
+    }
+    mut diff: i64 = 0
+    for i of 0..32 {
+        diff |= get8(cur + i) ^ get8(expectedRoot + i)
+    }
+    return diff == 0
+}
+
+// Format a content-addressed CoW package store path from its BLAKE3 hex digest.
+share fn pkgCowStorePath(storeRoot: Ptr, pkgName: Ptr, hashHex: Ptr, outSb: Ptr) -> i64 {
+    sbPushCstr(outSb, storeRoot)
+    sbPushByte(outSb, '/')
+    sbPushBytes(outSb, hashHex, 2)
+    sbPushByte(outSb, '/')
+    sbPushCstr(outSb, pkgName)
+    sbPushByte(outSb, '-')
+    sbPushBytes(outSb, hashHex, 16)
+    return sbLen(outSb)
+}
+
+share fn pkgEmitVendorRxd(lf: Lockfile, vendorDir: Ptr, outSb: Ptr) -> i64 {
+    sbPushCstr(outSb, "// Offline Crux Vendor Manifest (`crux vendor --offline`)\n")
+    sbPushCstr(outSb, "vendor ")
+    sbPushLbrace(outSb)
+    sbPushCstr(outSb, "\n    offline true\n    dir ")
+    sbPushJsonCstr(outSb, vendorDir)
+    sbPushCstr(outSb, "\n    packages ")
+    sbPushInt(outSb, lf.count)
+    sbPushByte(outSb, '\n')
+    sbPushRbrace(outSb)
+    sbPushByte(outSb, '\n')
+    return sbLen(outSb)
+}

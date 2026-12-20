@@ -1,0 +1,162 @@
+summon seed/diag/buf
+
+// Render source line snippet and caret underline
+fn appendSourceLine(file: i64, spanLen: i64) -> i64 {
+    if file < 0 or file >= DiagMaxFiles or lexFileBufs == 0 { return 0 }
+    let buf: Ptr = get64(lexFileBufs + file * 8)
+    let flen: ByteLen = get64(lexFileLens + file * 8)
+    if buf == 0 or diagLineEnd > flen or diagLineEnd < diagLineStart { return 0 }
+
+    diagPutStr("  |\n")
+    diagPutInt(diagLine)
+    diagPutStr(" | ")
+    diagPutBytes(buf + diagLineStart, diagLineEnd - diagLineStart)
+    diagPutChar(10)
+    diagPutStr("  | ")
+
+    mut pad: i64 = diagCol - 1
+    if pad < 0 { pad = 0 }
+    if pad > 120 { pad = 120 }
+    for i of 0..pad { diagPutChar(' ') }
+
+    mut carets: i64 = spanLen
+    if carets < 1 { carets = 1 }
+    if carets > 64 { carets = 64 }
+    for j of 0..carets { diagPutChar('^') }
+    diagPutChar(10)
+    return 0
+}
+
+fn bootDiagLabel(code: Ptr) -> Ptr {
+    if code == 0 { return "error" }
+    let clen: ByteLen = str_len(code)
+    if str_eq(code, "E-TYP-001") { return "type mismatch" }
+    if str_eq(code, "E-RES-001") or str_eq(code, "E-RES-002") { return "undefined name" }
+    if str_eq(code, "E-RES-003") { return "module not found" }
+    if str_eq(code, "E-RES-006") { return "private symbol" }
+    if clen >= 6 and (mem_eq(code, "E-LEX-", 6) or mem_eq(code, "E-SYN-", 6)) { return "syntax" }
+    if clen >= 6 and mem_eq(code, "E-TYP-", 6) { return "type error" }
+    if clen >= 6 and mem_eq(code, "E-SEC-", 6) { return "security" }
+    if clen >= 6 and mem_eq(code, "E-EOP-", 6) { return "memory safety" }
+    return "error"
+}
+
+fn formatDiagText(idx: i64) -> i64 {
+    let rec: Ptr = diagRecs + idx * DiagRecSize
+    let code: Ptr = get64(rec + DiagCode)
+    let span: i64 = get64(rec + DiagSpan)
+    let slen: i64 = get64(rec + DiagSpanLen)
+    let msg: Ptr = get64(rec + DiagMsg)
+    let hint: Ptr = get64(rec + DiagHint)
+    let sym: Ptr = get64(rec + DiagSym)
+    let symLen: ByteLen = get64(rec + DiagSymLen)
+
+    let file: i64 = lexSpanFile(span)
+    locateSpan(file, lexSpanOff(span))
+
+    diagPutStr("error (")
+    diagPutStr(bootDiagLabel(code))
+    diagPutStr("): ")
+    diagPutStr(msg)
+    if sym != 0 and symLen > 0 {
+        diagPutStr(" '")
+        diagPutBytes(sym, symLen)
+        diagPutChar(39)
+    }
+    diagPutChar(10)
+
+    diagPutStr(" --> ")
+    diagPutStr(diagFileName(file))
+    diagPutChar(':')
+    diagPutInt(diagLine)
+    diagPutChar(':')
+    diagPutInt(diagCol)
+    diagPutChar(10)
+
+    appendSourceLine(file, slen)
+    if hint != 0 {
+        diagPutStr("  = help: ")
+        diagPutStr(hint)
+        diagPutChar(10)
+    }
+    return 0
+}
+
+fn formatDiagJson(idx: i64) -> i64 {
+    let rec: Ptr = diagRecs + idx * DiagRecSize
+    let code: Ptr = get64(rec + DiagCode)
+    let exit: i64 = get64(rec + DiagExit)
+    let span: i64 = get64(rec + DiagSpan)
+    let slen: i64 = get64(rec + DiagSpanLen)
+    let msg: Ptr = get64(rec + DiagMsg)
+    let hint: Ptr = get64(rec + DiagHint)
+    let sym: Ptr = get64(rec + DiagSym)
+    let symLen: ByteLen = get64(rec + DiagSymLen)
+
+    let file: i64 = lexSpanFile(span)
+    locateSpan(file, lexSpanOff(span))
+    let name: Ptr = diagFileName(file)
+
+    diagPutChar(123)
+    diagPutStr("\"schema\":\"crux.diag.v1\",\"severity\":\"error\",\"code\":\"")
+    diagPutJson(code, str_len(code))
+    diagPutStr("\",\"exit_code\":")
+    diagPutInt(exit)
+    diagPutStr(",\"file\":\"")
+    diagPutJson(name, str_len(name))
+    diagPutStr("\",\"line\":")
+    diagPutInt(diagLine)
+    diagPutStr(",\"col\":")
+    diagPutInt(diagCol)
+    diagPutStr(",\"span_len\":")
+    diagPutInt(slen)
+    diagPutStr(",\"message\":\"")
+    diagPutJson(msg, str_len(msg))
+    if sym != 0 and symLen > 0 {
+        diagPutStr(" '")
+        diagPutJson(sym, symLen)
+        diagPutChar(39)
+    }
+    diagPutChar('"')
+    if hint != 0 {
+        diagPutStr(",\"help\":\"")
+        diagPutJson(hint, str_len(hint))
+        diagPutChar('"')
+    }
+    diagPutChar(125)
+    diagPutChar(10)
+    return 0
+}
+
+share fn formatAllDiags(json: bool) -> Ptr {
+    diagBufInit(DiagOutCap)
+    for i of 0..diagCountVal {
+        if json { formatDiagJson(i) }
+        else { formatDiagText(i) }
+    }
+    set8(diagBuf + diagPos, 0)
+    diagOutLen = diagPos
+    return diagBuf
+}
+
+share fn saveDiagSnapshot(ptr: Ptr, len: ByteLen) -> i64 {
+    if diagSavedBuf == 0 { return 0 }
+    mut take: ByteLen = len
+    if take > DiagSnapMax { take = DiagSnapMax }
+    if take < 0 { take = 0 }
+    if take > 0 and ptr != 0 { mem_copy(diagSavedBuf, ptr, take) }
+    set8(diagSavedBuf + take, 0)
+    diagSavedLen = take
+    return 0
+}
+
+// Look up explanation text and record output length
+share fn explainDiag(code: Ptr) -> Ptr {
+    let text: Ptr = lookupExplain(code)
+    if text == 0 {
+        diagOutLen = 0
+        return 0
+    }
+    diagOutLen = str_len(text)
+    return text
+}

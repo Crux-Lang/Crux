@@ -1,0 +1,76 @@
+summon bootstrap/core/bytes
+
+const TarpitNsPerSec: i64 = 1000000000
+
+share struct Tarpit {
+    tokens:      i64,
+    cap:         i64,
+    rate:        i64,
+    lastNs:      i64,
+    strikes:     i64,
+    baseDelayMs: i64,
+    maxDelayMs:  i64
+}
+
+share fn tarpitNew(burstCap: i64, refillPerSec: i64, baseDelayMs: i64, maxDelayMs: i64, nowNs: i64) -> Tarpit {
+    return Tarpit {
+        tokens:      burstCap,
+        cap:         burstCap,
+        rate:        refillPerSec,
+        lastNs:      nowNs,
+        strikes:     0,
+        baseDelayMs: baseDelayMs,
+        maxDelayMs:  maxDelayMs
+    }
+}
+
+// Refill tokens accumulated since the last timestamp update.
+mut fn Tarpit.refill(nowNs: i64) {
+    if nowNs <= .lastNs {
+        return
+    }
+    let elapsed: i64 = nowNs - .lastNs
+    let added: i64 = elapsed / (TarpitNsPerSec / .rate)
+    if added > 0 {
+        mut cur: i64 = .tokens + added
+        if cur > .cap {
+            cur = .cap
+        }
+        .tokens = cur
+        .lastNs = nowNs
+    }
+}
+
+share mut fn Tarpit.allow(nowNs: i64) -> bool {
+    .refill(nowNs)
+    if .tokens > 0 {
+        .tokens -= 1
+        if .strikes > 0 {
+            .strikes -= 1
+        }
+        return true
+    }
+    .strikes += 1
+    return false
+}
+
+// Manually record one abuse strike and return the updated strike count.
+share mut fn Tarpit.recordStrike() -> i64 {
+    .strikes += 1
+    return .strikes
+}
+
+share fn Tarpit.delayMs() -> i64 {
+    if .strikes <= 0 {
+        return 0
+    }
+    mut shift: i64 = .strikes - 1
+    if shift > 20 {
+        shift = 20
+    }
+    let delay: i64 = .baseDelayMs << shift
+    if delay > .maxDelayMs or delay < 0 {
+        return .maxDelayMs
+    }
+    return delay
+}

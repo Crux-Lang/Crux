@@ -1,0 +1,472 @@
+// IA-32 (x86 32-bit) native machine-code backend for SSA IR.
+//
+// Targets System V i386 (cdecl stack arguments, eax/edx return, ebp frame pointer) and
+// Linux int 0x80 syscalls. Jump and call relocations are queued in `codegen/mc` and
+// resolved after block layout completes.
+
+summon ssa/builders
+summon codegen/mc
+
+share const I386Eax: i64 = 0
+share const I386Ecx: i64 = 1
+share const I386Edx: i64 = 2
+share const I386Ebx: i64 = 3
+share const I386Esp: i64 = 4
+share const I386Ebp: i64 = 5
+share const I386Esi: i64 = 6
+share const I386Edi: i64 = 7
+
+share fn i386E2(a: i64, b: i64) {
+    mcEmit1(a)
+    mcEmit1(b)
+}
+
+share fn i386E3(a: i64, b: i64, c: i64) {
+    mcEmit1(a)
+    mcEmit1(b)
+    mcEmit1(c)
+}
+
+share fn i386MovRi32(reg: i64, val: i64) {
+    mcEmit1(0xB8 + (reg & 7))
+    mcEmit4(val & 0xFFFFFFFF)
+}
+
+share fn i386LoadEbp(reg: i64, disp: i64) {
+    mcEmit1(0x8B)
+    mcEmit1(0x85 | ((reg & 7) << 3))
+    mcEmit4(disp & 0xFFFFFFFF)
+}
+
+share fn i386StoreEbp(disp: i64, reg: i64) {
+    mcEmit1(0x89)
+    mcEmit1(0x85 | ((reg & 7) << 3))
+    mcEmit4(disp & 0xFFFFFFFF)
+}
+
+share fn i386LeaEbp(reg: i64, disp: i64) {
+    mcEmit1(0x8D)
+    mcEmit1(0x85 | ((reg & 7) << 3))
+    mcEmit4(disp & 0xFFFFFFFF)
+}
+
+share fn i386SubEsp(n: i64) {
+    i386E2(0x81, 0xEC)
+    mcEmit4(n & 0xFFFFFFFF)
+}
+
+share fn i386AddEsp(n: i64) {
+    i386E2(0x81, 0xC4)
+    mcEmit4(n & 0xFFFFFFFF)
+}
+
+share fn i386JmpRel32() -> i64 {
+    mcEmit1(0xE9)
+    let off: i64 = mcLen
+    mcEmit4(0)
+    return off
+}
+
+share fn i386JccRel32(cc: i64) -> i64 {
+    i386E2(0x0F, cc)
+    let off: i64 = mcLen
+    mcEmit4(0)
+    return off
+}
+
+share fn i386LoadRef(reg: i64, ref: SsaRef) {
+    let tag: i64 = refTag(ref)
+    if tag == RefTagNone {
+        i386MovRi32(reg, 0)
+        return
+    }
+    if tag == RefTagParam {
+        let pIdx: i64 = refIdx(ref)
+        i386LoadEbp(reg, 8 + pIdx * 4)
+        return
+    }
+    if tag == RefTagInst {
+        let id: InstId = refIdx(ref)
+        if instOp(id) == OpIConst {
+            i386MovRi32(reg, instImm(id))
+            return
+        }
+        let off: i64 = mcSlotOffAt(id)
+        if off > 0 {
+            i386LoadEbp(reg, -off)
+            return
+        }
+    }
+    i386MovRi32(reg, 0)
+}
+
+share fn i386StoreInst(id: InstId, reg: i64) {
+    let off: i64 = mcSlotOffAt(id)
+    if off > 0 {
+        i386StoreEbp(-off, reg)
+        return
+    }
+}
+
+// Emit Linux i386 `_start`: call `entryFn` and invoke `int 0x80` exit_group (252).
+share fn i386EmitStart(entryFn: FnId) {
+    mcEmit1(0xE8)
+    let callOff: i64 = mcLen
+    mcEmit4(0)
+    mcAddRel(McRelCall, callOff, entryFn)
+    i386E2(0x89, 0xC3)
+    i386MovRi32(I386Eax, 252)
+    i386E2(0xCD, 0x80)
+    i386E2(0x0F, 0x0B)
+}
+
+const I386LinuxWrite: i64 = 4
+const I386LinuxFork: i64  = 2
+const I386LinuxWait: i64  = 7
+const I386LinuxExit: i64  = 252
+
+fn i386EmitCmp(id: InstId, a: SsaRef, b: SsaRef, setcc: i64) {
+    i386LoadRef(I386Eax, a)
+    i386LoadRef(I386Ecx, b)
+    i386E2(0x39, 0xC8)
+    i386E3(0x0F, setcc, 0xC0)
+    i386E3(0x0F, 0xB6, 0xC0)
+    i386StoreInst(id, I386Eax)
+}
+
+fn i386EmitDiv(id: InstId, op: i64, a: SsaRef, b: SsaRef) {
+    i386LoadRef(I386Eax, a)
+    i386LoadRef(I386Ecx, b)
+    i386E2(0x85, 0xC9)
+    i386E2(0x75, 0x02)
+    i386E2(0x0F, 0x0B)
+    if op == OpSDiv or op == OpSRem {
+        mcEmit1(0x99)
+        i386E2(0xF7, 0xF9)
+    } else {
+        i386E2(0x31, 0xD2)
+        i386E2(0xF7, 0xF1)
+    }
+    if op == OpSRem or op == OpURem {
+        i386StoreInst(id, I386Edx)
+        return
+    }
+    i386StoreInst(id, I386Eax)
+}
+
+fn i386EmitCall(id: InstId, op: i64, argsOff: i64, argc: i64, fnPtr: SsaRef, targetFn: FnId) {
+    mut ai: i64 = argc - 1
+    while ai >= 0 {
+        i386LoadRef(I386Eax, irArgAt(argsOff, ai))
+        mcEmit1(0x50)
+        ai -= 1
+    }
+    if op == OpCall {
+        mcEmit1(0xE8)
+        let callOff: i64 = mcLen
+        mcEmit4(0)
+        mcAddRel(McRelCall, callOff, targetFn)
+    } else {
+        i386LoadRef(I386Eax, fnPtr)
+        i386E2(0xFF, 0xD0)
+    }
+    if argc > 0 { i386AddEsp(argc * 4) }
+    i386StoreInst(id, I386Eax)
+}
+
+// Emit Linux i386 `int 0x80` syscall (translating x86-64 write=1 to i386 write=4).
+fn i386EmitSyscall(id: InstId, argsOff: i64, argc: i64) {
+    mcEmit1(0x53)
+    mcEmit1(0x56)
+    mcEmit1(0x57)
+    if argc > 5 { i386LoadRef(I386Edi, irArgAt(argsOff, 5)) }
+    if argc > 4 { i386LoadRef(I386Esi, irArgAt(argsOff, 4)) }
+    if argc > 3 { i386LoadRef(I386Edx, irArgAt(argsOff, 3)) }
+    if argc > 2 { i386LoadRef(I386Ecx, irArgAt(argsOff, 2)) }
+    if argc > 1 { i386LoadRef(I386Ebx, irArgAt(argsOff, 1)) }
+    if argc > 0 {
+        let nrRef: SsaRef = irArgAt(argsOff, 0)
+        if refTag(nrRef) == RefTagInst and instOp(refIdx(nrRef)) == OpIConst and instImm(refIdx(nrRef)) == 1 {
+            i386MovRi32(I386Eax, I386LinuxWrite)
+        } else {
+            i386LoadRef(I386Eax, nrRef)
+        }
+    }
+    i386E2(0xCD, 0x80)
+    mcEmit1(0x5F)
+    mcEmit1(0x5E)
+    mcEmit1(0x5B)
+    i386StoreInst(id, I386Eax)
+}
+
+share fn i386EmitInst(id: InstId) {
+    let op: i64 = instOp(id)
+    let a: SsaRef = instA(id)
+    let b: SsaRef = instB(id)
+    let c: SsaRef = instC(id)
+    let imm: i64 = instImm(id)
+
+    when op {
+        OpNop => { return }
+        OpIConst | OpFConst => {
+            i386MovRi32(I386Eax, imm)
+            i386StoreInst(id, I386Eax)
+            return
+        }
+        OpSConst | OpGAddr | OpFAddr => {
+            mcEmit1(0xB8)
+            let pOff: i64 = mcLen
+            mcEmit4(0)
+            let kind: i64 = if op == OpSConst { McRelRodata } else if op == OpGAddr { McRelData } else { McRelFaddr }
+            mcAddRel(kind, pOff, imm)
+            i386StoreInst(id, I386Eax)
+            return
+        }
+        OpAlloca => {
+            let ptrOff: i64 = mcSlotOffAt(id)
+            mut sz: i64 = (imm + 7) & (-8)
+            if sz < 8 { sz = 8 }
+            i386LeaEbp(I386Eax, -(ptrOff + sz))
+            i386StoreInst(id, I386Eax)
+            return
+        }
+        OpCopy => {
+            i386LoadRef(I386Eax, a)
+            i386StoreInst(id, I386Eax)
+            return
+        }
+        OpLoad64 | OpLoad32 | OpLoad8 => {
+            i386LoadRef(I386Ecx, a)
+            if op == OpLoad8 { i386E3(0x0F, 0xB6, 0x01) } else { i386E2(0x8B, 0x01) }
+            i386StoreInst(id, I386Eax)
+            return
+        }
+        OpStore64 | OpStore32 | OpStore8 => {
+            i386LoadRef(I386Ecx, a)
+            i386LoadRef(I386Eax, b)
+            if op == OpStore8 { i386E2(0x88, 0x01) }
+            else {
+                i386E2(0x89, 0x01)
+                if op == OpStore64 {
+                    i386E3(0xC7, 0x41, 0x04)
+                    mcEmit4(0)
+                }
+            }
+            return
+        }
+        OpAdd | OpSub | OpMul | OpAnd | OpOr | OpXor | OpShl | OpAShr | OpLShr => {
+            i386LoadRef(I386Eax, a)
+            i386LoadRef(I386Ecx, b)
+            when op {
+                OpAdd  => { i386E2(0x01, 0xC8) }
+                OpSub  => { i386E2(0x29, 0xC8) }
+                OpMul  => { i386E3(0x0F, 0xAF, 0xC1) }
+                OpAnd  => { i386E2(0x21, 0xC8) }
+                OpOr   => { i386E2(0x09, 0xC8) }
+                OpXor  => { i386E2(0x31, 0xC8) }
+                OpShl  => { i386E2(0xD3, 0xE0) }
+                OpAShr => { i386E2(0xD3, 0xF8) }
+                _      => { i386E2(0xD3, 0xE8) }
+            }
+            i386StoreInst(id, I386Eax)
+            return
+        }
+        OpSDiv | OpSRem | OpUDiv | OpURem => {
+            i386EmitDiv(id, op, a, b)
+            return
+        }
+        OpNeg | OpBNot | OpLNot => {
+            i386LoadRef(I386Eax, a)
+            if op == OpNeg {
+                i386E2(0xF7, 0xD8)
+            } else if op == OpBNot {
+                i386E2(0xF7, 0xD0)
+            } else {
+                i386E2(0x85, 0xC0)
+                i386E3(0x0F, 0x94, 0xC0)
+                i386E3(0x0F, 0xB6, 0xC0)
+            }
+            i386StoreInst(id, I386Eax)
+            return
+        }
+        OpEq  => {
+            i386EmitCmp(id, a, b, 0x94)
+            return
+        }
+        OpNe  => {
+            i386EmitCmp(id, a, b, 0x95)
+            return
+        }
+        OpSLt => {
+            i386EmitCmp(id, a, b, 0x9C)
+            return
+        }
+        OpSLe => {
+            i386EmitCmp(id, a, b, 0x9E)
+            return
+        }
+        OpSGt => {
+            i386EmitCmp(id, a, b, 0x9F)
+            return
+        }
+        OpSGe => {
+            i386EmitCmp(id, a, b, 0x9D)
+            return
+        }
+        OpULt => {
+            i386EmitCmp(id, a, b, 0x92)
+            return
+        }
+        OpULe => {
+            i386EmitCmp(id, a, b, 0x96)
+            return
+        }
+        OpCtSelect => {
+            i386LoadRef(I386Eax, a)
+            i386LoadRef(I386Ecx, b)
+            i386LoadRef(I386Edx, c)
+            i386E2(0x85, 0xD2)
+            i386E3(0x0F, 0x95, 0xC2)
+            i386E3(0x0F, 0xB6, 0xD2)
+            i386E2(0xF7, 0xDA)
+            i386E2(0x21, 0xD0)
+            i386E2(0xF7, 0xD2)
+            i386E2(0x21, 0xD1)
+            i386E2(0x09, 0xC8)
+            i386StoreInst(id, I386Eax)
+            return
+        }
+        OpWipe => {
+            i386LoadRef(I386Edx, a)
+            i386LoadRef(I386Ecx, b)
+            i386E2(0x85, 0xC9)
+            i386E2(0x7E, 0x07)
+            i386E3(0xC6, 0x02, 0x00)
+            mcEmit1(0x42)
+            mcEmit1(0x49)
+            i386E2(0x75, 0xF9)
+            return
+        }
+        OpCall | OpICall => {
+            i386EmitCall(id, op, a, b, c, imm)
+            return
+        }
+        OpSyscall => {
+            i386EmitSyscall(id, a, b)
+            return
+        }
+        OpSpawnFork => {
+            i386MovRi32(I386Eax, I386LinuxFork)
+            i386E2(0xCD, 0x80)
+            i386StoreInst(id, I386Eax)
+            return
+        }
+        OpSpawnExit => {
+            i386LoadRef(I386Ebx, a)
+            i386MovRi32(I386Eax, I386LinuxExit)
+            i386E2(0xCD, 0x80)
+            i386E2(0x0F, 0x0B)
+            return
+        }
+        OpSpawnWait => {
+            mcEmit1(0x53)
+            i386LoadRef(I386Ebx, a)
+            i386E2(0x31, 0xC9)
+            i386E2(0x31, 0xD2)
+            i386MovRi32(I386Eax, I386LinuxWait)
+            i386E2(0xCD, 0x80)
+            mcEmit1(0x5B)
+            i386StoreInst(id, I386Eax)
+            return
+        }
+        OpJmp => {
+            mcAddJumpPatch(i386JmpRel32(), imm, 0)
+            return
+        }
+        OpBr => {
+            i386LoadRef(I386Eax, a)
+            i386E2(0x85, 0xC0)
+            mcAddJumpPatch(i386JccRel32(0x84), c, 0)
+            mcAddJumpPatch(i386JmpRel32(), b, 0)
+            return
+        }
+        OpRet | OpRetErr => {
+            if not isNoneRef(a) { i386LoadRef(I386Eax, a) } else { i386E2(0x31, 0xC0) }
+            i386MovRi32(I386Edx, if op == OpRetErr { 1 } else { 0 })
+            i386E2(0x89, 0xEC)
+            mcEmit1(0x5D)
+            mcEmit1(0xC3)
+            return
+        }
+        OpErrFlag => {
+            i386StoreInst(id, I386Edx)
+            return
+        }
+        OpTrap => {
+            i386E2(0x0F, 0x0B)
+            return
+        }
+        _ => { return }
+    }
+}
+
+fn i386AssignSlots(blockStart: BlockId, blockEnd: BlockId) -> i64 {
+    mut curOff: i64 = 0
+    for blockId of blockStart..blockEnd {
+        mut id: InstId = blockHead(blockId)
+        while id != 0 {
+            let op: i64 = instOp(id)
+            if op == OpAlloca {
+                curOff += 4
+                mcSetSlotOff(id, curOff)
+                mut sz: i64 = (instImm(id) + 7) & (-8)
+                if sz < 8 { sz = 8 }
+                curOff += sz
+            } else if not isTermOp(op) and op != OpStore64 and op != OpStore32 and
+                      op != OpStore8 and op != OpWipe and op != OpNop {
+                curOff += 4
+                mcSetSlotOff(id, curOff)
+            } else {
+                mcSetSlotOff(id, 0)
+            }
+            id = instNext(id)
+        }
+    }
+    return (curOff + 15) & (-16)
+}
+
+fn i386CompileFn(fnId: FnId) {
+    let blockStart: BlockId = irFnBlockStart(fnId)
+    let blockEnd: BlockId = blockStart + irFnBlockCount(fnId)
+    let frameSize: i64 = i386AssignSlots(blockStart, blockEnd)
+
+    mcSetFnOff(fnId, mcLen)
+    mcFnPatchReset()
+    mcEmit1(0x55)
+    i386E2(0x89, 0xE5)
+    if frameSize > 0 { i386SubEsp(frameSize) }
+
+    for blockId of blockStart..blockEnd {
+        mcSetBlkOff(blockId, mcLen)
+        mut id: InstId = blockHead(blockId)
+        while id != 0 {
+            i386EmitInst(id)
+            id = instNext(id)
+        }
+    }
+
+    for patchIdx of 0..mcJumpCount() {
+        let patch: McJumpPatch = mcJumpAt(patchIdx)
+        let targetOff: i64 = mcBlkOffAt(patch.target)
+        mcPatch4(patch.off, targetOff - (patch.off + 4))
+    }
+}
+
+share fn compileI386Module() -> bool {
+    mcReset()
+    mcFnPatchReset()
+    if irEntryFn < 0 { return false }
+    i386EmitStart(irEntryFn)
+    for fnId of 0..irFnCount { i386CompileFn(fnId) }
+    return true
+}
