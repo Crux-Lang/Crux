@@ -1,0 +1,169 @@
+// Tests for IEEE-754 softfloat, crypto/map helpers, RXD selfcheck, and diagnostics.
+
+summon {
+    ./harness
+    bootstrap/core {
+        blake3
+        sha256
+        map
+    }
+    core/softfloat
+    bootstrap {
+        rxd/selfcheck
+    }
+    diag/json
+}
+
+fn testSoftfloatSuite() -> i64 {
+    put_str("[Core] SoftFloat IEEE-754 binary64 and binary32\n")
+
+    checkHex64("f64FromI64(0)",       f64FromI64(0),       0x0000000000000000)
+    checkHex64("f64FromI64(1)",       f64FromI64(1),       0x3FF0000000000000)
+    checkHex64("f64FromI64(-1)",      f64FromI64(-1),      -4616189618054758400)
+    checkHex64("f64FromI64(42)",      f64FromI64(42),      0x4045000000000000)
+    checkHex64("f64FromI64(1000000)", f64FromI64(1000000), 0x412E848000000000)
+    checkEq("f64ToI64(42.0)",         f64ToI64(0x4045000000000000), 42)
+    checkEq("f64ToI64(-42.0)",        f64ToI64(f64Neg(0x4045000000000000)), -42)
+    checkEq("f64ToI64(0.75)",         f64ToI64(0x3FE8000000000000), 0)
+
+    let f1: Float64Bits = f64FromI64(1)
+    let f2: Float64Bits = f64FromI64(2)
+    let f3: Float64Bits = f64FromI64(3)
+    let f7: Float64Bits = f64FromI64(7)
+    let f10: Float64Bits = f64FromI64(10)
+
+    let p01: Float64Bits = f64Div(f1, f10)
+    let p02: Float64Bits = f64Div(f2, f10)
+    checkHex64("0.1 bits",             p01,                 0x3FB999999999999A)
+    checkHex64("0.2 bits",             p02,                 0x3FC999999999999A)
+    checkHex64("0.1 + 0.2 IEEE-754",   f64Add(p01, p02),    0x3FD3333333333334)
+    checkHex64("1.0 / 3.0 IEEE-754",   f64Div(f1, f3),      0x3FD5555555555555)
+    checkHex64("7.0 / 2.0 = 3.5",      f64Div(f7, f2),      0x400C000000000000)
+    checkHex64("10.0 / 3.0 IEEE-754",  f64Div(f10, f3),     0x400AAAAAAAAAAAAB)
+
+    let f15: Float64Bits = f64Div(f3, f2)
+    checkHex64("1.5 bits",             f15,                 0x3FF8000000000000)
+    checkHex64("1.5 * 1.5 = 2.25",     f64Mul(f15, f15),    0x4002000000000000)
+    checkHex64("2.25 - 1.5 = 0.75",    f64Sub(0x4002000000000000, f15), 0x3FE8000000000000)
+    checkHex64("1.5 - 1.5 = +0.0",     f64Sub(f15, f15),    F64PosZero)
+    checkHex64("abs(-1.5) = 1.5",      f64Abs(f64Neg(f15)), f15)
+
+    checkTrue("eq(+0.0, -0.0)",        f64Eq(F64PosZero, F64NegZero))
+    checkTrue("not eq(NaN, NaN)",      not f64Eq(F64QNaN, F64QNaN))
+    checkTrue("lt(-1.5, 1.5)",         f64Lt(f64Neg(f15), f15))
+    checkTrue("le(1.5, 1.5)",          f64Le(f15, f15))
+    checkTrue("isInf(1.0 / 0.0)",      f64IsInf(f64Div(f1, F64PosZero)))
+    checkTrue("isNaN(0.0 / 0.0)",      f64IsNaN(f64Div(F64PosZero, F64PosZero)))
+    checkTrue("isNaN(Inf - Inf)",      f64IsNaN(f64Sub(F64PosInf, F64PosInf)))
+    checkTrue("isNaN(Inf * 0.0)",      f64IsNaN(f64Mul(F64PosInf, F64PosZero)))
+
+    checkHex64("parse 3.141592653589793", f64ParseDec("3.141592653589793", 17), 0x400921FB54442D18)
+    checkHex64("parse -0.5",              f64ParseDec("-0.5", 4),               -4620693217682128896)
+    checkHex64("parse 1_000.25e+2",       f64ParseDec("1_000.25e+2", 11),       0x40F86B9000000000)
+    checkHex64("parse 1e-6",              f64ParseDec("1e-6", 4),               0x3EB0C6F7A0B5ED8D)
+    let tiny: Float64Bits = f64ParseDec("1e-320", 6)
+    checkTrue("parse 1e-320 nonzero subnormal", tiny > 0 and f64Exp(tiny) == 0)
+
+    checkHex64("f64->f32(pi)",          f64ToF32(0x400921FB54442D18), 0x40490FDB)
+    checkHex64("f32->f64(1.5f32)",      f32ToF64(0x3FC00000),         0x3FF8000000000000)
+    checkHex64("f32->f64(min subnorm)", f32ToF64(0x00000001),         0x36A0000000000000)
+    return 0
+}
+
+// Verify BLAKE3, SHA-256, hash map operations, and RXD plate self-verification.
+fn testCoreAndRxdSuite() -> i64 {
+    put_str("[Core] Crypto, map, and RXD v1\n")
+
+    let b3Out: Ptr = mem_alloc(32)
+    let b3Hex: Ptr = mem_alloc(65)
+    blake3_hash("", 0, b3Out)
+    bytes_to_hex(b3Out, 32, b3Hex)
+    checkTrue("blake3 empty KAT", str_eq(b3Hex, "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"))
+
+    let s256Out: Ptr = mem_alloc(32)
+    let s256Hex: Ptr = mem_alloc(65)
+    sha256_hash("abc", 3, s256Out)
+    bytes_to_hex(s256Out, 32, s256Hex)
+    checkTrue("sha256 abc KAT", str_eq(s256Hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
+
+    let table: Map = map_new(16)
+    map_set_slice(table, "alpha", 5, 111)
+    map_set(table, "beta", 222)
+    checkEq("map get alpha",  map_get_slice(table, "alpha", 5, -1), 111)
+    checkEq("map get beta",   map_get(table, "beta", -1), 222)
+    checkEq("map get miss",   map_get_slice(table, "gamma", 5, -1), -1)
+    checkTrue("map has beta", map_has(table, "beta"))
+    checkEq("map len 2",      map_len(table), 2)
+    checkTrue("map remove beta", map_remove(table, "beta"))
+    checkEq("map len 1",      map_len(table), 1)
+
+    checkTrue("rxdSelfcheck 6-attack suite", rxdSelfcheck())
+    return 0
+}
+
+fn testDiagSuite() -> i64 {
+    put_str("[Core] Diagnostics, spans, suggestions, carets, and JSON output\n")
+
+    let span: Span64 = packSpan(7, 12345, 9)
+    checkTrue("span is valid", isValidSpan(span))
+    checkEq("span file",       spanFile(span), 7)
+    checkEq("span offset",     spanOffset(span), 12345)
+    checkEq("span length",     spanLen(span), 9)
+
+    checkEq("editDistance identical", editDistance("alpha", 5, "alpha", 5), 0)
+    checkEq("editDistance swap",      editDistance("count", 5, "coutn", 5), 2)
+    checkEq("editDistance delete",    editDistance("println", 7, "printl", 6), 1)
+    let hint: Ptr = formatDidYouMean("count", 5)
+    checkTrue("did you mean text", str_eq(hint, "did you mean 'count'?"))
+
+    resetDiags()
+    let src: Ptr = makeCode("fn main() -> i64 $\n    let val: i64 = bad_var\n    return val\n`\n")
+    registerDiagFile(1, "demo.rx", src, str_len(src))
+
+    let errSpan: Span64 = packSpan(1, 38, 7)
+    emitDiag("E-RES-001", 12, errSpan, "unknown identifier", hint, "bad_var", 7)
+    emitWarn("W-DEAD-001", packSpan(1, 27, 3), "unused variable", 0, "val", 3)
+
+    checkEq("diagCount",      diagCount(), 2)
+    checkEq("diagErrCount",   diagErrCount(), 1)
+    checkTrue("hasDiagErrors", hasDiagErrors())
+
+    let txt: Ptr = formatDiags(false)
+    let txtLen: ByteLen = diagOutLen
+    checkTrue(
+        "text contains error (undefined name)", bufContains(txt, txtLen, "error (undefined name): Unknown identifier")
+    )
+    checkTrue("text contains demo.rx:2:20",            bufContains(txt, txtLen, "demo.rx:2:20"))
+    checkTrue("text contains 7 carets",                bufContains(txt, txtLen, "^^^^^^^"))
+    checkTrue("text contains did you mean help",       bufContains(txt, txtLen, "= help: did you mean 'count'?"))
+    checkTrue(
+        "text contains warning (unused code)", bufContains(txt, txtLen, "warning (unused code): Unused variable")
+    )
+
+    let jsonOut: Ptr = formatDiags(true)
+    let jsonLen: ByteLen = diagOutLen
+    checkTrue("json schema crux.diag.v1", bufContains(jsonOut, jsonLen, "\"schema\":\"crux.diag.v1\""))
+    checkTrue("json code E-RES-001",      bufContains(jsonOut, jsonLen, "\"code\":\"E-RES-001\""))
+    checkTrue("json category undefined",  bufContains(jsonOut, jsonLen, "\"category\":\"undefined name\""))
+    checkTrue("json line:2 col:20",       bufContains(jsonOut, jsonLen, "\"line\":2,\"col\":20"))
+
+    diagSavedBuf = mem_alloc(512)
+    saveDiagSnapshot(txt, txtLen)
+    checkTrue("saveDiagSnapshot copies text", diagSavedLen > 0 and mem_eq(diagSavedBuf, txt, diagSavedLen))
+
+    checkTrue("explain E-EOP-002",   explainDiagText("E-EOP-002") != 0 and diagOutLen > 20)
+    checkTrue("explain E-SEC-004",   explainDiagText("E-SEC-004") != 0)
+    checkTrue("explain E-CE6-001",   explainDiagText("E-CE6-001") != 0)
+    checkTrue("explain E-CAP-001",   explainDiagText("E-CAP-001") != 0)
+    checkTrue("explain unknown nil", explainDiagText("E-NO-SUCH") == 0)
+
+    detachDiags()
+    return 0
+}
+
+share fn runCoreTests() -> i64 {
+    testSoftfloatSuite()
+    testCoreAndRxdSuite()
+    testDiagSuite()
+    return 0
+}

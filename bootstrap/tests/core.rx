@@ -1,0 +1,130 @@
+// core tests: arena extents, blake3 vectors, fixed-seed map
+
+fn testScopedExtents() -> i64 {
+    let ext: i64 = extent_new(4096)
+    btCheckTrue("extent_new allocates", ext != 0)
+    btCheckEq("extent starts empty", extent_used(ext), 0)
+
+    let prev: i64 = extent_push_active(ext)
+    let a: i64 = mem_alloc(128)
+    let b: i64 = mem_alloc(256)
+    btCheckTrue("bump pointers advance cleanly", b == a + 128)
+    btCheckEq("extent used tracks bytes", extent_used(ext), 384)
+
+    let oom: i64 = extent_try_alloc(ext, 4096)
+    btCheckEq("overflow returns 0", oom, 0)
+
+    extent_reset(ext)
+    btCheckEq("reset reclaims memory", extent_used(ext), 0)
+
+    mut edit: i64 = 0
+    while edit < 120 {
+        let p: i64 = extent_try_alloc(ext, 2048)
+        if p == 0 { break }
+        extent_reset(ext)
+        edit = edit + 1
+    }
+    btCheckEq("120 reset cycles without leak", edit, 120)
+
+    extent_pop_active(prev)
+    extent_free(ext)
+    return 0
+}
+
+fn testBlake3Vectors() -> i64 {
+    let hex: i64 = mem_alloc(65)
+
+    blake3_hex("", 0, hex)
+    btCheckStrEq("blake3 empty", hex, "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262")
+
+    blake3_hex("abc", 3, hex)
+    btCheckStrEq("blake3 abc", hex, "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85")
+
+    let buf1k: i64 = mem_alloc(1024)
+    mut i: i64 = 0
+    while i < 1024 {
+        set8(buf1k + i, i % 251)
+        i = i + 1
+    }
+    blake3_hex(buf1k, 1024, hex)
+    btCheckStrEq("blake3 1024 bytes", hex, "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7")
+
+    let buf2k: i64 = mem_alloc(2049)
+    i = 0
+    while i < 2049 {
+        set8(buf2k + i, i % 251)
+        i = i + 1
+    }
+    blake3_hex(buf2k, 2048, hex)
+    btCheckStrEq("blake3 2048 bytes", hex, "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a")
+
+    blake3_hex(buf2k, 2049, hex)
+    btCheckStrEq("blake3 2049 bytes", hex, "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030")
+
+    let buf64k: i64 = mem_alloc(65536)
+    i = 0
+    while i < 65536 {
+        set8(buf64k + i, i % 251)
+        i = i + 1
+    }
+    blake3_hex(buf64k, 65536, hex)
+    btCheckStrEq("blake3 64k bytes", hex, "68d647e619a930e7b1082f74f334b0c65a315725569bdc123f0ee11881717bfe")
+
+    let xofRaw: i64 = mem_alloc(128)
+    let xofHex: i64 = mem_alloc(257)
+    blake3_xof("", 0, xofRaw, 128)
+    bytes_to_hex(xofRaw, 128, xofHex)
+    btCheckStrEq("blake3 xof empty 1024-bit", xofHex, "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262e00f03e7b69af26b7faaf09fcd333050338ddfe085b8cc869ca98b206c08243a26f5487789e8f660afe6c99ef9e0c52b92e7393024a80459cf91f476f9ffdbda7001c22e159b402631f277ca96f2defdf1078282314e763699a31c5363165421")
+
+    blake3_xof("abc", 3, xofRaw, 128)
+    bytes_to_hex(xofRaw, 128, xofHex)
+    btCheckStrEq("blake3 xof abc 1024-bit", xofHex, "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d851fb250ae7393f5d02813b65d521a0d492d9ba09cf7ce7f4cffd900f23374bf0bc08a1fb0b38ed276181ccbd9f7b7edbddf9f86404ad7929605f6ffa3fb1ac87983105f013384f2f11d38879c985d47003804b905f0c38975e28d36804bb60d8c")
+
+    sha256_hex("", 0, hex)
+    btCheckStrEq("sha256 empty", hex, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    sha256_hex("abc", 3, hex)
+    btCheckStrEq("sha256 abc", hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", 56, hex)
+    btCheckStrEq("sha256 448-bit", hex, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+    return 0
+}
+
+fn testFixedSeedMap() -> i64 {
+    let m: i64 = map_new(16)
+    btCheckEq("empty map len is 0", map_len(m), 0)
+
+    btCheckTrue("insert alpha", map_set(m, "alpha", 11))
+    btCheckTrue("insert beta", map_set(m, "beta", 22))
+    btCheckTrue("insert gamma", map_set(m, "gamma", 33))
+    btCheckTrue("insert delta", map_set(m, "delta", 44))
+    btCheckEq("map len is 4", map_len(m), 4)
+    btCheckEq("get alpha", map_get(m, "alpha", -1), 11)
+    btCheckEq("get gamma", map_get(m, "gamma", -1), 33)
+
+    btCheckTrue("update beta", map_set(m, "beta", 222))
+    btCheckEq("beta updated", map_get(m, "beta", -1), 222)
+    btCheckEq("len unchanged on update", map_len(m), 4)
+
+    btCheckTrue("remove beta", map_remove(m, "beta"))
+    btCheckTrue("beta absent after remove", not map_has(m, "beta"))
+    btCheckEq("alpha still reachable", map_get(m, "alpha", -1), 11)
+    btCheckEq("gamma still reachable", map_get(m, "gamma", -1), 33)
+    btCheckEq("delta still reachable", map_get(m, "delta", -1), 44)
+    btCheckEq("len decremented to 3", map_len(m), 3)
+
+    btCheckTrue("re-insert beta", map_set(m, "beta", 99))
+    btCheckEq("beta restored", map_get(m, "beta", -1), 99)
+
+    let h1: i64 = hash_cstr_fixed("crux::bootstrap::core")
+    let h2: i64 = hash_cstr_fixed("crux::bootstrap::core")
+    btCheckEq("fixed-seed hash is deterministic", h1, h2)
+    return 0
+}
+
+fn runTestCore() -> i64 {
+    put_str("\n[1/7] test_core\n")
+    testScopedExtents()
+    testBlake3Vectors()
+    testFixedSeedMap()
+    return 0
+}

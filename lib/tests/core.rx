@@ -1,0 +1,221 @@
+summon {
+    ./harness
+    std {
+        prelude
+        text/bytes
+        text/utf8
+        fmt/json
+        fmt/regex
+        net/http
+        math
+    }
+    std/collections {
+        vec
+        map
+        sort
+    }
+}
+
+fn emptyHttpReq() -> HttpReq {
+    return httpEmptyReq()
+}
+
+fn testCoreDataStructures() -> i64 {
+    ltEq("std.prelude: min", stdMin(3, 9), 3)
+    ltEq("std.prelude: max", stdMax(3, 9), 9)
+    ltEq("std.prelude: abs", stdAbs(-42), 42)
+    ltEq("std.prelude: clamp", stdClamp(150, 0, 100), 100)
+    ltEq("std.prelude: satAdd overflow", stdSatAdd(StdI64Max, 5), StdI64Max)
+    ltEq("std.prelude: satSub underflow", stdSatSub(StdI64Min, 5), StdI64Min)
+    ltEq("std.prelude: popcount64(0xF5)", stdPopcount64(0xF5), 6)
+    ltCheck("std.prelude: ctEq match", stdCtEq("crux", "crux", 4) and not stdCtEq("crux", "crvx", 4))
+    ltCheck("std.prelude: fnv64 distinct", stdHashFnv64("a", 1) != stdHashFnv64("b", 1))
+    let outMul: Ptr = mem_alloc(8)
+    ltCheck("std.prelude: checkedMul ok", stdCheckedMul(6, 7, outMul) and get64(outMul) == 42)
+    ltCheck("std.prelude: checkedMul overflow", not stdCheckedMul(StdI64Max, 2, outMul))
+
+    mut sb: StrBuf = sbufNew(16)
+    sb.pushStr("crux-")
+    sb.pushI64(-2026)
+    ltCheck("std.text.bytes: StrBuf build", sb.eqCstr("crux--2026"))
+    sb.clear()
+    sb.pushHexU8(0xAB)
+    ltCheck("std.text.bytes: StrBuf clear + pushHexU8", sb.len == 2 and sb.eqCstr("ab"))
+    ltEq("std.text.bytes: bytesFind", bytesFind("hello world", 11, "world", 5), 6)
+    let okAffix: bool = bytesStartsWith("crux.rx", 7, "crux", 4) and bytesEndsWith("crux.rx", 7, ".rx", 3)
+    ltCheck("std.text.bytes: starts/ends", okAffix)
+
+    let ubuf: Ptr = mem_alloc(8)
+    let ulen: i64 = utf8EncodeOne(0x1F680, ubuf)
+    ltEq("std.text.utf8: encode U+1F680 == 4B", ulen, 4)
+    let dec: DecodedChar = utf8TryDecode(ubuf, 4, 0) catch {
+        DecodedChar { cp: 0, width: -1 }
+    }
+    ltEq("std.text.utf8: decode width == 4", dec.width, 4)
+    ltEq("std.text.utf8: decoded U+1F680", dec.cp, 0x1F680)
+    ltCheck("std.text.utf8: valid UTF-8", utf8IsValid(ubuf, 4))
+    ltEq("std.text.utf8: charCount == 1", utf8CharCount(ubuf, 4), 1)
+    let badUtf8: Ptr = mem_alloc(2)
+    set8(badUtf8, 0xC0)
+    set8(badUtf8 + 1, 0xAF)
+    ltCheck("std.text.utf8: rejects overlong", not utf8IsValid(badUtf8, 2))
+    ltCheck("std.text.utf8: detects BiDi U+202E", utf8IsTrojanCp(0x202E))
+
+    mut vec: Vec = vecNew(4)
+    vec.reserve(32)
+    ltCheck("std.collections.vec: reserve >= 32", vec.cap >= 32)
+    for i of 0..20 {
+        vec.push(i * 3)
+    }
+    ltEq("std.collections.vec: len == 20", vec.len, 20)
+    ltEq("std.collections.vec: get[10] == 30", vec.get(10) ?? -1, 30)
+    ltEq("std.collections.vec: get[99] is none", vec.get(99) ?? -1, -1)
+    ltCheck("std.collections.vec: set[10] = 31", vec.set(10, 31) and vec.contains(31))
+    ltEq("std.collections.vec: pop == 57", vec.pop() ?? -1, 57)
+    vec.clear()
+    ltEq("std.collections.vec: clear resets len", vec.len, 0)
+
+    let sm: StdMap = stdMapNew(16)
+    stdMapSet(sm, "alpha", 11)
+    stdMapSet(sm, "beta", 22)
+    ltCheck("std.collections.map: has + len == 2", stdMapHas(sm, "alpha") and stdMapLen(sm) == 2)
+    ltEq("std.collections.map: str get", stdMapGet(sm, "beta", -1), 22)
+    ltCheck("std.collections.map: remove alpha", stdMapRemove(sm, "alpha") and not stdMapHas(sm, "alpha"))
+
+    mut im: StdIMap = stdImapNew(8)
+    for k of 0..30 {
+        im.set(k * 7, k * 100)
+    }
+    ltEq("std.collections.map: imap rehash len == 30", im.len, 30)
+    ltEq("std.collections.map: imap get(70) == 1000", im.get(70) ?? -1, 1000)
+    im.remove(70)
+    ltEq("std.collections.map: imap after remove", im.get(70) ?? -1, -1)
+
+    let arr: Ptr = mem_alloc(64 * 8)
+    for i of 0..64 {
+        set64(arr + i * 8, ((i * 37 + 19) % 64) - 20)
+    }
+    driftsortI64(arr, 64)
+    ltCheck("std.collections.sort: 64 elems sorted", driftsortIsSorted(arr, 64))
+    let bidx: i64 = binarySearchI64(arr, 64, 0)
+    ltCheck("std.collections.sort: bsearch finds 0", bidx >= 0 and get64(arr + bidx * 8) == 0)
+    return 0
+}
+
+share fn runStdCoreTests() -> i64 {
+    put_str("[STD-1] Testing prelude, text, collections, json, regex, http, math\n")
+    testCoreDataStructures()
+
+    mut obj: JsonObj = jsonObjNew()
+    obj.str("lang", "crux")
+    obj.i64("ver", 2026)
+    obj.bool("safe", true)
+    obj.null("err")
+    let jtxt: Ptr = obj.finish()
+    let jlen: ByteLen = obj.len
+    ltCheck("std.fmt.json: built JSON validates", jsonValidate(jtxt, jlen))
+    ltEq("std.fmt.json: findI64 ver == 2026", jsonFindI64(jtxt, jlen, "ver") ?? -1, 2026)
+    ltCheck("std.fmt.json: rejects malformed", not jsonValidate("[1, 2,]", 7))
+
+    let r1: Regex = regexCompile("^[a-z]+-[0-9]+$")
+    ltCheck("std.fmt.regex: matches crux-2026", regexIsMatch(r1, "crux-2026", 9))
+    ltCheck("std.fmt.regex: rejects CRUX-2026", not regexIsMatch(r1, "CRUX-2026", 9))
+    let r2: Regex = regexCompile("cat|dog")
+    ltCheck("std.fmt.regex: alternation matches dog", regexIsMatch(r2, "my dog runs", 11))
+    let r3: Regex = regexCompile("\\d+\\s+\\w+")
+    ltCheck("std.fmt.regex: classes match 42 ok", regexIsMatch(r3, "id=42  ok!", 10))
+
+    let rawReq: Ptr =
+        str_join(
+            "POST /api/v1/run?mode=fast HTTP/1.1\r\nHost: LocalHost\r\n",
+            "Content-Type: application/json\r\nContent-Length: 4\r\n\r\nbody"
+        )
+    mut parseOk: bool = true
+    let req: HttpReq = httpTryParse(rawReq, str_len(rawReq)) catch {
+        parseOk = false
+        emptyHttpReq()
+    }
+    let okReq: bool = parseOk and req.methodEq("POST") and req.pathEq("/api/v1/run") and req.queryEq("mode=fast")
+    ltCheck("std.net.http: parse POST /api/v1/run?mode=fast", okReq)
+    ltCheck(
+        "std.net.http: 3 headers + Content-Length == 4",
+        req.headerCount == 3 and req.contentLength == 4 and req.bodyLen == 4
+    )
+    let hostHdr: HttpSlice = req.header("host") catch { HttpSlice { ptr: 0, len: 0 } }
+    let ctHdr: HttpSlice = req.header("CONTENT-TYPE") catch { HttpSlice { ptr: 0, len: 0 } }
+    ltCheck(
+        "std.net.http: case-insensitive Host + Content-Type lookup",
+        hostHdr.eqIgnoreCase("localhost") and ctHdr.eqCstr("application/json")
+    )
+    let hmCode: i64 = when req.method() { HttpMethod.Post => 1, _ => 0 }
+    ltEq("std.net.http: req.method() == Post", hmCode, 1)
+
+    let badSmuggle: Ptr = "GET / HTTP/1.1\r\nBad Header: x\r\n\r\n"
+    mut smuggleErr: i64 = 0
+    let _smugReq: HttpReq = httpTryParse(badSmuggle, str_len(badSmuggle)) catch e {
+        smuggleErr = when e { HttpErr.BadHeader => 1, _ => 0 }
+        emptyHttpReq()
+    }
+    ltEq("std.net.http: rejects space in header name (RFC 9112)", smuggleErr, 1)
+
+    let badCl: Ptr = "POST / HTTP/1.1\r\nContent-Length: 99\r\n\r\nhi"
+    mut clErr: i64 = 0
+    let _clReq: HttpReq = httpTryParse(badCl, str_len(badCl)) catch e {
+        clErr = when e { HttpErr.BadContentLength => 1, _ => 0 }
+        emptyHttpReq()
+    }
+    ltEq("std.net.http: rejects truncated body vs Content-Length", clErr, 1)
+
+    let errResp: HttpResp = httpErrJson(404, "missing")
+    ltCheck(
+        "std.net.http: errJson starts with HTTP/1.1 404",
+        bytesStartsWith(errResp.data, errResp.len, "HTTP/1.1 404 Not Found", 22)
+    )
+    let okResp: HttpResp = httpOkJson(jtxt, jlen)
+    ltCheck(
+        "std.net.http: okJson starts with HTTP/1.1 200", bytesStartsWith(okResp.data, okResp.len, "HTTP/1.1 200 OK", 15)
+    )
+
+    let sq9: Float64Bits = mathSqrt(f64FromI64(9))
+    ltEq("std.math: sqrt(9.0) == 3", f64ToI64(sq9), 3)
+    let e0: Float64Bits = mathExp(MathZeroBits)
+    ltEq("std.math: exp(0.0) == 1", f64ToI64(e0), 1)
+    let lnE: Float64Bits = mathLn(MathEBits)
+    let errLn: Float64Bits = mathAbs(f64Sub(lnE, F64One))
+    ltCheck("std.math: |ln(e) - 1| < 1e-6", f64Lt(errLn, f64ParseDec("0.000001", 8)))
+    let c0: Float64Bits = mathCos(MathZeroBits)
+    let errC0: Float64Bits = mathAbs(f64Sub(c0, F64One))
+    ltCheck("std.math: |cos(0) - 1| < 1e-6", f64Lt(errC0, f64ParseDec("0.000001", 8)))
+    ltEq("std.math: min(2.0, 5.0) == 2", f64ToI64(mathMin(MathTwoBits, f64FromI64(5))), 2)
+    ltEq("std.math: max(2.0, 5.0) == 5", f64ToI64(mathMax(MathTwoBits, f64FromI64(5))), 5)
+    ltEq("std.math: lerp(10, 20, 0.5) == 15", f64ToI64(mathLerp(f64FromI64(10), f64FromI64(20), MathHalfBits)), 15)
+
+    let rng = IntRange { lo: 10, hi: 20 }
+    ltEq("std.prelude: clampRange(10..20, 99) == 20", stdClampRange(rng, 99), 20)
+    let divBad: i64 = stdTryDiv(10, 0) catch e {
+        when e {
+            ArithErr.DivZero => -7,
+            ArithErr.Overflow => -8
+        }
+    }
+    ltEq("std.prelude: stdTryDiv catches DivZero", divBad, -7)
+
+    mut badHttpCode: i64 = 0
+    let _badReq: HttpReq = httpTryParse("BAD", 3) catch e {
+        badHttpCode = when e {
+            HttpErr.MalformedLine => -11,
+            HttpErr.BadVersion => -12,
+            HttpErr.MissingHeaders => -13,
+            HttpErr.BadHeader => -14,
+            HttpErr.BadContentLength => -15
+        }
+        emptyHttpReq()
+    }
+    ltEq("std.net.http: httpTryParse catches MalformedLine", badHttpCode, -11)
+
+    let decOk: DecodedChar = utf8TryDecode("A", 1, 0) catch {
+        DecodedChar { cp: 0, width: -1 }
+    }
+    ltCheck("std.text.utf8: utf8TryDecode 'A'", decOk.cp == 65 and decOk.width == 1)
+    return 0
+}

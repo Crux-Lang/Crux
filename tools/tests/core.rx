@@ -1,0 +1,167 @@
+summon {
+    ./harness
+    fmt
+    lint
+    doc
+    rxd/codegen
+    repl
+}
+
+fn testStrbufAndFmt() {
+    let sb: Ptr = sbNew(16)
+    sbPushCstr(sb, "val=")
+    sbPushInt(sb, -42)
+    sbPushByte(sb, ' ')
+    sbPushJsonCstr(sb, "a\"b\nc")
+    let res: Ptr = sbFinish(sb)
+    tCheck(str_eq(res, "val=-42 \"a\\\"b\\nc\""), "strbuf int + json escape")
+
+    let messy: Ptr = tBraces("fn add(a:i64,b:i64)->i64$\nreturn a+b\n^\n")
+    let f1: FmtResult = fmtSource(messy, str_len(messy))
+    tCheck(sliceContains(f1.data, f1.len, "fn add(a: i64, b: i64) -> i64"), "fmt normalizes sig spacing")
+    tCheck(sliceContains(f1.data, f1.len, "    return a+b"), "fmt indents body by 4 spaces")
+
+    let f2: FmtResult = fmtSource(f1.data, f1.len)
+    tEq(f2.len, f1.len, "fmt idempotent length")
+    tCheck(mem_eq(f1.data, f2.data, f1.len), "fmt idempotent bytes")
+
+    let inlineBrace: Ptr = tBraces("fn f() -> i64 $\n    when x $ 1 => $ RouteKind.Health ^ _ => $^ ^\n^\n")
+    let f3: FmtResult = fmtSource(inlineBrace, str_len(inlineBrace))
+    tCheck(sliceContains(f3.data, f3.len, tBraces("$ RouteKind.Health ^")), "fmt preserves single-line brace spacing")
+    tCheck(sliceContains(f3.data, f3.len, tBraces("_ => $^")), "fmt keeps empty braces compact")
+    let f4: FmtResult = fmtSource(f3.data, f3.len)
+    tCheck(f4.len == f3.len and mem_eq(f3.data, f4.data, f3.len), "fmt inline braces idempotent")
+}
+
+fn testLintAndDoc() {
+    let bad: Ptr = tBraces(
+        str_join(
+            "fn bad_fn(x: i64) -> i64 $\n    let unused: i64 = 1;\n    mut never_mut: i64 = x\n",
+            str_join(
+                "    return bless_clean(never_mut)\n^\nfn dead_helper() -> i64 $\n    return 0\n^\n",
+                "share fn ok_fn(x: i64) -> i64 $\n    if x > 0 $ return bless_clean(x) ^\n    return 0\n^\n"
+            )
+        ))
+    mut linter: Linter = linterNew()
+    let count: i64 = linter.analyze(bad, str_len(bad), true)
+    tCheck(count >= 5, "lint detects >= 5 issues")
+    let rep: Ptr = sbNew(512)
+    linter.formatReport(rep)
+    tCheck(sliceContains(sbPtr(rep), sbLen(rep), "warning (security warning)"), "lint flags rubber-stamp bless_clean")
+    tCheck(sliceContains(sbPtr(rep), sbLen(rep), "warning (unused variable)"), "lint flags unused local")
+    tCheck(sliceContains(sbPtr(rep), sbLen(rep), "warning (unnecessary mut)"), "lint flags unused mut")
+    tCheck(sliceContains(sbPtr(rep), sbLen(rep), "warning (style)"), "lint flags semicolon")
+    tCheck(sliceContains(sbPtr(rep), sbLen(rep), "warning (unused function)"), "lint flags dead private fn")
+
+    let mutRecv: Ptr = tBraces(
+        "share fn use_mut(x: i64) -> i64 $\n    mut sb: StrBuf = sbNew(16)\n    sb.pushStr(\"ok\")\n    return x\n^\n"
+    )
+    tEq(linter.analyze(mutRecv, str_len(mutRecv), true), 0, "lint accepts mut local mutated via method receiver")
+
+    let rangeSrc: Ptr = tBraces(
+            str_join(
+                "share fn sumRange(limit: i64) -> i64 $\n    let n: i64 = limit\n",
+                str_join(
+                    "    mut acc: i64 = 0\n    for i of 0..n $\n        acc += i\n    ^\n    return acc\n",
+                    "^\n"
+                )
+            )
+    )
+    tEq(linter.analyze(rangeSrc, str_len(rangeSrc), true), 0, "lint splits 0..n range without false unused warning")
+
+    let mutStructArg: Ptr = tBraces(
+            str_join(
+                "share fn passStruct() -> i64 $\n    mut state: MyState = makeState()\n",
+                "    advanceState(state)\n    return 0\n^\n"
+            )
+    )
+    tEq(linter.analyze(mutStructArg, str_len(mutStructArg), true), 0, "lint accepts mut struct passed to mutating fn")
+
+    let multiStmt: Ptr =
+        tBraces("share fn cramped() -> i64 $\n    let a: i64 = 1 let b: i64 = 2\n    return a + b\n^\n")
+    tCheck(linter.analyze(multiStmt, str_len(multiStmt), true) >= 1, "lint flags multiple statements on one line")
+    let repMulti: Ptr = sbNew(128)
+    linter.formatReport(repMulti)
+    tCheck(
+        sliceContains(sbPtr(repMulti), sbLen(repMulti), "warning (multiple statements)"),
+        "lint reports multiple statements label"
+    )
+
+    let docSrc: Ptr = tBraces(
+        str_join(
+            "/// Adds two numbers safely.\nshare fn sum(a: i64, b: i64) -> i64 $\n return a + b\n^\n",
+            "/// Configuration record.\nshare struct Cfg $\n port: i64\n^\n"
+        ))
+    let md: DocResult = docExtractMarkdown("demo.math", docSrc, str_len(docSrc))
+    tEq(md.items, 2, "doc extracted 2 shared items")
+    tCheck(sliceContains(md.data, md.len, "# Module `demo.math`"), "doc emits module heading")
+    tCheck(sliceContains(md.data, md.len, "Adds two numbers safely."), "doc preserves /// comment")
+    tCheck(sliceContains(md.data, md.len, "### `Cfg` (struct)"), "doc documents struct")
+}
+
+fn testRxdReverseAndCodegen() {
+    let schema: Ptr =
+        tBraces("pkg: $\n    name: \"demo\"\n    port: 8080\n    tls: true\n^\ntags: [\"fast\", \"safe\"]\n")
+    let plate: RxdPlate = compileRxdText(schema, str_len(schema))
+    tCheck(plate != 0, "compileRxdText succeeds")
+    let plateLen: ByteLen = rxdOutLen
+
+    let revTxt: RxdTextOut = rxdPlateToText(plate, plateLen)
+    tCheck(revTxt.data != 0, "rxdPlateToText succeeds")
+    tCheck(sliceContains(revTxt.data, revTxt.len, "port: 8080"), "rxd reverse preserves int")
+    tCheck(sliceContains(revTxt.data, revTxt.len, "tls: true"), "rxd reverse preserves bool")
+    let plate2: RxdPlate = compileRxdText(revTxt.data, revTxt.len)
+    tCheck(plate2 != 0, "re-compiled reversed .rxd is valid plate")
+    tEq(verifyPlate(plate2, rxdOutLen), RxdOk, "reversed plate passes BLAKE3 verify")
+
+    let genRx: RxdCodegenOut = rxdCodegenFromPlate("cfg", plate, plateLen)
+    tCheck(genRx.data != 0, "rxdCodegenFromPlate succeeds")
+    tCheck(genRx.fnCount >= 6, "rxd codegen emits >= 6 accessors")
+    tCheck(
+        sliceContains(genRx.data, genRx.len, "share fn cfg_pkg_port(plate: RxdPlate) -> i64"),
+        "codegen emits typed i64 accessor"
+    )
+    tCheck(
+        sliceContains(genRx.data, genRx.len, "share fn cfg_pkg_tls(plate: RxdPlate) -> bool"),
+        "codegen emits typed bool accessor"
+    )
+    tCheck(
+        sliceContains(genRx.data, genRx.len, "share fn cfg_tags_count(plate: RxdPlate) -> i64"),
+        "codegen emits array count accessor"
+    )
+}
+
+fn testRepl() {
+    mut repl: Repl = replNew()
+    let out: Ptr = sbNew(128)
+    tEq(repl.evalLine("let x = 2KB + 16", 16, out), ReplOk, "repl let with KB unit")
+    tCheck(sliceContains(sbPtr(out), sbLen(out), "x = 2064"), "repl evaluates 2KB + 16 = 2064")
+
+    sbClear(out)
+    tEq(repl.evalLine("mut acc = max(x, 100)", 21, out), ReplOk, "repl mut with builtin max")
+    tCheck(sliceContains(sbPtr(out), sbLen(out), "acc = 2064"), "repl max(x, 100) == 2064")
+
+    sbClear(out)
+    tEq(repl.evalLine("x = 99", 6, out), ReplErr, "repl rejects immutable let reassignment")
+
+    sbClear(out)
+    tEq(repl.evalLine("acc = acc + pow2(4)", 19, out), ReplOk, "repl allows mut reassignment")
+    tCheck(sliceContains(sbPtr(out), sbLen(out), "acc = 2080"), "repl 2064 + 16 == 2080")
+
+    sbClear(out)
+    let ifExpr: Ptr = tBraces("if acc > 2000 $ 1 ^ else $ 0 ^")
+    tEq(repl.evalLine(ifExpr, str_len(ifExpr), out), ReplOk, "repl evaluates if/else expr")
+    tCheck(str_eq(sbPtr(out), "1\n"), "repl if/else returns 1")
+
+    sbClear(out)
+    replWrapSnippet("print_int(42)", 13, out)
+    tCheck(sliceContains(sbPtr(out), sbLen(out), "fn main() -> ExitCode"), "repl wraps -e snippet")
+}
+
+share fn runToolsCoreTests() -> i64 {
+    testStrbufAndFmt()
+    testLintAndDoc()
+    testRxdReverseAndCodegen()
+    testRepl()
+    return 0
+}

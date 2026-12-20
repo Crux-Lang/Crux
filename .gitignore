@@ -20,7 +20,6 @@ tmp/
 *.pgo.rxd
 *.pgo.rxdb
 *.core
-core.*
 
 # Generated cross-target or Wheeler DDC C scratch artifacts
 *_ddc.c
