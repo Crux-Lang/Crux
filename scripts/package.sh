@@ -2,8 +2,8 @@
 set -euo pipefail
 
 # scripts/package.sh: Reproducible multi-target release packager for Crux
-# Packages verified `crux` + `crux-tools`, 7 target samples (including C99),
-# CycloneDX 1.5 SBOM, and SHA256SUMS.txt / BLAKE3SUMS.txt.
+# Packages verified Linux binaries (x86_64, aarch64, riscv64), portable C99 sources
+# (for macOS, Windows, FreeBSD, OpenBSD, etc.), CycloneDX 1.5 SBOM, and SHA256/BLAKE3 sums.
 
 VERSION="${1:-0.1.0}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -20,7 +20,7 @@ fi
 rm -rf "${DIST}"
 mkdir -p "${DIST}"
 
-echo "Packaging Crux Stage-1 v${VERSION} into ${DIST}..."
+echo "Packaging Crux v${VERSION} into ${DIST}..."
 cp "${CRUX_BIN}" "${DIST}/crux-linux-x86_64"
 chmod 0755 "${DIST}/crux-linux-x86_64"
 
@@ -29,30 +29,23 @@ if [ -x "${TOOLS_BIN}" ]; then
   chmod 0755 "${DIST}/crux-tools-linux-x86_64"
 fi
 
-# Verify self-check, W128 ELF64, and UEIA v1 seal on packaged binaries
+# Verify self-check, W128 ELF64, and UEIA v1 seal on host binary
 "${DIST}/crux-linux-x86_64" selfcheck
 "${DIST}/crux-linux-x86_64" verify "${DIST}/crux-linux-x86_64"
 "${DIST}/crux-linux-x86_64" eia-check "${DIST}/crux-linux-x86_64"
 
-# Emit minimal portable smoke sample for cross-target release verification
-TMP_SAMPLE="$(mktemp /tmp/crux_pkg_sample_XXXXXX.rx)"
-trap 'rm -f "${TMP_SAMPLE}"' EXIT
-cat > "${TMP_SAMPLE}" << 'RXEOF'
-fn fib(n: i64) -> i64 {
-    if n <= 1 { return n }
-    return fib(n - 1) + fib(n - 2)
-}
-fn main() -> i64 { return fib(10) }
-RXEOF
-
-"${DIST}/crux-linux-x86_64" build --release --target=x86_64-linux-none  -o "${DIST}/sample-linux-x86_64"        "${TMP_SAMPLE}"
-"${DIST}/crux-linux-x86_64" build --release --target=aarch64-linux-none -o "${DIST}/sample-linux-aarch64"       "${TMP_SAMPLE}"
-"${DIST}/crux-linux-x86_64" build --release --target=riscv64-linux-none -o "${DIST}/sample-linux-riscv64"       "${TMP_SAMPLE}"
-"${DIST}/crux-linux-x86_64" build --release --target=x86_64-windows-none -o "${DIST}/sample-windows-x86_64.exe" "${TMP_SAMPLE}"
-"${DIST}/crux-linux-x86_64" build --release --target=aarch64-darwin-none -o "${DIST}/sample-macos-arm64"        "${TMP_SAMPLE}"
-"${DIST}/crux-linux-x86_64" build --release --target=wasm32-wasi        -o "${DIST}/sample-wasi.wasm"           "${TMP_SAMPLE}"
-"${DIST}/crux-linux-x86_64" build --release --target=c99                -o "${DIST}/sample-wheeler-ddc.c"       "${TMP_SAMPLE}"
-"${DIST}/crux-linux-x86_64" dwo   "${TMP_SAMPLE}" "${DIST}/sample-debug.dwo"
+# Cross-compile native Linux ARM64 & RISC-V 64 toolchains + portable C99 sources
+(
+  cd "${ROOT}"
+  "${DIST}/crux-linux-x86_64" build --release --target=aarch64-linux-none -o "${DIST}/crux-linux-aarch64" compiler/main.rx
+  "${DIST}/crux-linux-x86_64" build --release --target=aarch64-linux-none -o "${DIST}/crux-tools-linux-aarch64" tools/main.rx
+  "${DIST}/crux-linux-x86_64" build --release --target=riscv64-linux-none -o "${DIST}/crux-linux-riscv64" compiler/main.rx
+  "${DIST}/crux-linux-x86_64" build --release --target=riscv64-linux-none -o "${DIST}/crux-tools-linux-riscv64" tools/main.rx
+  "${DIST}/crux-linux-x86_64" build --release --target=c99 -o "${DIST}/crux-portable.c" compiler/main.rx
+  "${DIST}/crux-linux-x86_64" build --release --target=c99 -o "${DIST}/crux-tools-portable.c" tools/main.rx
+)
+chmod 0755 "${DIST}/crux-linux-aarch64" "${DIST}/crux-tools-linux-aarch64" \
+           "${DIST}/crux-linux-riscv64" "${DIST}/crux-tools-linux-riscv64"
 
 if [ -x "${DIST}/crux-tools-linux-x86_64" ]; then
   "${DIST}/crux-tools-linux-x86_64" sbom "@crux/toolchain" "${VERSION}" > "${DIST}/sbom.cdx.json"

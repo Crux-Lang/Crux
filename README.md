@@ -8,6 +8,36 @@ The compiler emits native machine code directly (ELF, PE, Mach-O, Wasm32 WASI, C
 
 > **Why `bin/` is tracked in Git:** Because the repository contains zero C files, `bin/` ships the small (~5 MB total) verified seed binaries (`crux-boot`, `crux`, `crux-tools`) plus `SHA256SUMS.txt` and `BLAKE3SUMS.txt` so anyone can run `bash scripts/rebuild.sh` and reproduce bit-identical binaries from source without GCC, Clang, or LLVM.
 
+## Download & Install
+
+Prebuilt binaries for Linux, macOS, and Windows (plus portable C99 sources for FreeBSD/OpenBSD/other OSes) are published on [GitHub Releases](https://github.com/Crux-Lang/Crux/releases/tag/v0.1.0). Both installers verify every file against `SHA256SUMS.txt` before installing.
+
+**Linux (`x86_64`, `aarch64`, `riscv64`), macOS (Apple Silicon & Intel), and POSIX:**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Crux-Lang/Crux/main/scripts/install.sh | sh
+```
+
+**Windows (`x86_64`, PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/Crux-Lang/Crux/main/scripts/install.ps1 | iex
+```
+
+**Direct downloads (`v0.1.0`):**
+
+| Platform | Compiler | Toolchain |
+|---|---|---|
+| Linux x86_64 | [crux-linux-x86_64](https://github.com/Crux-Lang/Crux/releases/download/v0.1.0/crux-linux-x86_64) | [crux-tools-linux-x86_64](https://github.com/Crux-Lang/Crux/releases/download/v0.1.0/crux-tools-linux-x86_64) |
+| Linux ARM64 | [crux-linux-aarch64](https://github.com/Crux-Lang/Crux/releases/download/v0.1.0/crux-linux-aarch64) | [crux-tools-linux-aarch64](https://github.com/Crux-Lang/Crux/releases/download/v0.1.0/crux-tools-linux-aarch64) |
+| Linux RISC-V 64 | [crux-linux-riscv64](https://github.com/Crux-Lang/Crux/releases/download/v0.1.0/crux-linux-riscv64) | [crux-tools-linux-riscv64](https://github.com/Crux-Lang/Crux/releases/download/v0.1.0/crux-tools-linux-riscv64) |
+| macOS Apple Silicon | [crux-darwin-aarch64](https://github.com/Crux-Lang/Crux/releases/download/v0.1.0/crux-darwin-aarch64) | [crux-tools-darwin-aarch64](https://github.com/Crux-Lang/Crux/releases/download/v0.1.0/crux-tools-darwin-aarch64) |
+| macOS Intel | [crux-darwin-x86_64](https://github.com/Crux-Lang/Crux/releases/download/v0.1.0/crux-darwin-x86_64) | [crux-tools-darwin-x86_64](https://github.com/Crux-Lang/Crux/releases/download/v0.1.0/crux-tools-darwin-x86_64) |
+| Windows x86_64 | [crux-windows-x86_64.exe](https://github.com/Crux-Lang/Crux/releases/download/v0.1.0/crux-windows-x86_64.exe) | [crux-tools-windows-x86_64.exe](https://github.com/Crux-Lang/Crux/releases/download/v0.1.0/crux-tools-windows-x86_64.exe) |
+| Other OSes (portable C99) | [crux-portable.c](https://github.com/Crux-Lang/Crux/releases/download/v0.1.0/crux-portable.c) | [crux-tools-portable.c](https://github.com/Crux-Lang/Crux/releases/download/v0.1.0/crux-tools-portable.c) |
+
+Verify checksums with [SHA256SUMS.txt](https://github.com/Crux-Lang/Crux/releases/download/v0.1.0/SHA256SUMS.txt) or [BLAKE3SUMS.txt](https://github.com/Crux-Lang/Crux/releases/download/v0.1.0/BLAKE3SUMS.txt).
+
 ## Example
 
 Runnable programs live in [`examples/`](./examples/) (`http_router.rx`, `json_config.rx`, `kv_store.rx`, `cap_audit.rx`):

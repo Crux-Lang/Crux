@@ -29,13 +29,24 @@ fn fileExists(path: Ptr) -> bool {
     return os_stat_size(path, st) >= 0
 }
 
-// Collapse `.`, `..`, and duplicate `/` into a deterministic canonical path
+fn isPathSep(ch: i64) -> bool {
+    return ch == '/' or ch == '\\'
+}
+
+fn isWinDrivePath(path: Ptr, len: ByteLen) -> bool {
+    if len < 2 or get8(path + 1) != ':' { return false }
+    let ch: i64 = get8(path)
+    return (ch >= 'A' and ch <= 'Z') or (ch >= 'a' and ch <= 'z')
+}
+
+// Collapse `.`, `..`, and duplicate path separators into a deterministic canonical path
 share fn canonicalizePath(path: Ptr) -> Ptr {
     if path == 0 { return "" }
     let rawLen: ByteLen = str_len(path)
     if rawLen == 0 { return "." }
 
-    let isAbs: bool = get8(path) == '/'
+    let isAbs: bool = isPathSep(get8(path))
+    let isDrive: bool = isWinDrivePath(path, rawLen)
     mut segCap: i64 = InitPathSegsCap
     mut segPtrs: Ptr = mem_alloc(segCap * 8)
     mut segLens: Ptr = mem_alloc(segCap * 8)
@@ -43,10 +54,10 @@ share fn canonicalizePath(path: Ptr) -> Ptr {
 
     mut i: i64 = 0
     while i < rawLen {
-        while i < rawLen and get8(path + i) == '/' { i += 1 }
+        while i < rawLen and isPathSep(get8(path + i)) { i += 1 }
         if i >= rawLen { break }
         let start: i64 = i
-        while i < rawLen and get8(path + i) != '/' { i += 1 }
+        while i < rawLen and not isPathSep(get8(path + i)) { i += 1 }
         let slen: i64 = i - start
 
         if slen == 1 and get8(path + start) == '.' {
@@ -54,6 +65,9 @@ share fn canonicalizePath(path: Ptr) -> Ptr {
         }
         if slen == 2 and get8(path + start) == '.' and get8(path + start + 1) == '.' {
             if segCount > 0 {
+                if isDrive and segCount == 1 {
+                    continue
+                }
                 let topPtr: Ptr = get64(segPtrs + (segCount - 1) * 8)
                 let topLen: i64 = get64(segLens + (segCount - 1) * 8)
                 if not (topLen == 2 and get8(topPtr) == '.' and get8(topPtr + 1) == '.') {
@@ -109,7 +123,7 @@ share fn canonicalizePath(path: Ptr) -> Ptr {
 
 fn toAbsCanonical(path: Ptr) -> Ptr {
     if path == 0 or str_len(path) == 0 { return "." }
-    if get8(path) == '/' { return canonicalizePath(path) }
+    if isPathSep(get8(path)) or isWinDrivePath(path, str_len(path)) { return canonicalizePath(path) }
     let cwdBuf: Ptr = mem_alloc(1024)
     if os_getcwd(cwdBuf, 1024) <= 0 { return canonicalizePath(path) }
     return canonicalizePath(join_path(cwdBuf, path))
@@ -119,7 +133,7 @@ share fn dirOf(path: Ptr) -> Ptr {
     let len: ByteLen = str_len(path)
     mut slash: i64 = -1
     for i of 0..len {
-        if get8(path + i) == '/' { slash = i }
+        if isPathSep(get8(path + i)) { slash = i }
     }
     if slash < 0 { return "." }
     if slash == 0 { return "/" }

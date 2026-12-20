@@ -1,21 +1,27 @@
 #!/usr/bin/env sh
 set -eu
 
-# scripts/install.sh: Fail-closed POSIX installer for Crux
+# scripts/install.sh: Fail-closed POSIX installer for Crux (Linux, macOS, and portable POSIX fallback)
 # Enforces TLS 1.2+ on network fetches and mandatory SHA-256 verification against SHA256SUMS.txt.
 # Supports local offline verification mode via `CRUX_LOCAL_DIR=/path/to/dist`.
 
 CRUX_VERSION="${CRUX_VERSION:-0.1.0}"
-CRUX_REPO="${CRUX_REPO:-https://github.com/crux-lang/crux/releases/download/v${CRUX_VERSION}}"
+if [ -n "${CRUX_REPO:-}" ]; then
+  BASE_URL="${CRUX_REPO}"
+elif [ "${CRUX_VERSION}" = "latest" ]; then
+  BASE_URL="https://github.com/Crux-Lang/Crux/releases/latest/download"
+else
+  BASE_URL="https://github.com/Crux-Lang/Crux/releases/download/v${CRUX_VERSION}"
+fi
 INSTALL_DIR="${CRUX_INSTALL_DIR:-${HOME}/.local/bin}"
 
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
-ARCH="$(uname -m)"
-case "${ARCH}" in
+RAW_ARCH="$(uname -m)"
+case "${RAW_ARCH}" in
   x86_64|amd64)  ARCH="x86_64" ;;
   aarch64|arm64) ARCH="aarch64" ;;
   riscv64)       ARCH="riscv64" ;;
-  *) echo "error: unsupported architecture: ${ARCH}" >&2; exit 1 ;;
+  *)             ARCH="${RAW_ARCH}" ;;
 esac
 
 ASSET="crux-${OS}-${ARCH}"
@@ -36,8 +42,10 @@ verify_sha256() {
     actual="$(sha256sum "${file_path}" | awk '{print $1}')"
   elif command -v shasum >/dev/null 2>&1; then
     actual="$(shasum -a 256 "${file_path}" | awk '{print $1}')"
+  elif command -v sha256 >/dev/null 2>&1; then
+    actual="$(sha256 -q "${file_path}")"
   else
-    echo "error: sha256sum or shasum required for integrity verification" >&2
+    echo "error: sha256sum, shasum, or sha256 required for integrity verification" >&2
     return 1
   fi
   if [ "${actual}" != "${expected}" ]; then
@@ -49,28 +57,73 @@ verify_sha256() {
   return 0
 }
 
+has_asset() {
+  asset_name="$1"
+  awk -v f="${asset_name}" '$2 == f || $2 == ("*" f) { found = 1; exit } END { exit(found ? 0 : 1) }' "${TMP_DIR}/SHA256SUMS.txt"
+}
+
 fetch_file() {
   name="$1"
   dest="$2"
   if [ -n "${CRUX_LOCAL_DIR:-}" ]; then
     cp "${CRUX_LOCAL_DIR}/${name}" "${dest}"
   else
-    curl --proto '=https' --tlsv1.2 -fsSL "${CRUX_REPO}/${name}" -o "${dest}"
+    curl --proto '=https' --tlsv1.2 -fsSL "${BASE_URL}/${name}" -o "${dest}"
   fi
 }
 
+pick_cc() {
+  for cand in cc clang gcc; do
+    if command -v "${cand}" >/dev/null 2>&1; then
+      printf '%s\n' "${cand}"
+      return 0
+    fi
+  done
+  return 1
+}
+
 fetch_file "SHA256SUMS.txt" "${TMP_DIR}/SHA256SUMS.txt"
-fetch_file "${ASSET}" "${TMP_DIR}/${ASSET}"
-verify_sha256 "${TMP_DIR}/${ASSET}" "${TMP_DIR}/SHA256SUMS.txt" "${ASSET}"
-
 mkdir -p "${INSTALL_DIR}"
-install -m 0755 "${TMP_DIR}/${ASSET}" "${INSTALL_DIR}/crux"
 
-# Optionally install verified crux-tools if listed in SHA256SUMS.txt
-if grep -q " ${TOOLS_ASSET}$" "${TMP_DIR}/SHA256SUMS.txt" 2>/dev/null; then
-  fetch_file "${TOOLS_ASSET}" "${TMP_DIR}/${TOOLS_ASSET}"
-  verify_sha256 "${TMP_DIR}/${TOOLS_ASSET}" "${TMP_DIR}/SHA256SUMS.txt" "${TOOLS_ASSET}"
-  install -m 0755 "${TMP_DIR}/${TOOLS_ASSET}" "${INSTALL_DIR}/crux-tools"
+if has_asset "${ASSET}"; then
+  fetch_file "${ASSET}" "${TMP_DIR}/${ASSET}"
+  verify_sha256 "${TMP_DIR}/${ASSET}" "${TMP_DIR}/SHA256SUMS.txt" "${ASSET}"
+  install -m 0755 "${TMP_DIR}/${ASSET}" "${INSTALL_DIR}/crux"
+
+  if has_asset "${TOOLS_ASSET}"; then
+    fetch_file "${TOOLS_ASSET}" "${TMP_DIR}/${TOOLS_ASSET}"
+    verify_sha256 "${TMP_DIR}/${TOOLS_ASSET}" "${TMP_DIR}/SHA256SUMS.txt" "${TOOLS_ASSET}"
+    install -m 0755 "${TMP_DIR}/${TOOLS_ASSET}" "${INSTALL_DIR}/crux-tools"
+  fi
+elif has_asset "crux-portable.c"; then
+  CC_BIN="$(pick_cc || true)"
+  if [ -z "${CC_BIN}" ]; then
+    echo "error: no prebuilt binary for ${OS}-${ARCH} and no C99 compiler (cc/clang/gcc) found for portable build" >&2
+    exit 1
+  fi
+  echo "No prebuilt binary for ${OS}-${ARCH}; building verified crux-portable.c with ${CC_BIN}..."
+  fetch_file "crux-portable.c" "${TMP_DIR}/crux-portable.c"
+  verify_sha256 "${TMP_DIR}/crux-portable.c" "${TMP_DIR}/SHA256SUMS.txt" "crux-portable.c"
+  "${CC_BIN}" -std=c99 -O1 -w "${TMP_DIR}/crux-portable.c" -o "${TMP_DIR}/crux" -lm
+  install -m 0755 "${TMP_DIR}/crux" "${INSTALL_DIR}/crux"
+
+  if has_asset "crux-tools-portable.c"; then
+    fetch_file "crux-tools-portable.c" "${TMP_DIR}/crux-tools-portable.c"
+    verify_sha256 "${TMP_DIR}/crux-tools-portable.c" "${TMP_DIR}/SHA256SUMS.txt" "crux-tools-portable.c"
+    "${CC_BIN}" -std=c99 -O1 -w "${TMP_DIR}/crux-tools-portable.c" -o "${TMP_DIR}/crux-tools" -lm
+    install -m 0755 "${TMP_DIR}/crux-tools" "${INSTALL_DIR}/crux-tools"
+  fi
+else
+  echo "error: unsupported platform ${OS}-${ARCH} (asset ${ASSET} not found in SHA256SUMS.txt)" >&2
+  exit 1
 fi
 
 echo "[PASS] Verified SHA-256 and installed crux to ${INSTALL_DIR}/crux"
+if [ -x "${INSTALL_DIR}/crux-tools" ]; then
+  echo "[PASS] Verified SHA-256 and installed crux-tools to ${INSTALL_DIR}/crux-tools"
+fi
+
+case ":${PATH}:" in
+  *":${INSTALL_DIR}:"*) ;;
+  *) echo "Note: add ${INSTALL_DIR} to your PATH (e.g., export PATH=\"${INSTALL_DIR}:\$PATH\")" ;;
+esac

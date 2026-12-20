@@ -1,0 +1,343 @@
+name: Crux Multi-OS Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version without leading v (e.g. 0.1.0)'
+        required: true
+        default: '0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    name: Linux (x86_64, aarch64, riscv64 + portable C99)
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VER="${{ github.event.inputs.version }}"
+          else
+            VER="${GITHUB_REF_NAME#v}"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Install QEMU user-mode emulators
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user
+
+      - name: Rebuild bit-identical pure-Crux binaries & package Linux/portable assets
+        run: |
+          set -euo pipefail
+          bash scripts/rebuild.sh
+          DIST_DIR="$RUNNER_TEMP/dist" bash scripts/package.sh "${{ steps.meta.outputs.version }}"
+
+      - name: Live-test Linux x86_64, aarch64, and riscv64 binaries
+        run: |
+          set -euo pipefail
+          D="$RUNNER_TEMP/dist"
+
+          "$D/crux-linux-x86_64" version
+          "$D/crux-linux-x86_64" selfcheck
+          "$D/crux-linux-x86_64" build --release -o /tmp/ex_x64 examples/http_router.rx
+          /tmp/ex_x64
+          "$D/crux-tools-linux-x86_64" version
+
+          qemu-aarch64 "$D/crux-linux-aarch64" version
+          qemu-aarch64 "$D/crux-linux-aarch64" selfcheck
+          qemu-aarch64 "$D/crux-linux-aarch64" build --release --target=aarch64-linux-none -o /tmp/ex_arm64 examples/http_router.rx
+          qemu-aarch64 /tmp/ex_arm64
+          qemu-aarch64 "$D/crux-tools-linux-aarch64" version
+
+          qemu-riscv64 "$D/crux-linux-riscv64" version
+          qemu-riscv64 "$D/crux-linux-riscv64" selfcheck
+          qemu-riscv64 "$D/crux-linux-riscv64" build --release --target=riscv64-linux-none -o /tmp/ex_rv64 examples/http_router.rx
+          qemu-riscv64 /tmp/ex_rv64
+          qemu-riscv64 "$D/crux-tools-linux-riscv64" version
+
+      - name: Upload Linux binaries & metadata
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-assets
+          path: |
+            ${{ runner.temp }}/dist/crux-linux-x86_64
+            ${{ runner.temp }}/dist/crux-tools-linux-x86_64
+            ${{ runner.temp }}/dist/crux-linux-aarch64
+            ${{ runner.temp }}/dist/crux-tools-linux-aarch64
+            ${{ runner.temp }}/dist/crux-linux-riscv64
+            ${{ runner.temp }}/dist/crux-tools-linux-riscv64
+            ${{ runner.temp }}/dist/sbom.cdx.json
+
+      - name: Upload portable C99 sources
+        uses: actions/upload-artifact@v4
+        with:
+          name: portable-c
+          path: |
+            ${{ runner.temp }}/dist/crux-portable.c
+            ${{ runner.temp }}/dist/crux-tools-portable.c
+
+  macos:
+    name: macOS (Apple Silicon arm64 + Intel x86_64)
+    runs-on: macos-latest
+    needs: linux
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download portable C99 sources
+        uses: actions/download-artifact@v4
+        with:
+          name: portable-c
+          path: ${{ runner.temp }}/portable
+
+      - name: Build native macOS arm64 & x86_64 binaries
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/macos"
+          mkdir -p "$OUT"
+          clang -std=c99 -O1 -w -arch arm64 "$RUNNER_TEMP/portable/crux-portable.c" -o "$OUT/crux-darwin-aarch64" -lm
+          clang -std=c99 -O1 -w -arch arm64 "$RUNNER_TEMP/portable/crux-tools-portable.c" -o "$OUT/crux-tools-darwin-aarch64" -lm
+          clang -std=c99 -O1 -w -arch x86_64 "$RUNNER_TEMP/portable/crux-portable.c" -o "$OUT/crux-darwin-x86_64" -lm
+          clang -std=c99 -O1 -w -arch x86_64 "$RUNNER_TEMP/portable/crux-tools-portable.c" -o "$OUT/crux-tools-darwin-x86_64" -lm
+          file "$OUT"/crux-*
+
+      - name: Live-test macOS arm64 compiler & tools
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/macos"
+          "$OUT/crux-darwin-aarch64" version
+          "$OUT/crux-darwin-aarch64" selfcheck
+          "$OUT/crux-darwin-aarch64" check examples/http_router.rx
+          "$OUT/crux-darwin-aarch64" check compiler/main.rx
+
+          cat > /tmp/mac_smoke.rx << 'RXEOF'
+          fn add(a: i64, b: i64) -> i64 { return a + b }
+          fn main() -> i64 {
+              if add(20, 22) != 42 { return 1 }
+              return 0
+          }
+          RXEOF
+          "$OUT/crux-darwin-aarch64" build --release --target=aarch64-macos-none -o /tmp/mac_smoke /tmp/mac_smoke.rx
+          file /tmp/mac_smoke
+          chmod +x /tmp/mac_smoke
+          /tmp/mac_smoke
+
+          "$OUT/crux-darwin-aarch64" build --release --target=c99 -o /tmp/http_router.c examples/http_router.rx
+          clang -std=c99 -O1 -w /tmp/http_router.c -o /tmp/http_router -lm
+          /tmp/http_router
+
+          "$OUT/crux-tools-darwin-aarch64" version
+          out=$("$OUT/crux-tools-darwin-aarch64" lint examples/http_router.rx)
+          test -z "$out"
+
+          # Verify scripts/install.sh offline on macOS
+          (cd "$OUT" && shasum -a 256 crux-darwin-aarch64 crux-tools-darwin-aarch64 > SHA256SUMS.txt)
+          CRUX_LOCAL_DIR="$OUT" CRUX_INSTALL_DIR="$RUNNER_TEMP/inst" sh scripts/install.sh
+          "$RUNNER_TEMP/inst/crux" selfcheck
+          "$RUNNER_TEMP/inst/crux-tools" version
+          rm -f "$OUT/SHA256SUMS.txt"
+
+      - name: Upload macOS binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-assets
+          path: |
+            ${{ runner.temp }}/macos/crux-darwin-aarch64
+            ${{ runner.temp }}/macos/crux-tools-darwin-aarch64
+            ${{ runner.temp }}/macos/crux-darwin-x86_64
+            ${{ runner.temp }}/macos/crux-tools-darwin-x86_64
+
+  windows:
+    name: Windows (x86_64)
+    runs-on: windows-latest
+    needs: linux
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download portable C99 sources
+        uses: actions/download-artifact@v4
+        with:
+          name: portable-c
+          path: ${{ runner.temp }}\portable
+
+      - name: Build static native Windows x86_64 binaries
+        shell: pwsh
+        run: |
+          $Out = Join-Path $env:RUNNER_TEMP "windows"
+          New-Item -ItemType Directory -Path $Out -Force | Out-Null
+          $Port = Join-Path $env:RUNNER_TEMP "portable"
+          gcc --version
+          gcc -std=c99 -O1 -w -static "-Wl,--stack,16777216" (Join-Path $Port "crux-portable.c") -o (Join-Path $Out "crux-windows-x86_64.exe") -lm
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          gcc -std=c99 -O1 -w -static "-Wl,--stack,16777216" (Join-Path $Port "crux-tools-portable.c") -o (Join-Path $Out "crux-tools-windows-x86_64.exe") -lm
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          objdump -p (Join-Path $Out "crux-windows-x86_64.exe") | Select-String "DLL Name"
+
+      - name: Live-test Windows x86_64 compiler, tools & install.ps1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Out = Join-Path $env:RUNNER_TEMP "windows"
+          $Crux = Join-Path $Out "crux-windows-x86_64.exe"
+          $Tools = Join-Path $Out "crux-tools-windows-x86_64.exe"
+
+          & $Crux version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $Crux selfcheck
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $Crux check examples\http_router.rx
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $Crux check compiler\main.rx
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $SmokeRx = Join-Path $env:RUNNER_TEMP "win_smoke.rx"
+          $SmokeExe = Join-Path $env:RUNNER_TEMP "win_smoke.exe"
+          @(
+            'fn add(a: i64, b: i64) -> i64 { return a + b }'
+            'fn main() -> i64 {'
+            '    if add(20, 22) != 42 { return 1 }'
+            '    return 0'
+            '}'
+          ) | Set-Content -Path $SmokeRx -Encoding Ascii
+          & $Crux build --release --target=x86_64-windows-none -o $SmokeExe $SmokeRx
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $SmokeExe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $RouterC = Join-Path $env:RUNNER_TEMP "http_router.c"
+          $RouterExe = Join-Path $env:RUNNER_TEMP "http_router.exe"
+          & $Crux build --release --target=c99 -o $RouterC examples\http_router.rx
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          gcc -std=c99 -O1 -w -static $RouterC -o $RouterExe -lm
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $RouterExe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & $Tools version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $LintOut = & $Tools lint examples\http_router.rx
+          if ($LASTEXITCODE -ne 0 -or $LintOut) { throw "Unexpected lint output: $LintOut" }
+
+          # Verify scripts/install.ps1 offline on Windows
+          $H1 = (Get-FileHash $Crux -Algorithm SHA256).Hash.ToLowerInvariant()
+          $H2 = (Get-FileHash $Tools -Algorithm SHA256).Hash.ToLowerInvariant()
+          @(
+            "$H1  crux-windows-x86_64.exe"
+            "$H2  crux-tools-windows-x86_64.exe"
+          ) | Set-Content -Path (Join-Path $Out "SHA256SUMS.txt") -Encoding Ascii
+          $env:CRUX_LOCAL_DIR = $Out
+          $env:CRUX_INSTALL_DIR = Join-Path $env:RUNNER_TEMP "inst"
+          & .\scripts\install.ps1
+          & (Join-Path $env:CRUX_INSTALL_DIR "crux.exe") selfcheck
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & (Join-Path $env:CRUX_INSTALL_DIR "crux-tools.exe") version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item (Join-Path $Out "SHA256SUMS.txt")
+
+      - name: Upload Windows binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-assets
+          path: |
+            ${{ runner.temp }}\windows\crux-windows-x86_64.exe
+            ${{ runner.temp }}\windows\crux-tools-windows-x86_64.exe
+
+  publish:
+    name: Assemble checksums & publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [linux, macos, windows]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/all
+
+      - name: Assemble release bundle, generate SHA-256 & BLAKE3 sums, verify install.sh
+        run: |
+          set -euo pipefail
+          REL="$RUNNER_TEMP/release"
+          mkdir -p "$REL"
+          cp "$RUNNER_TEMP"/all/*/* "$REL"/
+          chmod 0755 "$REL"/crux-linux-* "$REL"/crux-tools-linux-* \
+                     "$REL"/crux-darwin-* "$REL"/crux-tools-darwin-*
+
+          (
+            cd "$REL"
+            LC_ALL=C sha256sum $(LC_ALL=C ls -1 | grep -v -E '^(SHA256SUMS|BLAKE3SUMS)\.txt$') > SHA256SUMS.txt
+            : > BLAKE3SUMS.txt
+            for f in $(LC_ALL=C ls -1 | grep -v -E '^(SHA256SUMS|BLAKE3SUMS)\.txt$'); do
+              h="$("$GITHUB_WORKSPACE/bin/crux-boot" blake3 "$f" | awk '{print $1}')"
+              printf "%s  %s\n" "$h" "$f" >> BLAKE3SUMS.txt
+            done
+          )
+
+          cat "$REL/SHA256SUMS.txt"
+
+          # Verify fail-closed POSIX installer against assembled release directory
+          CRUX_LOCAL_DIR="$REL" CRUX_INSTALL_DIR="$RUNNER_TEMP/inst" sh scripts/install.sh
+          "$RUNNER_TEMP/inst/crux" version
+          "$RUNNER_TEMP/inst/crux" selfcheck
+          "$RUNNER_TEMP/inst/crux-tools" version
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.linux.outputs.tag }}
+          VER: ${{ needs.linux.outputs.version }}
+        run: |
+          set -euo pipefail
+          REL="$RUNNER_TEMP/release"
+          cat > "$RUNNER_TEMP/notes.md" << EOF
+          # Crux ${TAG} (Experimental)
+
+          Verified multi-OS toolchain release for the Crux systems programming language (\`crux\` compiler + \`crux-tools\` developer CLI).
+
+          ## Quick Install
+
+          **Linux (x86_64, aarch64, riscv64), macOS (Apple Silicon & Intel), and POSIX (portable fallback):**
+          \`\`\`sh
+          curl -fsSL https://raw.githubusercontent.com/Crux-Lang/Crux/main/scripts/install.sh | sh
+          \`\`\`
+
+          **Windows (x86_64 PowerShell):**
+          \`\`\`powershell
+          irm https://raw.githubusercontent.com/Crux-Lang/Crux/main/scripts/install.ps1 | iex
+          \`\`\`
+
+          Both installers verify every download against \`SHA256SUMS.txt\` (fail-closed) before installing.
+
+          ## Prebuilt Assets
+
+          | Platform | Compiler | Toolchain | Build Origin |
+          |---|---|---|---|
+          | Linux x86_64 | \`crux-linux-x86_64\` | \`crux-tools-linux-x86_64\` | Pure-Crux native ELF64 (W128 + UEIA v1 sealed) |
+          | Linux ARM64 | \`crux-linux-aarch64\` | \`crux-tools-linux-aarch64\` | Pure-Crux native ELF64 (verified via QEMU) |
+          | Linux RISC-V 64 | \`crux-linux-riscv64\` | \`crux-tools-linux-riscv64\` | Pure-Crux native ELF64 (verified via QEMU) |
+          | macOS Apple Silicon | \`crux-darwin-aarch64\` | \`crux-tools-darwin-aarch64\` | Native Mach-O arm64 (verified on \`macos-latest\`) |
+          | macOS Intel | \`crux-darwin-x86_64\` | \`crux-tools-darwin-x86_64\` | Native Mach-O x86_64 |
+          | Windows x86_64 | \`crux-windows-x86_64.exe\` | \`crux-tools-windows-x86_64.exe\` | Static native PE32+ (verified on \`windows-latest\`) |
+          | Other OSes (FreeBSD, OpenBSD, etc.) | \`crux-portable.c\` | \`crux-tools-portable.c\` | Self-contained C99 (\`cc -std=c99 -O1 -w ... -lm\`) |
+
+          Checksums (\`SHA256SUMS.txt\`, \`BLAKE3SUMS.txt\`) and a CycloneDX 1.5 SBOM (\`sbom.cdx.json\`) are attached.
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$REL"/* --clobber
+            gh release edit "$TAG" --title "Crux ${TAG} (Experimental)" --notes-file "$RUNNER_TEMP/notes.md" --latest
+          else
+            gh release create "$TAG" "$REL"/* --title "Crux ${TAG} (Experimental)" --notes-file "$RUNNER_TEMP/notes.md" --latest
+          fi
