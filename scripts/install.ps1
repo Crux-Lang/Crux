@@ -48,6 +48,32 @@ function Test-PathHasDir {
     return $false
 }
 
+function Install-BinarySafe {
+    param([string]$Src, [string]$Dest)
+    $OldPath = "$Dest.old"
+    Remove-Item -Path $OldPath -Force -ErrorAction SilentlyContinue
+    try {
+        Copy-Item -Path $Src -Destination $Dest -Force
+        return
+    } catch {
+        # Windows locks running executables (e.g. `crux lsp` spawned by VS Code).
+        Get-Process -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -and ($_.Path -ieq $Dest) } |
+            Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 250
+        try {
+            Copy-Item -Path $Src -Destination $Dest -Force
+            return
+        } catch {
+            if (Test-Path $Dest) {
+                Move-Item -Path $Dest -Destination $OldPath -Force
+            }
+            Copy-Item -Path $Src -Destination $Dest -Force
+            Remove-Item -Path $OldPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 try {
     $SumsPath = Join-Path $TmpDir "SHA256SUMS.txt"
     Fetch-ReleaseFile -Name "SHA256SUMS.txt" -Dest $SumsPath
@@ -65,7 +91,7 @@ try {
 
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     $CruxExe = Join-Path $InstallDir "crux.exe"
-    Copy-Item -Path $BinPath -Destination $CruxExe -Force
+    Install-BinarySafe -Src $BinPath -Dest $CruxExe
     Write-Host "[PASS] Verified SHA-256 and installed crux.exe to $InstallDir"
 
     $ToolsExpected = Get-ExpectedHash -SumsFile $SumsPath -AssetName $ToolsAsset
@@ -76,7 +102,7 @@ try {
         if ($ToolsActual -ne $ToolsExpected) {
             throw "SHA-256 mismatch for $ToolsAsset (expected $ToolsExpected, actual $ToolsActual)"
         }
-        Copy-Item -Path $ToolsPath -Destination (Join-Path $InstallDir "crux-tools.exe") -Force
+        Install-BinarySafe -Src $ToolsPath -Dest (Join-Path $InstallDir "crux-tools.exe")
         Write-Host "[PASS] Verified SHA-256 and installed crux-tools.exe to $InstallDir"
     }
 
