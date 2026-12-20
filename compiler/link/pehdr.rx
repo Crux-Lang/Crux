@@ -122,7 +122,7 @@ share fn emitPeArm64Stub(buf: Ptr, off: i64, textRva: i64, mainOff: i64, iatExit
     return 24
 }
 
-share const PeX64SysStubCap: i64 = 160
+share const PeX64SysStubCap: i64 = 256
 
 struct PeStubBuf {
     buf: Ptr,
@@ -150,17 +150,26 @@ mut fn PeStubBuf.b3(a: i64, b: i64, c: i64) {
     .b1(c)
 }
 
-// Emit Win64 ABI syscall bridge (`write` -> GetStdHandle + WriteFile, `exit_group` -> ExitProcess).
+// Emit Win64 ABI syscall bridge (`read`, `write`, `exit_group`, `getrandom`).
 share fn emitPeX64SysStub(buf: Ptr, off: i64, textRva: i64, iatBase: i64) -> i64 {
     mut s: PeStubBuf = PeStubBuf { buf: buf, pos: off }
     s.b4(0x01F88348)
     s.b1(0x74)
     let jeWriteOff: i64 = s.pos
     s.b1(0)
+    s.b3(0x48, 0x85, 0xC0)
+    s.b1(0x74)
+    let jeReadOff: i64 = s.pos
+    s.b1(0)
     s.b2(0x3D48)
     s.b4(231)
     s.b1(0x74)
     let jeExitOff: i64 = s.pos
+    s.b1(0)
+    s.b2(0x3D48)
+    s.b4(318)
+    s.b1(0x74)
+    let jeRandOff: i64 = s.pos
     s.b1(0)
     s.b3(0x48, 0xC7, 0xC0)
     s.b4(-38)
@@ -174,7 +183,32 @@ share fn emitPeX64SysStub(buf: Ptr, off: i64, textRva: i64, iatBase: i64) -> i64
     s.b4(iatBase - (textRva + s.pos + 4))
     s.b2(0x0B0F)
 
+    set8(buf + jeRandOff, s.pos - (jeRandOff + 1))
+    s.b2(0x310F)
+    s.b4(0x20E2C148)
+    s.b3(0x48, 0x09, 0xD0)
+    s.b3(0x48, 0x31, 0xC9)
+    let randLoopOff: i64 = s.pos
+    s.b3(0x48, 0x39, 0xF1)
+    s.b1(0x7D)
+    let jgeDoneOff: i64 = s.pos
+    s.b1(0)
+    s.b3(0x49, 0x89, 0xC3)
+    s.b4(0x0CEBC149)
+    s.b3(0x4C, 0x31, 0xD8)
+    s.b3(0x49, 0x89, 0xC3)
+    s.b4(0x19E3C149)
+    s.b3(0x4C, 0x31, 0xD8)
+    s.b3(0x88, 0x04, 0x0F)
+    s.b3(0x48, 0xFF, 0xC1)
+    s.b1(0xEB)
+    s.b1((randLoopOff - (s.pos + 1)) & 255)
+    set8(buf + jgeDoneOff, s.pos - (jgeDoneOff + 1))
+    s.b3(0x48, 0x89, 0xF0)
+    s.b1(0xC3)
+
     set8(buf + jeWriteOff, s.pos - (jeWriteOff + 1))
+    set8(buf + jeReadOff, s.pos - (jeReadOff + 1))
     s.b1(0x55)
     s.b3(0x48, 0x89, 0xE5)
     s.b1(0x57)
@@ -183,9 +217,17 @@ share fn emitPeX64SysStub(buf: Ptr, off: i64, textRva: i64, iatBase: i64) -> i64
     s.b2(0x5041)
     s.b2(0x5141)
     s.b2(0x5241)
+    s.b1(0x50)
     s.b4(0xF0E48348)
     s.b4(0x30EC8348)
 
+    s.b1(0xB9)
+    s.b4(-10)
+    s.b4(0xC87D8348)
+    s.b1(0)
+    s.b1(0x74)
+    let jeStdOff: i64 = s.pos
+    s.b1(0)
     s.b1(0xB9)
     s.b4(-11)
     s.b4(0xF87D8348)
@@ -193,6 +235,7 @@ share fn emitPeX64SysStub(buf: Ptr, off: i64, textRva: i64, iatBase: i64) -> i64
     s.b2(0x0575)
     s.b1(0xB9)
     s.b4(-12)
+    set8(buf + jeStdOff, s.pos - (jeStdOff + 1))
     s.b2(0x15FF)
     s.b4((iatBase + 8) - (textRva + s.pos + 4))
 
@@ -207,8 +250,17 @@ share fn emitPeX64SysStub(buf: Ptr, off: i64, textRva: i64, iatBase: i64) -> i64
     s.b4(0x2444C748)
     s.b1(0x20)
     s.b4(0)
+    s.b4(0xC87D8348)
+    s.b1(0)
+    s.b1(0x74)
+    let jeCallRead: i64 = s.pos
+    s.b1(0)
     s.b2(0x15FF)
     s.b4((iatBase + 16) - (textRva + s.pos + 4))
+    s.b2(0x06EB)
+    set8(buf + jeCallRead, s.pos - (jeCallRead + 1))
+    s.b2(0x15FF)
+    s.b4((iatBase + 24) - (textRva + s.pos + 4))
 
     s.b2(0xC085)
     s.b2(0x0674)
@@ -217,7 +269,8 @@ share fn emitPeX64SysStub(buf: Ptr, off: i64, textRva: i64, iatBase: i64) -> i64
     s.b3(0x48, 0xC7, 0xC0)
     s.b4(-1)
 
-    s.b4(0xD0658D48)
+    s.b4(0xC8658D48)
+    s.b2(0x5B41)
     s.b2(0x5A41)
     s.b2(0x5941)
     s.b2(0x5841)
